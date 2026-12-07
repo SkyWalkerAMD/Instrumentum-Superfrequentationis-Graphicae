@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+if [ "$1" = configure ]; then
+    if ! getent group isg-admin >/dev/null; then
+        addgroup --system isg-admin
+    fi
+    install -d -m 0700 -o root -g root /var/lib/isg /var/lib/isg-sim
+    # Only isgd has an [Install] section. Track its links for later purge.
+    deb-systemd-helper unmask isgd.service >/dev/null
+    deb-systemd-helper update-state isgd.service >/dev/null
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload
+        if [ -n "${2:-}" ]; then
+            set --
+            for unit in isgd.service isg-sim.service; do
+                if systemctl --system is-active --quiet "$unit"; then set -- "$@" "$unit"; fi
+            done
+            if [ "$#" -gt 0 ]; then deb-systemd-invoke restart "$@"; fi
+        fi
+    fi
+    if [ -S /run/udev/control ]; then udevadm control --reload-rules; fi
+fi

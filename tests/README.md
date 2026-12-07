@@ -1,0 +1,28 @@
+# Linux 验收
+
+普通回归使用 Bash、Python 3.6 或更高版本，以及目录中的 `isgd`、`isgctl`、`isg-sim`。以 root 或具备 ISG 调参权限的测试账户执行。脚本在各自的临时目录新建设备状态和守护进程状态，通过三个独立进程的 Unix 套接字验证回读。模拟设备的时间只随场景事件推进。
+
+```sh
+sudo env ISG_BINDIR=/path/to/bin bash tests/run-e2e.sh
+sudo env ISG_BINDIR=/path/to/bin bash tests/run-e2e.sh six-pin-board-floor withdraw-deadline
+```
+
+每行输出一个 JSON 对象。各场景记录名称、状态与耗时，最后一行记录 `passed`、`failed`、`total` 和 `failed_cases`。任何失败使入口返回非零。选定场景时，合计仅涵盖这些场景。
+
+| 可执行入口 | 观测范围 |
+|---|---|
+| `run-e2e.sh` | 535/570 自动作用域，620 缺 setter 或拒绝，双卡试用与丢回执，逐源遥测和 Scanner，六针阈值与三个限功率结果，Xid、高温、到期、启动重放、人工撤回、风扇所有权与独立清理。 |
+| `run-systemd-e2e.sh` | PID 1 启动临时设备与控制单元，真实 SIGKILL 后等待清理屏障，核对恢复 PID 与二次零写。在专用系统 D-Bus 上验证具名 login1、可传递的 delay inhibitor 文件描述符、成对及重复的睡眠／唤醒、GPU 与 PSU 分阶段恢复。 |
+| `run-installed-unit-e2e.sh` | 用于一次性包验收主机。要求正式 `isgd.service`、`isg-sim.service` 已经通过包附带的模拟后端配置启动。核对两个运行映像后向控制服务发送 SIGKILL，从独立设备记录检查正式 `ExecStopPost` 的 PID、两项写入、逐项回读和自动重启。 |
+| `run-golden.sh [SOURCE_ROOT]` | 对有 Rust 源码的工作区，调用五套既有 Rust 测试并逐一匹配 89 个公开向量 ID。Cargo 使用锁文件和离线依赖缓存。每组输出已实跑的 ID 并按组计数。 |
+
+systemd 两个入口均须以 root 在 systemd 为 PID 1 的已启动 Linux 上执行。私有总线夹具另需 `dbus-daemon`、系统解释器 `/usr/bin/python3` 的 dbus-python 和 PyGObject；Rocky 8 对应 `dbus-daemon`、`python3-dbus` 和 `python3-gobject-base`。信号源与连接地址均限于临时私有总线。夹具会移除临时单元和运行目录。在 SELinux 主机上，私有夹具使用系统的通用服务域；正式包入口在标准路径核对已安装 `isgd_t`、`isg_sim_t` 的 Enforcing 运行。
+
+```sh
+sudo env ISG_BINDIR=/path/to/bin bash tests/run-systemd-e2e.sh
+bash tests/run-golden.sh
+```
+
+`scenarios.json` 随独立二进制套件携带[第 14 章](../docs/discovery/deep/14-virtual-hardware-simulator-spec.md)的三个场景，黄金入口还会核对其与章节原文的完整一致性。进程套件经 `watch` 校验 `sim-mixed-status` 的每一行，经 `isg-sim scanner` 校验 `sim-scanner-four-anchors` 的所有输出字段。systemd 套件校验 `sim-stop-post` 的两个阶段、四个写入／重放计数和两次独立观察。[第 13 章](../docs/discovery/deep/13-golden-test-vectors.md)
+
+黑屏场景验证操作员从另一 CLI 撤回无头试用。屏幕状态须从显示端观察。同一风扇目标由外部再次写入时，夹具的独立观察日志可以识别另一调用者；服务的目标百分比读数与原值一致。实机的转速、显示和温度响应由硬件验收记录。

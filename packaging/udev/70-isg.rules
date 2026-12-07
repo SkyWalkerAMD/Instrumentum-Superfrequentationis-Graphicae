@@ -1,0 +1,3 @@
+# Mark NVIDIA PCI display controllers for inventory. Permissions and driver
+# binding follow the host's existing rules. The control endpoint is isgd.sock.
+SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03*", ENV{ISG_GPU_CANDIDATE}="1"

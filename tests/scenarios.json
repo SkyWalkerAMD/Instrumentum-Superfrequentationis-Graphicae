@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "suite": "virtual-hardware",
+  "cases": [
+    {
+      "id": "sim-mixed-status",
+      "basis": "isg",
+      "operation": "bus_trace",
+      "input": {"fixture": "modern-pair", "ttl_ms": 200, "events": [
+        {"at_ms": 0, "event": "capture", "stream": "c0.currents", "value": [6,6,6,6,6,6]},
+        {"at_ms": 0, "event": "capture", "stream": "c0.firmware_alarm", "value": 1},
+        {"at_ms": 100, "event": "capture", "stream": "c0.currents", "value": [7,7,7,7,7,7]},
+        {"at_ms": 100, "event": "fail", "stream": "c0.firmware_alarm", "status": "timeout"},
+        {"at_ms": 100, "event": "observe", "stream": "c0.pin1.current"},
+        {"at_ms": 100, "event": "observe", "stream": "c0.firmware_alarm"},
+        {"at_ms": 300, "event": "observe", "stream": "c0.pin1.current"}
+      ]},
+      "expected": {"rows": [
+        [100,"c0.pin1.current",7,100000000,2,"ok",false],
+        [100,"c0.firmware_alarm",1,0,1,"timeout",true],
+        [300,"c0.pin1.current",7,100000000,2,"ok",true]
+      ]},
+      "source": {"document": "11-telemetry-scheduler-and-bus.md", "section": "Linux 逐源总线契约"}
+    },
+    {
+      "id": "sim-stop-post",
+      "basis": "isg",
+      "operation": "guard_trace",
+      "input": {"fixture": "modern-pair", "device": "gpu-a", "tx_id": "try-1", "events": [
+        {"at_ms": 0, "event": "trial", "deadline_ms": 30000, "power_mw": 200000, "fan0_pct": 63},
+        {"at_ms": 10, "event": "kill_service"},
+        {"at_ms": 10, "event": "observe_device"},
+        {"at_ms": 11, "event": "run_stop_post"},
+        {"at_ms": 12, "event": "run_stop_post"},
+        {"at_ms": 12, "event": "observe_device"}
+      ]},
+      "expected": {"rows": [[10,"manual",200000],[12,"auto",240000]],
+        "stop_post_fan_auto_writes": 1, "stop_post_power_writes": 1,
+        "candidate_replays": 0, "old_session_writes_accepted_after_kill": 0},
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "sim-scanner-four-anchors",
+      "basis": "observed",
+      "operation": "scanner_four_points",
+      "input": {"base_index": 0, "upper_lock_index": 12,
+        "voltage_mv": [750,760,770,780,790,800,810,820,830,840,850,860,870],
+        "initial_offset_mhz": 0, "readback_step_mhz": 10, "pass_through_mhz": [130,110,100,70]},
+      "expected": {"first_two_jump_requests_mhz": [10,20], "quantum_mhz": 10,
+        "anchor_indices": [2,4,6,9], "anchor_offsets_mhz": [90,70,60,30],
+        "result_offsets_mhz": [90,90,90,80,70,65,60,50,40,30,30,30,30],
+        "restored_initial_offsets": true},
+      "source": {"document": "04-oc-scanner-mechanics.md", "section": "四个电压点与频率步长"}
+    }
+  ]
+}

@@ -1,0 +1,174 @@
+module isg 1.0;
+
+require {
+    attribute domain, file_type, exec_type, entry_type, userdomain;
+    attribute non_security_file_type, non_auth_file_type, systemd_unit_file_type;
+    role system_r;
+    type init_t, kernel_t, init_var_run_t, root_t, var_t, var_lib_t, var_run_t;
+    type device_t, urandom_device_t, xserver_misc_device_t, sysfs_t;
+    type proc_t, sysctl_t, sysctl_kernel_t, etc_t, passwd_file_t;
+    type system_dbusd_t, system_dbusd_var_run_t, systemd_logind_t;
+    type systemd_logind_inhibit_var_run_t, systemd_systemctl_exec_t;
+    type bin_t, lib_t, usr_t, null_device_t;
+    class process { transition fork getattr getcap getsched signal signull sigkill sigchld };
+    class process2 { nnp_transition nosuid_transition };
+    class capability sys_admin;
+    class fd use;
+    class service { start stop status };
+    class system status;
+    class dir { add_name create getattr lock open read remove_name rmdir search setattr write };
+    class file { append create entrypoint execute execute_no_trans getattr lock map open read rename setattr unlink write };
+    class lnk_file { getattr read };
+    class chr_file { getattr ioctl map open read write };
+    class fifo_file { getattr ioctl read write };
+    class sock_file { create getattr setattr unlink write };
+    class unix_stream_socket { accept bind connect connectto create getattr getopt ioctl listen read setopt shutdown write };
+    class unix_dgram_socket { connect create getattr sendto write };
+    class dbus send_msg;
+}
+
+attribute isg_unit_domain;
+attribute isg_service_domain;
+attribute isg_service_entry;
+attribute isg_service_runtime;
+attribute isg_service_state;
+type isgd_t, domain, isg_unit_domain, isg_service_domain;
+type isg_sim_t, domain, isg_unit_domain, isg_service_domain;
+type isg_plugin_t, domain, isg_unit_domain;
+type isgd_exec_t, file_type, exec_type, entry_type, non_security_file_type, non_auth_file_type, isg_service_entry;
+type isg_sim_exec_t, file_type, exec_type, entry_type, non_security_file_type, non_auth_file_type, isg_service_entry;
+type isg_plugin_exec_t, file_type, exec_type, entry_type, non_security_file_type, non_auth_file_type, isg_service_entry;
+type isgd_runtime_t, file_type, non_security_file_type, non_auth_file_type, isg_service_runtime;
+type isg_sim_runtime_t, file_type, non_security_file_type, non_auth_file_type, isg_service_runtime;
+type isgd_socket_t, file_type, non_security_file_type, non_auth_file_type;
+type isgd_lock_t, file_type, non_security_file_type, non_auth_file_type;
+type isg_plugin_runtime_t, file_type, non_security_file_type, non_auth_file_type, isg_service_runtime;
+type isg_plugin_unit_t, file_type, non_security_file_type, non_auth_file_type, systemd_unit_file_type;
+type isgd_state_t, file_type, non_security_file_type, non_auth_file_type, isg_service_state;
+type isg_sim_state_t, file_type, non_security_file_type, non_auth_file_type, isg_service_state;
+type isgd_conf_t, file_type, non_security_file_type, non_auth_file_type;
+
+role system_r types isgd_t;
+role system_r types isg_sim_t;
+role system_r types isg_plugin_t;
+type_transition init_t isgd_exec_t:process isgd_t;
+type_transition init_t isg_sim_exec_t:process isg_sim_t;
+type_transition init_t isg_plugin_exec_t:process isg_plugin_t;
+allow init_t isg_service_entry:file { execute getattr map open read };
+allow init_t isg_unit_domain:process { transition getattr getsched getcap signal signull sigkill };
+allow init_t isg_unit_domain:process2 { nnp_transition nosuid_transition };
+allow isgd_t isgd_exec_t:file { entrypoint execute getattr map open read };
+allow isg_sim_t isg_sim_exec_t:file { entrypoint execute getattr map open read };
+allow isg_plugin_t isg_plugin_exec_t:file { entrypoint execute getattr map open read };
+allow isg_unit_domain init_t:process sigchld;
+allow isg_unit_domain init_t:fd use;
+# Journal streams passed as stdout/stderr arrive as read/write socket FDs.
+allow isg_unit_domain init_t:unix_stream_socket { getattr getopt read write };
+allow isg_service_domain self:process { fork getattr getcap getsched signal signull sigchld };
+allow isg_service_domain self:unix_stream_socket { accept bind connect connectto create getattr getopt ioctl listen read setopt shutdown write };
+allow isg_service_domain { root_t var_t var_lib_t var_run_t device_t }:dir { getattr search };
+# ConfigStore opens each ancestor of /var/lib/isg with O_RDONLY|O_DIRECTORY.
+allow isgd_t { root_t var_t var_lib_t }:dir { open read };
+allow isg_service_domain urandom_device_t:chr_file { getattr open read };
+
+# systemd creates StateDirectory/RuntimeDirectory before exec and removes the
+# runtime sockets and directory after ExecStopPost.
+type_transition init_t var_lib_t:dir isgd_state_t "isg";
+type_transition init_t var_lib_t:dir isg_sim_state_t "isg-sim";
+type_transition init_t var_run_t:dir isgd_runtime_t "isg";
+type_transition init_t var_run_t:dir isg_sim_runtime_t "isg-sim";
+allow init_t isg_service_state:dir { create getattr open read search setattr };
+allow init_t isg_service_runtime:dir { add_name create getattr open read remove_name rmdir search setattr write };
+allow init_t { isg_service_runtime isgd_socket_t }:sock_file { getattr unlink };
+allow init_t isgd_lock_t:file { getattr unlink };
+
+allow isgd_t isgd_state_t:dir { add_name create getattr open read remove_name rmdir search setattr write };
+allow isgd_t isgd_state_t:file { append create getattr lock open read rename setattr unlink write };
+allow isg_sim_t isg_sim_state_t:dir { add_name create getattr open read remove_name rmdir search setattr write };
+allow isg_sim_t isg_sim_state_t:file { append create getattr lock open read rename setattr unlink write };
+
+allow isgd_t isgd_runtime_t:dir { add_name getattr open read remove_name search write };
+allow isgd_t isgd_runtime_t:sock_file { create getattr setattr unlink write };
+type_transition isgd_t isgd_runtime_t:sock_file isgd_socket_t "isgd.sock";
+allow isgd_t isgd_socket_t:sock_file { create getattr setattr unlink write };
+type_transition isgd_t isgd_runtime_t:file isgd_lock_t "isgd.sock.lock";
+allow isgd_t isgd_lock_t:file { create getattr lock open read write };
+
+# connect(2) requires write on the socket inode. RPC authorization uses the
+# peer's kernel credentials; login domains have no access to the control data.
+allow userdomain var_run_t:dir search;
+allow userdomain isgd_runtime_t:dir search;
+allow userdomain isgd_socket_t:sock_file { getattr write };
+allow userdomain isgd_t:unix_stream_socket connectto;
+allow userdomain isg_sim_exec_t:file { execute execute_no_trans getattr map open read };
+
+allow isg_sim_t isg_sim_runtime_t:dir { add_name getattr lock open read remove_name search write };
+allow isg_sim_t isg_sim_runtime_t:sock_file { create getattr setattr unlink write };
+allow isgd_t isg_sim_runtime_t:dir { getattr search };
+allow isgd_t isg_sim_runtime_t:sock_file { getattr write };
+allow isgd_t isg_sim_t:unix_stream_socket connectto;
+# The private simulator notifies PID 1 only after binding its socket.
+allow isg_sim_t self:unix_dgram_socket { connect create getattr write };
+allow isg_sim_t init_t:unix_dgram_socket sendto;
+# On EL8, PID 1 can inherit /run/systemd/notify with a kernel_t socket SID.
+allow isg_sim_t kernel_t:unix_dgram_socket sendto;
+allow isg_sim_t init_var_run_t:dir search;
+allow isg_sim_t init_var_run_t:sock_file write;
+# SO_PEERSEC identifies the controller domain. Its cmdline distinguishes the
+# recovery invocation; observers need no inspection of their processes.
+allow isg_sim_t proc_t:dir search;
+allow isg_sim_t proc_t:lnk_file { getattr read };
+allow isg_sim_t { self isgd_t }:dir search;
+allow isg_sim_t { self isgd_t }:file { getattr open read };
+
+# Only isg-plugin-*.service unit fragments installed by the administrator are
+# labeled for start/stop. systemctl executes within the existing daemon domain.
+allow isgd_t systemd_systemctl_exec_t:file { execute execute_no_trans getattr map open read };
+allow isgd_t init_var_run_t:dir { getattr search };
+allow isgd_t init_var_run_t:sock_file write;
+allow isgd_t init_t:system status;
+allow isgd_t isg_plugin_unit_t:service { start stop status };
+allow isgd_t systemd_unit_file_type:dir { getattr search };
+allow isgd_t { bin_t lib_t usr_t etc_t }:dir { getattr search };
+# systemd 239 exposes ExecStart prefixes in the installed unit text.
+allow isgd_t isg_plugin_unit_t:file { getattr open read };
+allow isgd_t isg_plugin_exec_t:file { getattr open read };
+allow isgd_t self:fifo_file { getattr ioctl read write };
+allow isgd_t self:process sigkill;
+allow isgd_t null_device_t:chr_file { getattr open read write };
+type_transition isgd_t isgd_runtime_t:dir isg_plugin_runtime_t;
+allow isgd_t isg_plugin_runtime_t:dir { add_name create getattr open read remove_name rmdir search setattr write };
+allow isgd_t isg_plugin_runtime_t:sock_file { create getattr setattr unlink write };
+allow isg_plugin_t { var_run_t isgd_runtime_t isg_plugin_runtime_t }:dir search;
+allow isg_plugin_t isg_plugin_runtime_t:sock_file { getattr write };
+allow isg_plugin_t self:unix_stream_socket { connect create getattr getopt read setopt shutdown write };
+allow isg_plugin_t isgd_t:unix_stream_socket connectto;
+
+# Kernel boot ID, NSS local group database and root-owned provider manifests.
+allow isgd_t { sysctl_t sysctl_kernel_t etc_t isgd_conf_t }:dir search;
+allow isgd_t { sysctl_kernel_t etc_t passwd_file_t isgd_conf_t }:file { getattr open read };
+allow isgd_t etc_t:lnk_file { getattr read };
+
+# NVML probes driver and PCI topology, then talks to devices labeled by EL.
+# The unit also restricts device opens to the NVIDIA frontend character major.
+allow isgd_t self:capability sys_admin;
+allow isgd_t { proc_t sysfs_t }:dir { getattr open read search };
+allow isgd_t { proc_t sysfs_t }:file { getattr open read };
+allow isgd_t { proc_t sysfs_t }:lnk_file { getattr read };
+allow isgd_t xserver_misc_device_t:chr_file { getattr ioctl map open read write };
+allowxperm isgd_t xserver_misc_device_t:chr_file ioctl { 0x4600-0x46ff };
+
+# The system bus socket may have been opened by PID 1 before the broker
+# inherited it. The broker, login manager and service manager are the peers.
+allow isgd_t system_dbusd_var_run_t:dir search;
+allow isgd_t system_dbusd_var_run_t:sock_file { getattr write };
+allow isgd_t { system_dbusd_t init_t }:unix_stream_socket connectto;
+allow isgd_t { system_dbusd_t systemd_logind_t init_t }:dbus send_msg;
+allow { system_dbusd_t systemd_logind_t init_t } isgd_t:dbus send_msg;
+allow isgd_t systemd_logind_t:fd use;
+allow isgd_t systemd_logind_inhibit_var_run_t:fifo_file { getattr write };
+
+optional {
+    require { type machineid_t; }
+    allow isgd_t machineid_t:file { getattr open read };
+}

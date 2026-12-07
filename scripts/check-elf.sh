@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+if [[ $# != 1 ]]; then
+    echo "Usage: bash scripts/check-elf.sh RELEASE_DIRECTORY" >&2
+    exit 2
+fi
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+cd -- "$1"
+for binary in isgd isgctl isg-sim; do
+    if [[ ! -f $binary || -L $binary || ! -x $binary ]]; then
+        echo "Missing executable release file: $binary" >&2
+        exit 1
+    fi
+done
+# Compute the fixed package inventory, never follow paths supplied by a checksum file.
+sha256sum isgd isgctl isg-sim BUILD-INFO | diff -u -- SHA256SUMS -
+exec python3 -B "$here/inspect-elf.py" "$PWD"

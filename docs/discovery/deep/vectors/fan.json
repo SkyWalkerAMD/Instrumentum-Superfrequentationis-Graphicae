@@ -1,0 +1,282 @@
+{
+  "schema_version": 1,
+  "suite": "fan",
+  "cases": [
+    {
+      "id": "fan-curve-duplicate-step",
+      "basis": "observed",
+      "operation": "curve",
+      "input": {
+        "points": [[40, 30], [60, 60], [60, 75], [80, 85]],
+        "mode": "step",
+        "query_c": [39, 50, 59, 60, 61, 80, 83]
+      },
+      "expected": {"raw_pct": [30, 30, 30, 75, 75, 85, 85]},
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "曲线如何取值"}
+    },
+    {
+      "id": "fan-curve-duplicate-linear",
+      "basis": "observed",
+      "operation": "curve",
+      "input": {
+        "points": [[40, 30], [60, 60], [60, 75], [80, 85]],
+        "mode": "linear",
+        "query_c": [39, 50, 59, 60, 61, 80, 83]
+      },
+      "expected": {"raw_pct": [30, 45, 58.5, 75, 75.5, 85, 85]},
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "曲线如何取值"}
+    },
+    {
+      "id": "fan-curve-fractions",
+      "basis": "observed",
+      "operation": "curve",
+      "input": {"points": [[50, 20], [54, 31]], "mode": "linear", "query_c": [51, 52, 53, 54]},
+      "expected": {"raw_pct": [22.75, 25.5, 28.25, 31]},
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "曲线如何取值"}
+    },
+    {
+      "id": "fan-curve-empty",
+      "basis": "observed",
+      "operation": "curve",
+      "input": {"points": [], "mode": "linear", "query_c": [55]},
+      "expected": {"raw_pct": [null]},
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "曲线如何取值"}
+    },
+    {
+      "id": "fan-curve-single",
+      "basis": "observed",
+      "operation": "curve",
+      "input": {"points": [[55, 45]], "mode": "step", "query_c": [30, 55, 90]},
+      "expected": {"raw_pct": [45, 45, 45]},
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "曲线如何取值"}
+    },
+    {
+      "id": "fan-strict-hysteresis",
+      "basis": "observed",
+      "operation": "ticks",
+      "input": {
+        "mode": "independent",
+        "lower_pct": 0,
+        "upper_pct": 0,
+        "zero_override": false,
+        "force_each": false,
+        "channels": [{"enabled": true, "points": [[50, 40], [75, 90]], "mode": "linear", "hysteresis_c": 3, "cache": [80, 70]}],
+        "events": [
+          {"temp_c": 68, "force": false, "driver_ok": true},
+          {"temp_c": 67, "force": false, "driver_ok": true},
+          {"temp_c": 66, "force": false, "driver_ok": true},
+          {"temp_c": 67, "force": false, "driver_ok": true}
+        ]
+      },
+      "expected": {
+        "history": [
+          {"requests": [], "cache": [[80, 70]]},
+          {"requests": [], "cache": [[80, 70]]},
+          {"requests": [["duty", [0], 72]], "cache": [[72, 66]]},
+          {"requests": [["duty", [0], 74]], "cache": [[74, 67]]}
+        ]
+      },
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "一次软件更新的判定顺序"}
+    },
+    {
+      "id": "fan-force-once",
+      "basis": "observed",
+      "operation": "ticks",
+      "input": {
+        "mode": "independent",
+        "lower_pct": 0,
+        "upper_pct": 0,
+        "zero_override": false,
+        "force_each": false,
+        "channels": [{"enabled": true, "points": [[50, 40], [75, 90]], "mode": "linear", "hysteresis_c": 3, "cache": [80, 70]}],
+        "events": [
+          {"temp_c": 67, "force": true, "driver_ok": true},
+          {"temp_c": 65, "force": false, "driver_ok": true},
+          {"temp_c": 67, "force": true, "driver_ok": true}
+        ]
+      },
+      "expected": {
+        "history": [
+          {"requests": [["duty", [0], 74]], "cache": [[74, 67]]},
+          {"requests": [], "cache": [[74, 67]]},
+          {"requests": [["duty", [0], 74]], "cache": [[74, 67]]}
+        ]
+      },
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "一次软件更新的判定顺序"}
+    },
+    {
+      "id": "fan-rejected-dedup",
+      "basis": "observed",
+      "operation": "ticks",
+      "input": {
+        "mode": "independent",
+        "lower_pct": 0,
+        "upper_pct": 0,
+        "zero_override": false,
+        "force_each": false,
+        "channels": [
+          {"enabled": true, "points": [[50, 40], [75, 90]], "mode": "linear", "hysteresis_c": 3, "cache": [null, 0]}
+        ],
+        "events": [
+          {"temp_c": 70, "force": false, "driver_ok": false},
+          {"temp_c": 70, "force": false, "driver_ok": true},
+          {"temp_c": 70, "force": true, "driver_ok": true}
+        ]
+      },
+      "expected": {
+        "history": [
+          {"requests": [["duty", [0], 80]], "cache": [[80, 70]]},
+          {"requests": [], "cache": [[80, 70]]},
+          {"requests": [["duty", [0], 80]], "cache": [[80, 70]]}
+        ]
+      },
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "一次软件更新的判定顺序"}
+    },
+    {
+      "id": "fan-zero-before-floor",
+      "basis": "observed",
+      "operation": "ticks",
+      "input": {
+        "mode": "independent",
+        "lower_pct": 30,
+        "upper_pct": 0,
+        "zero_override": true,
+        "force_each": false,
+        "channels": [{"enabled": true, "points": [[50, 0], [60, 25]], "mode": "step", "hysteresis_c": 0, "cache": [30, 60]}],
+        "events": [
+          {"temp_c": 59, "force": false, "driver_ok": true},
+          {"temp_c": 59, "force": true, "driver_ok": true},
+          {"temp_c": 60, "force": false, "driver_ok": true}
+        ]
+      },
+      "expected": {
+        "history": [
+          {"requests": [], "cache": [[30, 60]]},
+          {"requests": [["auto", [0]]], "cache": [[30, 59]]},
+          {"requests": [], "cache": [[30, 59]]}
+        ]
+      },
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "一次软件更新的判定顺序"}
+    },
+    {
+      "id": "fan-fraction-to-auto",
+      "basis": "observed",
+      "operation": "ticks",
+      "input": {
+        "mode": "independent",
+        "lower_pct": 30,
+        "upper_pct": 0,
+        "zero_override": true,
+        "force_each": false,
+        "channels": [{"enabled": true, "points": [[50, 0], [54, 3]], "mode": "linear", "hysteresis_c": 0, "cache": [null, 0]}],
+        "events": [{"temp_c": 51, "force": true, "driver_ok": true}, {"temp_c": 54, "force": true, "driver_ok": true}]
+      },
+      "expected": {
+        "history": [
+          {"requests": [["auto", [0]]], "cache": [[30, 51]]},
+          {"requests": [["duty", [0], 30]], "cache": [[30, 54]]}
+        ]
+      },
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "一次软件更新的判定顺序"}
+    },
+    {
+      "id": "fan-force-each-and-upper-limit",
+      "basis": "observed",
+      "operation": "ticks",
+      "input": {
+        "mode": "independent",
+        "lower_pct": 0,
+        "upper_pct": 65,
+        "zero_override": false,
+        "force_each": true,
+        "channels": [{"enabled": true, "points": [[50, 40], [75, 90]], "mode": "linear", "hysteresis_c": 3, "cache": [65, 70]}],
+        "events": [{"temp_c": 69, "force": false, "driver_ok": true}, {"temp_c": 67, "force": false, "driver_ok": true}]
+      },
+      "expected": {
+        "history": [
+          {"requests": [["duty", [0], 65]], "cache": [[65, 69]]},
+          {"requests": [["duty", [0], 65]], "cache": [[65, 67]]}
+        ]
+      },
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "一次软件更新的判定顺序"}
+    },
+    {
+      "id": "fan-independent-channels",
+      "basis": "observed",
+      "operation": "ticks",
+      "input": {
+        "mode": "independent",
+        "lower_pct": 0,
+        "upper_pct": 0,
+        "zero_override": false,
+        "force_each": false,
+        "channels": [
+          {"enabled": true, "points": [[50, 40], [75, 90]], "mode": "linear", "hysteresis_c": 3, "cache": [80, 70]},
+          {"enabled": true, "points": [[50, 30], [75, 80]], "mode": "linear", "hysteresis_c": 1, "cache": [70, 70]},
+          {"enabled": false, "points": [[50, 20], [54, 31]], "mode": "linear", "hysteresis_c": 0, "cache": [null, 0]}
+        ],
+        "events": [
+          {"temp_c": 68, "force": false, "driver_ok": true},
+          {"temp_c": 67, "force": false, "driver_ok": true},
+          {"temp_c": 71, "force": false, "driver_ok": true}
+        ]
+      },
+      "expected": {
+        "history": [
+          {"requests": [["duty", [1], 66]], "cache": [[80, 70], [66, 68], [null, 0]]},
+          {"requests": [], "cache": [[80, 70], [66, 68], [null, 0]]},
+          {"requests": [["duty", [0], 82], ["duty", [1], 72]], "cache": [[82, 71], [72, 71], [null, 0]]}
+        ]
+      },
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "同步和独立风扇"}
+    },
+    {
+      "id": "fan-sync-broadcast",
+      "basis": "observed",
+      "operation": "ticks",
+      "input": {
+        "mode": "sync",
+        "lower_pct": 0,
+        "upper_pct": 0,
+        "zero_override": false,
+        "force_each": false,
+        "channels": [
+          {"enabled": true, "points": [[50, 20], [54, 31]], "mode": "linear", "hysteresis_c": 0, "cache": [null, 0]},
+          {"enabled": false, "points": [[50, 40], [75, 90]], "mode": "linear", "hysteresis_c": 3, "cache": [null, 0]}
+        ],
+        "events": [
+          {"temp_c": 52, "force": false, "driver_ok": true},
+          {"temp_c": 52, "force": false, "driver_ok": true},
+          {"temp_c": 53, "force": false, "driver_ok": true}
+        ]
+      },
+      "expected": {
+        "history": [
+          {"requests": [["duty", [0, 1], 25]], "cache": [[25, 52]]},
+          {"requests": [], "cache": [[25, 52]]},
+          {"requests": [["duty", [0, 1], 28]], "cache": [[28, 53]]}
+        ]
+      },
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "同步和独立风扇"}
+    },
+    {
+      "id": "fan-sync-disabled-leader",
+      "basis": "observed",
+      "operation": "ticks",
+      "input": {
+        "mode": "sync",
+        "lower_pct": 0,
+        "upper_pct": 0,
+        "zero_override": false,
+        "force_each": false,
+        "channels": [
+          {"enabled": false, "points": [[50, 20], [54, 31]], "mode": "linear", "hysteresis_c": 0, "cache": [null, 0]},
+          {"enabled": true, "points": [[50, 40], [75, 90]], "mode": "linear", "hysteresis_c": 0, "cache": [null, 0]}
+        ],
+        "events": [{"temp_c": 52, "force": true, "driver_ok": true}]
+      },
+      "expected": {"history": [{"requests": [], "cache": [[null, 0]]}]},
+      "source": {"document": "06-fan-control-exact-fsm.md", "section": "同步和独立风扇"}
+    }
+  ]
+}

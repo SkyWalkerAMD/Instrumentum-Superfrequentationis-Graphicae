@@ -1,0 +1,45 @@
+[Unit]
+Description=ISG GPU control and telemetry
+After=systemd-modules-load.service nvidia-persistenced.service dbus.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+SELinuxContext=system_u:system_r:isgd_t:s0
+# systemd expands this root-owned argument list identically for both processes.
+Environment="ISG_BACKEND_ARGS="
+ExecStart=/usr/sbin/isgd $ISG_BACKEND_ARGS
+ExecStopPost=/usr/sbin/isgd --recover-fans $ISG_BACKEND_ARGS
+Restart=on-failure
+RestartSec=2s
+RuntimeDirectory=isg
+RuntimeDirectoryMode=0755
+StateDirectory=isg
+StateDirectoryMode=0700
+UMask=0077
+
+# NVIDIA's Linux resource manager checks capable(CAP_SYS_ADMIN) for admin calls.
+CapabilityBoundingSet=CAP_SYS_ADMIN
+DevicePolicy=closed
+DeviceAllow=char-nvidia-frontend rw
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @module @raw-io @reboot @swap @debug
+SystemCallErrorNumber=ENOSYS
+
+[Install]
+WantedBy=multi-user.target

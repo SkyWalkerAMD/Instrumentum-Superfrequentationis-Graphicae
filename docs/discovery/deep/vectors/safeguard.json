@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "suite": "safeguard",
+  "cases": [
+    {
+      "id": "safeguard-strict-thresholds",
+      "basis": "observed",
+      "operation": "pin_alarm",
+      "input": {"pin_limit_a": 12, "spread_limit_a": 5.5, "ports_a": [[12, 12, 12, 12, 12, 12], [5, 10.5, 8, 8, 8, 8]]},
+      "expected": {"alarm": [0, 0]},
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "单个插口的软件判据（Verified by REA）"}
+    },
+    {
+      "id": "safeguard-over-thresholds",
+      "basis": "observed",
+      "operation": "pin_alarm",
+      "input": {
+        "pin_limit_a": 12,
+        "spread_limit_a": 5.5,
+        "ports_a": [[12.25, 12.25, 12.25, 12.25, 12.25, 12.25], [5, 10.75, 8, 8, 8, 8]]
+      },
+      "expected": {"alarm": [1, 1]},
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "单个插口的软件判据（Verified by REA）"}
+    },
+    {
+      "id": "safeguard-invalid-pins",
+      "basis": "observed",
+      "operation": "pin_alarm",
+      "input": {
+        "pin_limit_a": 12,
+        "spread_limit_a": 5.5,
+        "ports_a": [[null, null, null, null, null, null], [null, 11.5, null, null, null, null]]
+      },
+      "expected": {"alarm": [0, 0]},
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "单个插口的软件判据（Verified by REA）"}
+    },
+    {
+      "id": "safeguard-ports-isolated",
+      "basis": "observed",
+      "operation": "pin_alarm",
+      "input": {"pin_limit_a": 12, "spread_limit_a": 5.5, "ports_a": [[1, 1, 1, 1, 1, 1], [10, 10, 10, 10, 10, 10]]},
+      "expected": {"alarm": [0, 0]},
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "单个插口的软件判据（Verified by REA）"}
+    },
+    {
+      "id": "safeguard-firmware-cache",
+      "basis": "observed",
+      "operation": "hid",
+      "input": {
+        "mode": "firmware",
+        "pin_limit_a": 12,
+        "spread_limit_a": 5.5,
+        "initial": {"timestamp_ms": 0, "pins_a": [[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]], "firmware": [0, 0]},
+        "events": [
+          {"at_ms": 0, "pins_a": [[14, 14, 14, 14, 14, 14], [13, 13, 13, 13, 13, 13]], "firmware": [2, 3]},
+          {"at_ms": 10, "pins_a": [[8, 8, 8, 8, 8, 8], [13, 13, 13, 13, 13, 13]], "firmware": [7, 0]},
+          {"at_ms": 20, "pins_a": [[9, 9, 9, 9, 9, 9], [8, 8, 8, 8, 8, 8]], "firmware": null},
+          {"at_ms": 20, "pins_a": [[11, 11, 11, 11, 11, 11], [11, 11, 11, 11, 11, 11]], "firmware": [0, 1]},
+          {"at_ms": 30, "pins_a": null, "firmware": [0, 1]},
+          {"at_ms": 40, "pins_a": [[7, 7, 7, 7, 7, 7], [7, 7, 7, 7, 7, 7]], "firmware": [0, 2]}
+        ]
+      },
+      "expected": {
+        "frames": [
+          {"queries": [], "first_pin_a": [0, 0], "alarm": [0, 0]},
+          {"queries": ["telemetry", "firmware"], "first_pin_a": [8, 13], "alarm": [1, 0]},
+          {"queries": ["telemetry", "firmware"], "first_pin_a": [9, 8], "alarm": [1, 0]},
+          {"queries": [], "first_pin_a": [9, 8], "alarm": [1, 0]},
+          {"queries": ["telemetry"], "first_pin_a": [9, 8], "alarm": [1, 0]},
+          {"queries": ["telemetry", "firmware"], "first_pin_a": [7, 7], "alarm": [0, 1]}
+        ]
+      },
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "缓存与失联"}
+    },
+    {
+      "id": "safeguard-software-cache",
+      "basis": "observed",
+      "operation": "hid",
+      "input": {
+        "mode": "software",
+        "pin_limit_a": 12,
+        "spread_limit_a": 5.5,
+        "initial": {"timestamp_ms": 0, "pins_a": [[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]], "firmware": [0, 0]},
+        "events": [
+          {"at_ms": 10, "pins_a": [[13, 13, 13, 13, 13, 13], [8, 8, 8, 8, 8, 8]], "firmware": [0, 1]},
+          {"at_ms": 20, "pins_a": null, "firmware": [0, 1]},
+          {"at_ms": 20, "pins_a": [[8, 8, 8, 8, 8, 8], [13, 13, 13, 13, 13, 13]], "firmware": [0, 1]},
+          {"at_ms": 30, "pins_a": [[8, 8, 8, 8, 8, 8], [13, 13, 13, 13, 13, 13]], "firmware": [0, 0]}
+        ]
+      },
+      "expected": {
+        "frames": [
+          {"queries": ["telemetry"], "first_pin_a": [13, 8], "alarm": [1, 0]},
+          {"queries": ["telemetry"], "first_pin_a": [13, 8], "alarm": [1, 0]},
+          {"queries": [], "first_pin_a": [13, 8], "alarm": [1, 0]},
+          {"queries": ["telemetry"], "first_pin_a": [8, 13], "alarm": [0, 1]}
+        ]
+      },
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "缓存与失联"}
+    },
+    {
+      "id": "safeguard-independent-freshness",
+      "basis": "isg",
+      "operation": "freshness",
+      "input": {
+        "ttl_ms": 100,
+        "initial": {"current": [null, null, true], "firmware": [null, null, true]},
+        "events": [
+          {"at_ms": 0, "current": ["reuse"], "firmware": ["reuse"]},
+          {"at_ms": 5, "current": ["ok", 8], "firmware": ["ok", 1]},
+          {"at_ms": 45, "current": ["ok", 9], "firmware": ["error"]},
+          {"at_ms": 60, "current": ["reuse"], "firmware": ["reuse"]},
+          {"at_ms": 105, "current": ["reuse"], "firmware": ["ok", 0]},
+          {"at_ms": 144, "current": ["reuse"], "firmware": ["reuse"]},
+          {"at_ms": 145, "current": ["reuse"], "firmware": ["reuse"]},
+          {"at_ms": 155, "current": ["ok", 0], "firmware": ["ok", 0]}
+        ]
+      },
+      "expected": {
+        "frames": [
+          {"current": [null, null, true], "firmware": [null, null, true], "usable_alarm": null},
+          {"current": [8, 5, false], "firmware": [1, 5, false], "usable_alarm": 1},
+          {"current": [9, 45, false], "firmware": [1, 5, true], "usable_alarm": null},
+          {"current": [9, 45, false], "firmware": [1, 5, true], "usable_alarm": null},
+          {"current": [9, 45, false], "firmware": [0, 105, false], "usable_alarm": 0},
+          {"current": [9, 45, false], "firmware": [0, 105, false], "usable_alarm": 0},
+          {"current": [9, 45, true], "firmware": [0, 105, false], "usable_alarm": 0},
+          {"current": [0, 155, false], "firmware": [0, 155, false], "usable_alarm": 0}
+        ]
+      },
+      "source": {"document": "11-telemetry-scheduler-and-bus.md", "section": "Linux 逐源总线契约"}
+    },
+    {
+      "id": "safeguard-timer-equality-rearm",
+      "basis": "observed",
+      "operation": "host_alarm",
+      "input": {
+        "filter": "off",
+        "initial_window": [],
+        "initial_value": 0,
+        "delay_ms": 5000,
+        "high_threshold": 1,
+        "events": [
+          {"at_ms": 1000, "sample": 1, "launch_ok": true},
+          {"at_ms": 5999, "sample": null, "launch_ok": true},
+          {"at_ms": 6000, "sample": null, "launch_ok": false},
+          {"at_ms": 7000, "sample": 1, "launch_ok": true},
+          {"at_ms": 7001, "sample": 0, "launch_ok": true},
+          {"at_ms": 7050, "sample": 1, "launch_ok": true},
+          {"at_ms": 12050, "sample": null, "launch_ok": true}
+        ]
+      },
+      "expected": {"monitored": [1, 1, 1, 1, 0, 1, 1], "attempts": [[6000, false], [12050, true]]},
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "过滤、等待与解除"}
+    },
+    {
+      "id": "safeguard-timer-reset-before-due",
+      "basis": "observed",
+      "operation": "host_alarm",
+      "input": {
+        "filter": "off",
+        "initial_window": [],
+        "initial_value": 0,
+        "delay_ms": 5000,
+        "high_threshold": 1,
+        "events": [
+          {"at_ms": 1000, "sample": 1, "launch_ok": true},
+          {"at_ms": 5999, "sample": 0, "launch_ok": true},
+          {"at_ms": 6000, "sample": 1, "launch_ok": true},
+          {"at_ms": 10999, "sample": null, "launch_ok": true},
+          {"at_ms": 11000, "sample": null, "launch_ok": true}
+        ]
+      },
+      "expected": {"monitored": [1, 0, 1, 1, 1], "attempts": [[11000, true]]},
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "过滤、等待与解除"}
+    },
+    {
+      "id": "safeguard-mean-window-before-timer",
+      "basis": "observed",
+      "operation": "host_alarm",
+      "input": {
+        "filter": "mean4",
+        "initial_window": [0, 0, 0, 0],
+        "initial_value": 0,
+        "delay_ms": 5000,
+        "high_threshold": 1,
+        "events": [
+          {"at_ms": 1000, "sample": 1, "launch_ok": true},
+          {"at_ms": 2000, "sample": 1, "launch_ok": true},
+          {"at_ms": 3000, "sample": 1, "launch_ok": true},
+          {"at_ms": 4000, "sample": 1, "launch_ok": true},
+          {"at_ms": 8999, "sample": null, "launch_ok": true},
+          {"at_ms": 9000, "sample": null, "launch_ok": true}
+        ]
+      },
+      "expected": {"monitored": [0.25, 0.5, 0.75, 1, 1, 1], "attempts": [[9000, true]]},
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "过滤、等待与解除"}
+    },
+    {
+      "id": "safeguard-emergency-floor",
+      "basis": "observed",
+      "operation": "power_cap",
+      "input": {
+        "limits": [
+          {"unit": "pct", "min": 40, "max": 110, "current": 100, "capable": true},
+          {"unit": "pct", "min": 80, "max": 110, "current": 100, "capable": true},
+          {"unit": "pct", "min": 40, "max": 70, "current": 65, "capable": true},
+          {"unit": "pct", "min": 40, "max": 110, "current": 60, "capable": true},
+          {"unit": "pp", "min": -10, "max": 15, "current": 0, "capable": true},
+          {"unit": "pp", "min": -40, "max": 15, "current": -35, "capable": true},
+          {"unit": "pct", "min": 40, "max": 75, "current": 75, "capable": true},
+          {"unit": "pct", "min": 40, "max": 110, "current": 100, "capable": false}
+        ]
+      },
+      "expected": {
+        "outcomes": [
+          {"candidate": 75, "field_target": 75},
+          {"candidate": 80, "field_target": 80},
+          {"candidate": 75, "field_target": null},
+          {"candidate": 75, "field_target": 75},
+          {"candidate": -10, "field_target": -10},
+          {"candidate": -25, "field_target": -25},
+          {"candidate": 75, "field_target": 75},
+          {"candidate": null, "field_target": null}
+        ]
+      },
+      "source": {"document": "05-safeguard-protocol-and-fsm.md", "section": "应急功率请求（Verified by REA）"}
+    },
+    {
+      "id": "safeguard-never-relax-cap",
+      "basis": "isg",
+      "operation": "power_cap",
+      "input": {
+        "limits": [
+          {"unit": "pct", "min": 40, "max": 110, "current": 100, "capable": true},
+          {"unit": "pct", "min": 80, "max": 110, "current": 100, "capable": true},
+          {"unit": "pct", "min": 40, "max": 70, "current": 65, "capable": true},
+          {"unit": "pct", "min": 40, "max": 110, "current": 60, "capable": true},
+          {"unit": "pp", "min": -10, "max": 15, "current": 0, "capable": true},
+          {"unit": "pp", "min": -40, "max": 15, "current": -35, "capable": true},
+          {"unit": "pct", "min": 40, "max": 75, "current": 75, "capable": true},
+          {"unit": "pct", "min": 40, "max": 110, "current": 100, "capable": false},
+          {"unit": "pct", "min": 40, "max": 110, "current": null, "capable": true}
+        ]
+      },
+      "expected": {
+        "outcomes": [
+          {"candidate": 75, "field_target": 75},
+          {"candidate": 80, "field_target": 80},
+          {"candidate": 75, "field_target": null},
+          {"candidate": 75, "field_target": null},
+          {"candidate": -10, "field_target": -10},
+          {"candidate": -25, "field_target": null},
+          {"candidate": 75, "field_target": null},
+          {"candidate": null, "field_target": null},
+          {"candidate": 75, "field_target": null}
+        ]
+      },
+      "source": {"document": "13-golden-test-vectors.md", "section": "供电保护"}
+    }
+  ]
+}

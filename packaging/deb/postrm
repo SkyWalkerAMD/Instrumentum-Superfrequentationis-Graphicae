@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    remove|purge)
+        if [ "$1" = purge ]; then
+            deb-systemd-helper purge isgd.service >/dev/null
+            deb-systemd-helper unmask isgd.service >/dev/null
+        fi
+        if [ -d /run/systemd/system ]; then systemctl --system daemon-reload; fi
+        if [ -S /run/udev/control ]; then udevadm control --reload-rules; fi
+        ;;
+esac

@@ -1,0 +1,214 @@
+//! Synthetic Linux GPU/HID equipment. The device process owns the controls and the clock.
+mod device;
+mod machine;
+mod rule_file;
+pub mod scanner;
+mod sensors;
+#[cfg(target_os = "linux")]
+mod socket;
+mod storage;
+
+pub use machine::{Effect, Program, Rule};
+pub use rule_file::parse_event;
+pub use sensors::{HidPacket, HidReport};
+#[cfg(target_os = "linux")]
+pub use socket::{inspect_socket, program_named_socket, program_socket, serve, VirtualClient};
+
+use isg_nvml_hal::{GpuBackend, TransactionCache};
+use isg_protocol::*;
+use machine::{Actor, Machine};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::BufReader;
+use std::path::Path;
+use storage::Directory;
+
+fn io_error(e: impl std::fmt::Display) -> IsgError {
+    IsgError::new(ErrorKind::Io, e.to_string())
+}
+
+pub struct VirtualHardware {
+    dir: Directory,
+    state: Machine,
+    producer: bool,
+    actor: Actor,
+    handles: BTreeMap<PciBdf, DeviceIdentity>,
+    cache: TransactionCache,
+}
+impl VirtualHardware {
+    pub fn open(dir: &Path, family: &str, driver: u32) -> IsgResult<Self> {
+        let storage = Directory::open(dir, true).map_err(|e| match e.kind() {
+            std::io::ErrorKind::Unsupported => IsgError::unsupported(e.to_string()),
+            std::io::ErrorKind::PermissionDenied => {
+                IsgError::new(ErrorKind::Permission, e.to_string())
+            }
+            _ => io_error(e),
+        })?;
+        Self::open_directory(storage, family, driver)
+    }
+    fn open_directory(dir: Directory, family: &str, driver: u32) -> IsgResult<Self> {
+        dir.checked_entries().map_err(io_error)?;
+        let guard = dir.lock_file("equipment.lock").map_err(io_error)?;
+        guard.lock().map_err(io_error)?;
+        let state = match dir.state().map_err(io_error)? {
+            Some(file) => {
+                serde_json::from_reader::<_, Machine>(BufReader::new(file)).map_err(io_error)?
+            }
+            None => {
+                let s = Machine::new(family, driver)?;
+                dir.save(&s).map_err(io_error)?;
+                s
+            }
+        };
+        if state.schema_version != 1 {
+            return Err(IsgError::unsupported("unknown virtual equipment schema"));
+        }
+        let handles = state
+            .devices
+            .iter()
+            .filter(|d| d.online)
+            .map(|d| (d.identity.bdf.clone(), d.identity.clone()))
+            .collect();
+        Ok(Self {
+            dir,
+            state,
+            producer: false,
+            actor: Actor::default(),
+            handles,
+            cache: TransactionCache::default(),
+        })
+    }
+    fn modify<T>(&mut self, action: impl FnOnce(&mut Machine) -> IsgResult<T>) -> IsgResult<T> {
+        let producer_guard = self.dir.lock_file("producer.lock").map_err(io_error)?;
+        if !self.producer {
+            producer_guard.try_lock_shared().map_err(|_| {
+                IsgError::new(ErrorKind::Conflict, "use the active simulator socket")
+            })?;
+        }
+        let guard = self.dir.lock_file("equipment.lock").map_err(io_error)?;
+        guard.lock().map_err(io_error)?;
+        let mut next = if self.producer {
+            self.state.clone()
+        } else {
+            serde_json::from_reader(BufReader::new(
+                self.dir
+                    .state()
+                    .map_err(io_error)?
+                    .ok_or_else(|| io_error("equipment snapshot disappeared"))?,
+            ))
+            .map_err(io_error)?
+        };
+        let result = action(&mut next);
+        self.dir.save(&next).map_err(io_error)?;
+        self.state = next;
+        result
+    }
+    // A cached sample can be polled repeatedly without rewriting the entire audit history.
+    #[cfg(target_os = "linux")]
+    fn poll<T>(&mut self, action: impl FnOnce(&mut Machine) -> IsgResult<T>) -> IsgResult<T> {
+        let sensors = self.state.sensors.clone();
+        let psu = self.state.psu.clone();
+        let out = action(&mut self.state);
+        if sensors != self.state.sensors || psu != self.state.psu {
+            if let Err(e) = self.dir.save(&self.state) {
+                self.state.sensors = sensors;
+                self.state.psu = psu;
+                return Err(io_error(e));
+            }
+        }
+        out
+    }
+    pub fn inspect(&self) -> Value {
+        self.state.inspect()
+    }
+    pub fn program(&mut self, bdf: &PciBdf, event: &Program) -> IsgResult<()> {
+        let a = self.actor.clone();
+        self.modify(|m| m.program(bdf, event, &a))
+    }
+    fn handle(&self, bdf: &PciBdf) -> IsgResult<DeviceIdentity> {
+        self.handles
+            .get(bdf)
+            .cloned()
+            .ok_or_else(|| IsgError::new(ErrorKind::DeviceLost, "enumerate a fresh GPU handle"))
+    }
+}
+impl GpuBackend for VirtualHardware {
+    fn devices(&mut self) -> IsgResult<Vec<DeviceCaps>> {
+        let caps = self.state.caps()?;
+        self.handles = caps
+            .iter()
+            .map(|d| (d.identity.bdf.clone(), d.identity.clone()))
+            .collect();
+        Ok(caps)
+    }
+    fn read(&mut self, bdf: &PciBdf, field: &Field) -> IsgResult<Setting> {
+        let id = self.handle(bdf)?;
+        let a = self.actor.clone();
+        self.modify(|m| {
+            m.identity(&id)?;
+            m.access(bdf, field, None, &a)?
+                .ok_or_else(|| IsgError::new(ErrorKind::Readback, "missing response"))
+        })
+    }
+    fn write(&mut self, bdf: &PciBdf, setting: &Setting) -> IsgResult<()> {
+        let id = self.handle(bdf)?;
+        let a = self.actor.clone();
+        self.modify(|m| {
+            m.identity(&id)?;
+            m.access(bdf, &setting.field(), Some(setting), &a).map(drop)
+        })
+    }
+    fn readings(&mut self, bdf: &PciBdf, bus_epoch: u64, _now_ns: u64) -> IsgResult<Vec<Reading>> {
+        let id = self.handle(bdf)?;
+        self.modify(|m| {
+            m.identity(&id)?;
+            m.readings(bdf, bus_epoch)
+        })
+    }
+    fn psu(&mut self, bdf: &PciBdf, _now_ns: u64) -> IsgResult<Option<PsuFrame>> {
+        let id = self.handle(bdf)?;
+        self.modify(|m| {
+            m.identity(&id)?;
+            m.psu(bdf, None)
+        })
+    }
+    fn psu_for(
+        &mut self,
+        bdf: &PciBdf,
+        connector: &str,
+        _now_ns: u64,
+    ) -> IsgResult<Option<PsuFrame>> {
+        let id = self.handle(bdf)?;
+        self.modify(|m| {
+            m.identity(&id)?;
+            m.psu(bdf, Some(connector))
+        })
+    }
+    fn inject(&mut self, bdf: &PciBdf, fault: &SimFault) -> IsgResult<()> {
+        let a = self.actor.clone();
+        self.modify(|m| m.inject(bdf, fault, &a))
+    }
+    fn virtual_now_ns(&self) -> Option<u64> {
+        Some(self.state.now_ns)
+    }
+    fn virtual_boot_id(&self) -> Option<String> {
+        Some(self.state.boot_id.clone())
+    }
+    fn enforced_power_limit(&mut self, bdf: &PciBdf) -> IsgResult<Option<u32>> {
+        self.state.identity(&self.handle(bdf)?)?;
+        self.state.enforced(bdf)
+    }
+    fn set_context(&mut self, transaction: &str) {
+        self.actor.tx_id = transaction.into();
+    }
+    fn transaction_cache(&mut self) -> Option<&mut TransactionCache> {
+        Some(&mut self.cache)
+    }
+    fn verify_identity(&mut self, expected: &DeviceIdentity) -> IsgResult<()> {
+        self.state.identity(expected)
+    }
+    fn invalidate_bindings(&mut self) {
+        self.handles.clear();
+        self.cache = TransactionCache::default();
+    }
+}

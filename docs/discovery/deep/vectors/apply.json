@@ -1,0 +1,359 @@
+{
+  "schema_version": 1,
+  "suite": "apply",
+  "cases": [
+    {
+      "id": "apply-link-forward",
+      "basis": "observed",
+      "operation": "link",
+      "input": {
+        "from_range": [60, 100, 120],
+        "to_range": [50, 75, 85],
+        "from_unit": "pct",
+        "to_unit": "c",
+        "values": [60, 72, 100, 105, 120]
+      },
+      "expected": {"mapped": [50, 58, 75, 77, 85]},
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Power/Temp Link 与优先级"}
+    },
+    {
+      "id": "apply-link-reverse",
+      "basis": "observed",
+      "operation": "link",
+      "input": {
+        "from_range": [50, 75, 85],
+        "to_range": [60, 100, 120],
+        "from_unit": "c",
+        "to_unit": "pct",
+        "values": [50, 67, 75, 77, 85]
+      },
+      "expected": {"mapped": [60, 88, 100, 104, 120]},
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Power/Temp Link 与优先级"}
+    },
+    {
+      "id": "apply-observed-partial",
+      "basis": "observed",
+      "operation": "observed_apply",
+      "input": {
+        "event": "apply",
+        "initial": {"power_pct": 90, "temp_c": 70, "temp_priority": false},
+        "draft": {"power_pct": 100, "temp_c": 75, "temp_priority": true},
+        "force": false,
+        "driver": {"power_ok": true, "power_readback_pct": 100, "thermal_ok": false, "thermal_readback": [70, false]}
+      },
+      "expected": {
+        "trace": [["write_power", 100], ["read_power", 100], ["write_thermal", 75, true], ["read_thermal", 70, false]],
+        "snapshot": {"power_pct": 100, "temp_c": 70, "temp_priority": false},
+        "compensation_writes": 0
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "部分失败与多卡"}
+    },
+    {
+      "id": "apply-observed-read-failed",
+      "basis": "observed",
+      "operation": "observed_apply",
+      "input": {
+        "event": "apply",
+        "initial": {"power_pct": 90, "temp_c": 70, "temp_priority": false},
+        "draft": {"power_pct": 100, "temp_c": 70, "temp_priority": false},
+        "force": false,
+        "driver": {"power_ok": false, "power_readback_pct": null, "thermal_ok": true, "thermal_readback": [70, false]}
+      },
+      "expected": {
+        "trace": [["write_power", 100], ["read_power", 0]],
+        "snapshot": {"power_pct": 0, "temp_c": 70, "temp_priority": false},
+        "compensation_writes": 0
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "部分失败与多卡"}
+    },
+    {
+      "id": "apply-observed-priority-only",
+      "basis": "observed",
+      "operation": "observed_apply",
+      "input": {
+        "event": "apply",
+        "initial": {"power_pct": 90, "temp_c": 70, "temp_priority": false},
+        "draft": {"power_pct": 90, "temp_c": 70, "temp_priority": true},
+        "force": false,
+        "driver": {"power_ok": true, "power_readback_pct": 90, "thermal_ok": true, "thermal_readback": [70, true]}
+      },
+      "expected": {
+        "trace": [["write_thermal", 70, true], ["read_thermal", 70, true]],
+        "snapshot": {"power_pct": 90, "temp_c": 70, "temp_priority": true},
+        "compensation_writes": 0
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Apply 的写序与回读"}
+    },
+    {
+      "id": "apply-observed-no-change",
+      "basis": "observed",
+      "operation": "observed_apply",
+      "input": {
+        "event": "apply",
+        "initial": {"power_pct": 90, "temp_c": 70, "temp_priority": false},
+        "draft": {"power_pct": 90, "temp_c": 70, "temp_priority": false},
+        "force": false,
+        "driver": {"power_ok": true, "power_readback_pct": 90, "thermal_ok": true, "thermal_readback": [70, false]}
+      },
+      "expected": {
+        "trace": [],
+        "snapshot": {"power_pct": 90, "temp_c": 70, "temp_priority": false},
+        "compensation_writes": 0
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Apply 的写序与回读"}
+    },
+    {
+      "id": "apply-observed-reset",
+      "basis": "observed",
+      "operation": "observed_apply",
+      "input": {
+        "event": "reset",
+        "initial": {"power_pct": 90, "temp_c": 70, "temp_priority": false},
+        "draft": {"power_pct": 95, "temp_c": 73, "temp_priority": true},
+        "force": false,
+        "driver": {"power_ok": true, "power_readback_pct": 100, "thermal_ok": true, "thermal_readback": [70, false]},
+        "defaults": {"power_pct": 100, "temp_c": 70, "temp_priority": false}
+      },
+      "expected": {
+        "trace": [["write_power", 100], ["read_power", 100]],
+        "snapshot": {"power_pct": 100, "temp_c": 70, "temp_priority": false},
+        "compensation_writes": 0
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Reset 的默认值"}
+    },
+    {
+      "id": "apply-quantized-readback",
+      "basis": "isg",
+      "operation": "transaction",
+      "input": {
+        "tx_id": "tx-apply",
+        "fields": [
+          {"field": "power_pct", "before": 90, "request": 100, "tolerance": 0.5, "restorable": true},
+          {"field": "temp_c", "before": 65, "request": 75, "tolerance": 0, "restorable": true}
+        ],
+        "forward": {"power_pct": {"ack": "ok", "read": 99.5}},
+        "restore": {},
+        "replays": 1
+      },
+      "expected": {
+        "status": "applied",
+        "trace": [
+          ["set", "power_pct", 100, "ok"],
+          ["read", "power_pct", 99.5],
+          ["set", "temp_c", 75, "ok"],
+          ["read", "temp_c", 75]
+        ],
+        "unattempted": [],
+        "restored_count": 0,
+        "restore_required": 0,
+        "issues": [],
+        "last_read": {"power_pct": 99.5, "temp_c": 75},
+        "replies": ["applied", "applied"]
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Linux 部分回滚合同（设计）"}
+    },
+    {
+      "id": "apply-reject-and-recover",
+      "basis": "isg",
+      "operation": "transaction",
+      "input": {
+        "tx_id": "tx-apply",
+        "fields": [
+          {"field": "power_pct", "before": 90, "request": 100, "tolerance": 0, "restorable": true},
+          {"field": "temp_c", "before": 65, "request": 75, "tolerance": 0, "restorable": true},
+          {"field": "core_offset_mhz", "before": 0, "request": 60, "tolerance": 0, "restorable": true}
+        ],
+        "forward": {"temp_c": {"ack": "rejected", "read": 65}},
+        "restore": {},
+        "replays": 0
+      },
+      "expected": {
+        "status": "reverted",
+        "trace": [
+          ["set", "power_pct", 100, "ok"],
+          ["read", "power_pct", 100],
+          ["set", "temp_c", 75, "rejected"],
+          ["read", "temp_c", 65],
+          ["own", "power_pct", 100],
+          ["restore", "power_pct", 90, "ok"],
+          ["verify", "power_pct", 90]
+        ],
+        "unattempted": ["core_offset_mhz"],
+        "restored_count": 1,
+        "restore_required": 1,
+        "issues": [["temp_c", "rejected"]],
+        "last_read": {"power_pct": 90, "temp_c": 65, "core_offset_mhz": 0},
+        "replies": ["reverted"]
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Linux 部分回滚合同（设计）"}
+    },
+    {
+      "id": "apply-ownership-conflict",
+      "basis": "isg",
+      "operation": "transaction",
+      "input": {
+        "tx_id": "tx-apply",
+        "fields": [
+          {"field": "power_pct", "before": 90, "request": 100, "tolerance": 0, "restorable": true},
+          {"field": "temp_c", "before": 65, "request": 75, "tolerance": 0, "restorable": true},
+          {"field": "core_offset_mhz", "before": 0, "request": 60, "tolerance": 0, "restorable": true}
+        ],
+        "forward": {"temp_c": {"ack": "rejected", "read": 65}},
+        "restore": {"power_pct": {"current": 95}},
+        "replays": 0
+      },
+      "expected": {
+        "status": "partial",
+        "trace": [
+          ["set", "power_pct", 100, "ok"],
+          ["read", "power_pct", 100],
+          ["set", "temp_c", 75, "rejected"],
+          ["read", "temp_c", 65],
+          ["own", "power_pct", 95]
+        ],
+        "unattempted": ["core_offset_mhz"],
+        "restored_count": 0,
+        "restore_required": 1,
+        "issues": [["temp_c", "rejected"], ["power_pct", "conflict"]],
+        "last_read": {"power_pct": 95, "temp_c": 65, "core_offset_mhz": 0},
+        "replies": ["partial"]
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Linux 部分回滚合同（设计）"}
+    },
+    {
+      "id": "apply-partial-reverse-order",
+      "basis": "isg",
+      "operation": "transaction",
+      "input": {
+        "tx_id": "tx-apply",
+        "fields": [
+          {"field": "power_pct", "before": 90, "request": 100, "tolerance": 0, "restorable": true},
+          {"field": "temp_c", "before": 65, "request": 75, "tolerance": 0, "restorable": true},
+          {"field": "core_offset_mhz", "before": 0, "request": 60, "tolerance": 0, "restorable": true},
+          {"field": "memory_offset_mhz", "before": 0, "request": 100, "tolerance": 0, "restorable": true}
+        ],
+        "forward": {"core_offset_mhz": {"ack": "rejected", "read": 0}},
+        "restore": {"power_pct": {"current": 100, "ack": "rejected", "read": 100}},
+        "replays": 0
+      },
+      "expected": {
+        "status": "partial",
+        "trace": [
+          ["set", "power_pct", 100, "ok"],
+          ["read", "power_pct", 100],
+          ["set", "temp_c", 75, "ok"],
+          ["read", "temp_c", 75],
+          ["set", "core_offset_mhz", 60, "rejected"],
+          ["read", "core_offset_mhz", 0],
+          ["own", "temp_c", 75],
+          ["restore", "temp_c", 65, "ok"],
+          ["verify", "temp_c", 65],
+          ["own", "power_pct", 100],
+          ["restore", "power_pct", 90, "rejected"],
+          ["verify", "power_pct", 100]
+        ],
+        "unattempted": ["memory_offset_mhz"],
+        "restored_count": 1,
+        "restore_required": 2,
+        "issues": [["core_offset_mhz", "rejected"], ["power_pct", "restore_rejected"]],
+        "last_read": {"power_pct": 100, "temp_c": 65, "core_offset_mhz": 0, "memory_offset_mhz": 0},
+        "replies": ["partial"]
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Linux 部分回滚合同（设计）"}
+    },
+    {
+      "id": "apply-out-of-tolerance",
+      "basis": "isg",
+      "operation": "transaction",
+      "input": {
+        "tx_id": "tx-apply",
+        "fields": [
+          {"field": "power_pct", "before": 90, "request": 100, "tolerance": 0.5, "restorable": true},
+          {"field": "temp_c", "before": 65, "request": 75, "tolerance": 0, "restorable": true}
+        ],
+        "forward": {"power_pct": {"ack": "ok", "read": 99}},
+        "restore": {},
+        "replays": 0
+      },
+      "expected": {
+        "status": "reverted",
+        "trace": [
+          ["set", "power_pct", 100, "ok"],
+          ["read", "power_pct", 99],
+          ["own", "power_pct", 99],
+          ["restore", "power_pct", 90, "ok"],
+          ["verify", "power_pct", 90]
+        ],
+        "unattempted": ["temp_c"],
+        "restored_count": 1,
+        "restore_required": 1,
+        "issues": [["power_pct", "outside_tolerance"]],
+        "last_read": {"power_pct": 90, "temp_c": 65},
+        "replies": ["reverted"]
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Linux 部分回滚合同（设计）"}
+    },
+    {
+      "id": "apply-unknown-after-reread",
+      "basis": "isg",
+      "operation": "transaction",
+      "input": {
+        "tx_id": "tx-apply",
+        "fields": [
+          {"field": "power_pct", "before": 90, "request": 100, "tolerance": 0, "restorable": true},
+          {"field": "temp_c", "before": 65, "request": 75, "tolerance": 0, "restorable": true},
+          {"field": "core_offset_mhz", "before": 0, "request": 60, "tolerance": 0, "restorable": true}
+        ],
+        "forward": {"temp_c": {"ack": "unknown", "read": null, "reread": null}},
+        "restore": {},
+        "replays": 0
+      },
+      "expected": {
+        "status": "unknown",
+        "trace": [
+          ["set", "power_pct", 100, "ok"],
+          ["read", "power_pct", 100],
+          ["set", "temp_c", 75, "unknown"],
+          ["read", "temp_c", null],
+          ["reread", "temp_c", null],
+          ["own", "power_pct", 100],
+          ["restore", "power_pct", 90, "ok"],
+          ["verify", "power_pct", 90]
+        ],
+        "unattempted": ["core_offset_mhz"],
+        "restored_count": 1,
+        "restore_required": 1,
+        "issues": [["temp_c", "result_unknown"]],
+        "last_read": {"power_pct": 90, "temp_c": null, "core_offset_mhz": 0},
+        "replies": ["unknown"]
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Linux 部分回滚合同（设计）"}
+    },
+    {
+      "id": "apply-preflight-no-write",
+      "basis": "isg",
+      "operation": "transaction",
+      "input": {
+        "tx_id": "tx-apply",
+        "fields": [
+          {"field": "power_pct", "before": 90, "request": 100, "tolerance": 0, "restorable": true},
+          {"field": "temp_c", "before": 65, "request": 75, "tolerance": 0, "restorable": false}
+        ],
+        "forward": {},
+        "restore": {},
+        "replays": 0
+      },
+      "expected": {
+        "status": "preflight_failed",
+        "trace": [],
+        "unattempted": ["power_pct", "temp_c"],
+        "restored_count": 0,
+        "restore_required": 0,
+        "issues": [["temp_c", "not_restorable"]],
+        "last_read": {"power_pct": 90, "temp_c": 65},
+        "replies": ["preflight_failed"]
+      },
+      "source": {"document": "07-apply-reset-transaction.md", "section": "Linux 部分回滚合同（设计）"}
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+## <summary>ISG local control and telemetry service.</summary>
+
+########################################
+## <summary>Connect to the public ISG RPC endpoint.</summary>
+## <param name="domain">
+##   <summary>Client domain. isgd authorizes each request using peer credentials.</summary>
+## </param>
+#
+interface(`isg_connect',`
+    gen_require(`
+        type var_run_t, isgd_runtime_t, isgd_socket_t, isgd_t;
+        class dir search;
+        class sock_file { getattr write };
+        class unix_stream_socket connectto;
+    ')
+    allow $1 { var_run_t isgd_runtime_t }:dir search;
+    allow $1 isgd_socket_t:sock_file { getattr write };
+    allow $1 isgd_t:unix_stream_socket connectto;
+')

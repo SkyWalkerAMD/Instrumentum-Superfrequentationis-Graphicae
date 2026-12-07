@@ -1,0 +1,56 @@
+# Original installers and extracted samples
+MSIAfterburnerSetup*.zip
+MSIAfterburnerSetup*.exe
+MSIAfterburnerInstaller*.exe
+MSIAfterburner.exe
+MSIAfterburner.dat
+MSIAfterburner.oem*
+RTCore32.sys
+RTCore64.sys
+_isg-re-scratch/
+afterburner-unpacked/
+
+# Private evidence and REA exports
+rea-raw/
+[0-9][0-9]-evidence/
+[0-9][0-9]-*-raw.md
+[0-9][0-9]-*-raw.json
+02-nvapi-ids.md
+00-triage-manifest.md
+00-wave1-coverage.md
+00-rea-*
+00-smoke-*
+decompile-index.json
+decompile-journal.jsonl
+**/functions/0x*.c
+
+# Local decompiler projects
+*.gpr
+*.rep/
+*.gzf
+*.idb
+*.i64
+
+# Deep research working files
+deep-re/
+00-deep-dispatch-plan.md
+[0-9][0-9]-*-native.json
+[0-9][0-9]-*metadata.json
+[0-9][0-9]-*cleanroom-receipt.json
+[0-9][0-9]-*cleanroom-scan.py
+*.dll
+*.exe
+*.sys
+*.msi
+
+# Build and package outputs
+.tmp-isg-qa/
+/target/
+/dist/
+*.rpm
+*.deb
+*.pp
+*.mod
+*.o
+*.so
+__pycache__/

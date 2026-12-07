@@ -1,0 +1,971 @@
+{
+  "schema_version": 1,
+  "suite": "profile",
+  "cases": [
+    {
+      "id": "profile-default-ctrl",
+      "basis": "observed",
+      "operation": "startup_slot",
+      "input": {"explicit_slot": null, "remember": true, "ctrl_down": true, "format": 2},
+      "expected": {"slot": null, "load_tuning": false},
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "登录、挂起与恢复"}
+    },
+    {
+      "id": "profile-explicit-ctrl",
+      "basis": "observed",
+      "operation": "startup_slot",
+      "input": {"explicit_slot": "slot-2", "remember": false, "ctrl_down": true, "format": 2},
+      "expected": {"slot": "slot-2", "load_tuning": true},
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "登录、挂起与恢复"}
+    },
+    {
+      "id": "profile-old-format",
+      "basis": "observed",
+      "operation": "startup_slot",
+      "input": {"explicit_slot": null, "remember": true, "ctrl_down": false, "format": 1},
+      "expected": {"slot": "Startup", "load_tuning": false},
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Windows 样本行为"}
+    },
+    {
+      "id": "profile-pending-before-device",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [{"kind": "begin", "at_ms": 0}]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ]
+        ],
+        "result": "pending",
+        "active": "A",
+        "pending": "trial",
+        "disabled": [],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-pending-persist-failure",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [{"kind": "begin", "at_ms": 0, "persist_ok": false}]
+      },
+      "expected": {
+        "trace": [["journal_failed", "pending"]],
+        "result": "persist_failed",
+        "active": "A",
+        "pending": null,
+        "disabled": [],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-crash-before-first-write",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {
+            "kind": "restart",
+            "at_ms": 10,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 2,
+            "available": true
+          }
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["journal", "reverting"],
+          ["recovery_read", 90],
+          ["journal", "reverted"]
+        ],
+        "result": "reverted",
+        "active": "A",
+        "pending": null,
+        "disabled": ["B"],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-confirm-before-deadline",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {
+            "kind": "confirm",
+            "at_ms": 29999,
+            "tx_id": "tx-1",
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 1,
+            "fresh": true,
+            "read_pct": 100
+          }
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["confirm_read", 100],
+          ["journal", "confirmed"]
+        ],
+        "result": "confirmed",
+        "active": "B",
+        "pending": null,
+        "disabled": [],
+        "device_power_pct": 100
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-confirm-at-deadline",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {
+            "kind": "confirm",
+            "at_ms": 30000,
+            "tx_id": "tx-1",
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 1,
+            "fresh": true,
+            "read_pct": 100
+          }
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["journal", "reverting"],
+          ["recovery_read", 100],
+          ["journal", "reserved"],
+          ["rollback_write", 90],
+          ["rollback_read", 90],
+          ["journal", "reverted"]
+        ],
+        "result": "reverted",
+        "active": "A",
+        "pending": null,
+        "disabled": ["B"],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-confirm-after-deadline",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {
+            "kind": "confirm",
+            "at_ms": 30001,
+            "tx_id": "tx-1",
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 1,
+            "fresh": true,
+            "read_pct": 100
+          }
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["journal", "reverting"],
+          ["recovery_read", 100],
+          ["journal", "reserved"],
+          ["rollback_write", 90],
+          ["rollback_read", 90],
+          ["journal", "reverted"]
+        ],
+        "result": "reverted",
+        "active": "A",
+        "pending": null,
+        "disabled": ["B"],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-wrong-token-before-confirm",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {
+            "kind": "confirm",
+            "at_ms": 20,
+            "tx_id": "tx-old",
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 1,
+            "fresh": true,
+            "read_pct": 100
+          },
+          {
+            "kind": "confirm",
+            "at_ms": 21,
+            "tx_id": "tx-1",
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-old",
+            "device_epoch": 1,
+            "fresh": true,
+            "read_pct": 100
+          },
+          {
+            "kind": "confirm",
+            "at_ms": 22,
+            "tx_id": "tx-1",
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 0,
+            "fresh": true,
+            "read_pct": 100
+          },
+          {
+            "kind": "confirm",
+            "at_ms": 23,
+            "tx_id": "tx-1",
+            "gpu_id": "gpu-b",
+            "boot_id": "boot-a",
+            "device_epoch": 1,
+            "fresh": true,
+            "read_pct": 100
+          },
+          {
+            "kind": "confirm",
+            "at_ms": 24000,
+            "tx_id": "tx-1",
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 1,
+            "fresh": true,
+            "read_pct": 100
+          }
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["ignored", "identity"],
+          ["ignored", "identity"],
+          ["ignored", "identity"],
+          ["ignored", "identity"],
+          ["confirm_read", 100],
+          ["journal", "confirmed"]
+        ],
+        "result": "confirmed",
+        "active": "B",
+        "pending": null,
+        "disabled": [],
+        "device_power_pct": 100
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-process-restart",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {
+            "kind": "restart",
+            "at_ms": 20,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 2,
+            "available": true
+          }
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["journal", "reverting"],
+          ["recovery_read", 100],
+          ["journal", "reserved"],
+          ["rollback_write", 90],
+          ["rollback_read", 90],
+          ["journal", "reverted"]
+        ],
+        "result": "reverted",
+        "active": "A",
+        "pending": null,
+        "disabled": ["B"],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-cold-restart",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {
+            "kind": "restart",
+            "at_ms": 0,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-b",
+            "device_epoch": 2,
+            "available": true
+          },
+          {"kind": "query", "at_ms": 1, "tx_id": "tx-1"}
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["journal", "reverting"],
+          ["recovery_read", 100],
+          ["journal", "reserved"],
+          ["rollback_write", 90],
+          ["rollback_read", 90],
+          ["journal", "reverted"],
+          ["reply", "reverted"]
+        ],
+        "result": "reverted",
+        "active": "A",
+        "pending": null,
+        "disabled": ["B"],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-commit-before-lost-reply",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {
+            "kind": "confirm",
+            "at_ms": 25000,
+            "tx_id": "tx-1",
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 1,
+            "fresh": true,
+            "read_pct": 100,
+            "reply_lost": true
+          },
+          {
+            "kind": "restart",
+            "at_ms": 0,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-b",
+            "device_epoch": 2,
+            "available": true
+          },
+          {"kind": "query", "at_ms": 1, "tx_id": "tx-1"}
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["confirm_read", 100],
+          ["journal", "confirmed"],
+          ["reply", "confirmed"]
+        ],
+        "result": "confirmed",
+        "active": "B",
+        "pending": null,
+        "disabled": [],
+        "device_power_pct": 100
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-reservation-before-crash",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {
+            "kind": "restart",
+            "at_ms": 20,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 2,
+            "available": true,
+            "stop_after_reserve": true
+          },
+          {
+            "kind": "restart",
+            "at_ms": 30,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 3,
+            "available": true
+          },
+          {
+            "kind": "restart",
+            "at_ms": 0,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-b",
+            "device_epoch": 4,
+            "available": true
+          }
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["journal", "reverting"],
+          ["recovery_read", 100],
+          ["journal", "reserved"],
+          ["recovery_read", 100],
+          ["recovery_read", 100]
+        ],
+        "result": "recovery_pending",
+        "active": "A",
+        "pending": "recovery_spent",
+        "disabled": ["B"],
+        "device_power_pct": 100
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-rejected-restore-once",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {
+            "kind": "restart",
+            "at_ms": 20,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 2,
+            "available": true,
+            "restore_ok": false
+          },
+          {
+            "kind": "restart",
+            "at_ms": 30,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 3,
+            "available": true
+          }
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["journal", "reverting"],
+          ["recovery_read", 100],
+          ["journal", "reserved"],
+          ["rollback_write", 90],
+          ["rollback_read", 100],
+          ["recovery_read", 100]
+        ],
+        "result": "recovery_pending",
+        "active": "A",
+        "pending": "recovery_spent",
+        "disabled": ["B"],
+        "device_power_pct": 100
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-sleep-wake-old-confirm",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {"kind": "sleep", "at_ms": 500, "available": false},
+          {
+            "kind": "confirm",
+            "at_ms": 550,
+            "tx_id": "tx-1",
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 1,
+            "fresh": true,
+            "read_pct": 100
+          },
+          {
+            "kind": "wake",
+            "at_ms": 700,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 2,
+            "available": true
+          },
+          {
+            "kind": "wake",
+            "at_ms": 710,
+            "gpu_id": "gpu-a",
+            "boot_id": "boot-a",
+            "device_epoch": 3,
+            "available": true
+          }
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["journal", "reverting"],
+          ["ignored", "not_pending"],
+          ["recovery_read", 100],
+          ["journal", "reserved"],
+          ["rollback_write", 90],
+          ["rollback_read", 90],
+          ["journal", "reverted"]
+        ],
+        "result": "reverted",
+        "active": "A",
+        "pending": null,
+        "disabled": ["B"],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-timeout-without-confirm",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [
+          {"kind": "begin", "at_ms": 0},
+          {"kind": "apply", "at_ms": 1},
+          {"kind": "tick", "at_ms": 29999},
+          {"kind": "tick", "at_ms": 30000},
+          {"kind": "tick", "at_ms": 31000}
+        ]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 100],
+          ["journal", "reverting"],
+          ["recovery_read", 100],
+          ["journal", "reserved"],
+          ["rollback_write", 90],
+          ["rollback_read", 90],
+          ["journal", "reverted"]
+        ],
+        "result": "reverted",
+        "active": "A",
+        "pending": null,
+        "disabled": ["B"],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    },
+    {
+      "id": "profile-bad-required-readback",
+      "basis": "isg",
+      "operation": "trial",
+      "input": {
+        "initial": {
+          "gpu_id": "gpu-a",
+          "boot_id": "boot-a",
+          "device_epoch": 1,
+          "device_power_pct": 90,
+          "active": "A",
+          "pending": null,
+          "disabled": []
+        },
+        "versions_pct": {"A": 90, "B": 100},
+        "trial": {"tx_id": "tx-1", "candidate": "B", "rollback": "A", "deadline_ms": 30000, "tolerance_pct": 0},
+        "events": [{"kind": "begin", "at_ms": 0}, {"kind": "apply", "at_ms": 1, "read_pct": 95}]
+      },
+      "expected": {
+        "trace": [
+          [
+            "journal",
+            "pending",
+            {
+              "tx_id": "tx-1",
+              "gpu_id": "gpu-a",
+              "boot_id": "boot-a",
+              "device_epoch": 1,
+              "candidate": "B",
+              "rollback": "A",
+              "deadline_ms": 30000
+            }
+          ],
+          ["candidate_write", 100],
+          ["candidate_read", 95],
+          ["journal", "reverting"],
+          ["recovery_read", 95],
+          ["journal", "reserved"],
+          ["rollback_write", 90],
+          ["rollback_read", 90],
+          ["journal", "reverted"]
+        ],
+        "result": "reverted",
+        "active": "A",
+        "pending": null,
+        "disabled": ["B"],
+        "device_power_pct": 90
+      },
+      "source": {"document": "10-profiles-and-boot-guard.md", "section": "Linux 设计"}
+    }
+  ]
+}

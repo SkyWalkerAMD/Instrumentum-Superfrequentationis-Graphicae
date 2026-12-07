@@ -1,0 +1,20 @@
+[package]
+name = "isg-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+isg-protocol.workspace = true
+isg-nvml-hal.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+isg-telemetry-bus.workspace = true
+tempfile.workspace = true

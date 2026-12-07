@@ -1,0 +1,19 @@
+[package]
+name = "isg-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+isg-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["dir"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+libc.workspace = true

@@ -1,0 +1,18 @@
+/usr/sbin/isgd                     -- system_u:object_r:isgd_exec_t:s0
+/usr/bin/isg-sim                   -- system_u:object_r:isg_sim_exec_t:s0
+/usr/libexec/isg/plugins/[a-zA-Z0-9_.-]+ -- system_u:object_r:isg_plugin_exec_t:s0
+/etc/systemd/system/isg-plugin-[a-zA-Z0-9_.-]+\.service(\.d(/.*)?)?     system_u:object_r:isg_plugin_unit_t:s0
+/usr/lib/systemd/system/isg-plugin-[a-zA-Z0-9_.-]+\.service(\.d(/.*)?)? system_u:object_r:isg_plugin_unit_t:s0
+/etc/isg(/.*)?                        system_u:object_r:isgd_conf_t:s0
+/var/lib/isg(/.*)?                    system_u:object_r:isgd_state_t:s0
+/var/lib/isg-sim(/.*)?                system_u:object_r:isg_sim_state_t:s0
+/var/run/isg(/.*)?                    system_u:object_r:isgd_runtime_t:s0
+/var/run/isg/isgd\.sock            -s system_u:object_r:isgd_socket_t:s0
+/var/run/isg/isgd\.sock\.lock      -- system_u:object_r:isgd_lock_t:s0
+/var/run/isg/plugin-[a-zA-Z0-9_.-]+(/.*)? system_u:object_r:isg_plugin_runtime_t:s0
+/var/run/isg-sim(/.*)?                system_u:object_r:isg_sim_runtime_t:s0
+/run/isg(/.*)?                        system_u:object_r:isgd_runtime_t:s0
+/run/isg/isgd\.sock                -s system_u:object_r:isgd_socket_t:s0
+/run/isg/isgd\.sock\.lock          -- system_u:object_r:isgd_lock_t:s0
+/run/isg/plugin-[a-zA-Z0-9_.-]+(/.*)? system_u:object_r:isg_plugin_runtime_t:s0
+/run/isg-sim(/.*)?                    system_u:object_r:isg_sim_runtime_t:s0
