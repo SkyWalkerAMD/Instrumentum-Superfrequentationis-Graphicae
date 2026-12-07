@@ -2,6 +2,8 @@ name: Linux build, packages and simulator
 
 on:
   push:
+    branches: ['**']
+    tags: ['v*.*.*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -22,19 +24,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test every workspace member
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
           cargo "+$RUST_VERSION" test --locked --workspace
           cargo "+$RUST_VERSION" clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-  release:
+  rocky-build:
     name: Native Rocky 8 release, RPM and v2 execution
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Fetch the official GNU toolchain, locked crates and system emulator
         run: |
           sudo apt-get update
@@ -75,7 +77,7 @@ jobs:
           bash scripts/run-v2-vm.sh "$RUNNER_TEMP/isg-out/release" "$RUNNER_TEMP/isg-out/v2-rpms"
           tar -C "$RUNNER_TEMP/isg-out" -czf "$RUNNER_TEMP/isg-release.tar.gz" release rpm
       # tar keeps the executable bits across Actions artifact upload/download.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rocky8-release-and-rpm
           path: ${{ runner.temp }}/isg-release.tar.gz
@@ -83,7 +85,7 @@ jobs:
 
   distro:
     name: ${{ matrix.label }}
-    needs: [rust, release]
+    needs: [rust, rocky-build]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -100,8 +102,8 @@ jobs:
           - { id: ubi-9, label: "RHEL 9 userspace / public UBI 9 / RPM", kind: ubi, version: "9", runner: ubuntu-24.04, image: "registry.access.redhat.com/ubi9/ubi:latest" }
           - { id: ubi-10, label: "RHEL 10 userspace / public UBI 10 / RPM", kind: ubi, version: "10", runner: ubuntu-24.04, image: "registry.access.redhat.com/ubi10/ubi:latest" }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: rocky8-release-and-rpm
           path: ${{ runner.temp }}/isg-download
@@ -119,7 +121,7 @@ jobs:
           bindir="$RUNNER_TEMP/isg-download/release"
           bash packaging/deb/build.sh "$bindir" "$RUNNER_TEMP/isg-deb"
           sudo bash scripts/test-package.sh deb "$bindir" "$RUNNER_TEMP"/isg-deb/*.deb --systemd
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.kind == 'deb'
         with:
           name: isg-deb-${{ matrix.id }}
@@ -155,7 +157,7 @@ jobs:
   full-rhel:
     name: Full RHEL ${{ matrix.major }} / RPM / SELinux Enforcing
     if: github.event_name == 'workflow_dispatch' && inputs.full_rhel
-    needs: [rust, release]
+    needs: [rust, rocky-build]
     strategy:
       fail-fast: false
       matrix:
@@ -163,8 +165,8 @@ jobs:
     runs-on: [self-hosted, linux, x64, "rhel-${{ matrix.major }}"]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: rocky8-release-and-rpm
           path: ${{ runner.temp }}/isg-download
@@ -179,3 +181,66 @@ jobs:
           tar -C "$RUNNER_TEMP/isg-download" -xzf "$RUNNER_TEMP/isg-download/isg-release.tar.gz"
           sudo bash scripts/test-package.sh rpm "$RUNNER_TEMP/isg-download/release" \
             "$RUNNER_TEMP"/isg-download/rpm/*.rpm --enforcing
+
+  assets:
+    name: Verify release assets and checksums
+    needs: [rust, rocky-build, distro]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: rocky8-release-and-rpm
+          path: ${{ runner.temp }}/rocky
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: isg-deb-ubuntu-*
+          path: ${{ runner.temp }}/debs
+      - name: Assemble tested RPM, per-distribution DEBs and reproducible source
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ $GITHUB_REF_TYPE == tag ]]; then [[ $GITHUB_REF_NAME == "v$version" ]]; fi
+          out="$RUNNER_TEMP/assets"
+          mkdir "$out"
+          git ls-files -z | python3 scripts/source-archive.py "$out/isg-$version-src.tar.gz"
+          rpm="isg-$version-1.el8.x86_64.rpm"
+          tar -xOzf "$RUNNER_TEMP/rocky/isg-release.tar.gz" "rpm/$rpm" > "$out/$rpm"
+          for ubuntu in 22 24 26; do
+            deb="$RUNNER_TEMP/debs/isg-deb-ubuntu-$ubuntu/isg_${version}-1_amd64.deb"
+            [[ $(dpkg-deb -f "$deb" Package) == isg ]]
+            [[ $(dpkg-deb -f "$deb" Version) == "$version-1" ]]
+            install -m 0644 "$deb" "$out/isg_${version}-1_ubuntu${ubuntu}.04_amd64.deb"
+          done
+          cd "$out"
+          sha256sum -- *.tar.gz *.rpm *.deb | LC_ALL=C sort -k2 > SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets/*
+          if-no-files-found: error
+
+  release:
+    name: Publish verified tag assets
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: assets
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/assets"
+          sha256sum --strict --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "ISG $GITHUB_REF_NAME" --generate-notes -- ./*
