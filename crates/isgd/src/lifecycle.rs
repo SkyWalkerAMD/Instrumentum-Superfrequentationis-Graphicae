@@ -157,7 +157,95 @@ impl Service {
         }))
     }
 
-    fn protection(&mut self, cap: &DeviceCaps, now: u64) -> IsgResult<()> {
+    fn collect_psu(&mut self, bdf: &PciBdf, now: u64) -> IsgResult<()> {
+        let mut names: std::collections::BTreeSet<_> = self
+            .guards
+            .keys()
+            .chain(self.psu_frames.keys())
+            .filter(|(gpu, _)| gpu == bdf)
+            .map(|(_, name)| name.clone())
+            .collect();
+        for r in self.prior_readings.get(bdf).into_iter().flatten() {
+            if r.key.metric == "firmware_alarm" && r.key.unit == "bool" {
+                names.insert(r.key.channel_id.clone());
+            }
+        }
+        let mut first = None;
+        if names.is_empty() {
+            first = self.gpu()?.psu(bdf, now)?;
+            if let Some(frame) = &first {
+                names.insert(frame.connector.clone());
+            }
+        }
+        for name in names {
+            let key = (bdf.clone(), name.clone());
+            let result = match first.take() {
+                Some(frame) => Ok(Some(frame)),
+                None => self.gpu()?.psu_for(bdf, &name, now),
+            };
+            let before = self
+                .psu_frames
+                .get(&key)
+                .and_then(|f| (!f.alarm_stale).then_some(f.firmware_alarm).flatten());
+            match result {
+                Ok(Some(frame)) if frame.connector == name => {
+                    let alarm = (!frame.alarm_stale)
+                        .then_some(frame.firmware_alarm)
+                        .flatten();
+                    self.psu_frames.insert(key, frame);
+                    if alarm != before && (alarm == Some(true) || before == Some(true)) {
+                        let message = match alarm {
+                            Some(true) => "Firmware alarm asserted.",
+                            Some(false) => "Firmware alarm cleared.",
+                            None => "Firmware alarm reading became unavailable.",
+                        };
+                        self.guard_event(bdf, &name, now, message.into());
+                    }
+                }
+                Err(e) => {
+                    if let Some(guard) = self.guards.get_mut(&key) {
+                        guard.engine.disconnect();
+                    }
+                    if let Some(old) = self.psu_frames.get_mut(&key) {
+                        let fresh = !old.currents_stale || !old.alarm_stale;
+                        old.currents_stale = true;
+                        old.alarm_stale = true;
+                        if fresh {
+                            self.guard_event(
+                                bdf,
+                                &name,
+                                now,
+                                format!("Connector read failed: {e}"),
+                            );
+                        }
+                    }
+                    self.note(bdf, e);
+                }
+                Ok(_) => {
+                    if self.psu_frames.remove(&key).is_some() {
+                        self.guard_event(bdf, &name, now, "Connector binding lost.".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_psu(&mut self, bdf: &PciBdf) {
+        for ((device, _), f) in &mut self.psu_frames {
+            if device == bdf {
+                f.currents_stale = true;
+                f.alarm_stale = true;
+            }
+        }
+        for ((device, _), g) in &mut self.guards {
+            if device == bdf {
+                g.engine.disconnect();
+            }
+        }
+    }
+
+    fn protection(&mut self, cap: &DeviceCaps) -> IsgResult<()> {
         let bdf = &cap.identity.bdf;
         let Some(bounds) = &cap.power else {
             return Ok(());
@@ -169,16 +257,9 @@ impl Service {
             .cloned()
             .collect();
         for key in keys {
-            let frame = self.gpu()?.psu_for(bdf, &key.1, now);
-            let frame = match frame {
-                Ok(Some(f)) => f,
-                missing => {
-                    self.guards.get_mut(&key).unwrap().engine.disconnect();
-                    if let Err(e) = missing {
-                        self.note(bdf, e);
-                    }
-                    continue;
-                }
+            let Some(frame) = self.psu_frames.get(&key).cloned() else {
+                self.guards.get_mut(&key).unwrap().engine.disconnect();
+                continue;
             };
             let current = match self.gpu()?.read(bdf, &Field::PowerLimit)? {
                 Setting::PowerLimit { mw } => mw,
@@ -191,9 +272,14 @@ impl Service {
             };
             let evaluated = self.now()?;
             let guard = self.guards.get_mut(&key).unwrap();
+            let before = guard.engine.status().state;
             let target = guard.engine.observe(&frame, evaluated, bounds, current)?;
+            let after = guard.engine.status_at(evaluated).state;
             if let Some(limit) = guard.engine.protected_limit_mw() {
                 self.store.tighten_protection(&cap.identity, limit)?;
+            }
+            if after != before {
+                self.guard_event(bdf, &key.1, evaluated, format!("Protection state changed from {before:?} to {after:?}. Configured power was {current} mW."));
             }
             if let Some(mw) = target {
                 let action = (|| -> IsgResult<u32> {
@@ -236,6 +322,12 @@ impl Service {
                     }))
                 })();
                 let record = json!({"requested_mw":mw,"configured_mw":action.as_ref().ok(),"error":action.as_ref().err()});
+                let observed = match &action {
+                    Ok(readback) => format!("configured readback {readback} mW"),
+                    Err(error) => format!("verification failed: {error}"),
+                };
+                let at = self.now().unwrap_or(evaluated);
+                self.guard_event(bdf, &key.1, at, format!("Emergency power limit: previous {current} mW, requested {mw} mW, {observed}."));
                 let guard = self.guards.get_mut(&key).unwrap();
                 guard.last_action = Some(record);
                 if let Err(e) = guard.engine.complete_write(mw, action) {
@@ -257,6 +349,7 @@ impl Service {
         let readings = match self.gpu()?.readings(bdf, epoch, now) {
             Ok(items) => items,
             Err(e) => {
+                self.invalidate_psu(bdf);
                 let failed_at = self.now().unwrap_or(now);
                 for mut r in self.prior_readings.get(bdf).cloned().unwrap_or_default() {
                     r.value = None;
@@ -358,8 +451,12 @@ impl Service {
         }
         self.prior_readings.insert(bdf.clone(), readings);
         // The redirection of power must happen before withdrawing a candidate.
+        if let Err(e) = self.collect_psu(bdf, now) {
+            self.invalidate_psu(bdf);
+            self.note(bdf, e);
+        }
         if !self.store.maintenance(bdf)? {
-            if let Err(e) = self.protection(cap, now) {
+            if let Err(e) = self.protection(cap) {
                 self.note(bdf, e);
             }
         }
@@ -482,6 +579,10 @@ impl Service {
             let now = self.now()?;
             self.guards
                 .retain(|(b, _), _| before.get(b) == after.get(b));
+            self.psu_frames
+                .retain(|(b, _), _| before.get(b) == after.get(b));
+            self.guard_journals
+                .retain(|b, _| before.get(b) == after.get(b));
             for b in before.keys().filter(|b| before.get(*b) != after.get(*b)) {
                 self.last_xid.remove(b);
                 if let Some(readings) = self.prior_readings.remove(b) {
@@ -564,6 +665,8 @@ impl Service {
     pub(crate) fn new_epoch(&mut self) -> IsgResult<()> {
         let epoch = crate::os::instance_id().map_err(crate::os::os_error)?;
         self.bus.reset_epoch(epoch);
+        self.psu_frames.clear();
+        self.guard_journals.clear();
         self.last_xid.clear();
         self.prior_readings.clear();
         self.providers.clear();

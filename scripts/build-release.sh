@@ -23,7 +23,7 @@ fi
 mkdir -p -- "$(dirname -- "$out")"
 stage=$(mktemp -d -- "$(dirname -- "$out")/.isg-release.XXXXXXXX")
 # Only these two directories, created by this invocation, are disposable.
-work=$(mktemp -d)
+work=$(mktemp -d -- "$(dirname -- "$out")/.isg-build.XXXXXXXX")
 trap 'rm -rf -- "$work" "$stage"' EXIT
 cache=$(realpath -m -- "${CARGO_TARGET_DIR:-$work/target}")
 case "$cache/" in "$root/"*) echo "Put CARGO_TARGET_DIR outside the source tree." >&2; exit 2 ;; esac
@@ -31,7 +31,7 @@ case "$cache/" in "$root/"*) echo "Put CARGO_TARGET_DIR outside the source tree.
 rustflags="-Ctarget-cpu=x86-64-v2 -Clinker=/usr/bin/gcc"
 # EL8's system GCC accepts the original x86-64 baseline on all supported CPUs.
 cflags="-march=x86-64 -mtune=generic"
-clean_env=("PATH=$PATH" "HOME=$HOME" "LC_ALL=C")
+clean_env=("PATH=$PATH" "HOME=$HOME" "LC_ALL=C" "TMPDIR=$work" "TMP=$work" "TEMP=$work")
 for name in CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN CARGO_NET_OFFLINE CARGO_BUILD_JOBS \
             http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY \
             SSL_CERT_FILE CARGO_HTTP_CAINFO; do
@@ -45,14 +45,14 @@ if [[ -L $build ]]; then echo "Per-input Cargo cache must be a directory, not a 
 env -i "${clean_env[@]}" \
     RUSTFLAGS="$rustflags" CC=/usr/bin/gcc CXX=/usr/bin/g++ \
     CFLAGS="$cflags" CXXFLAGS="$cflags" CARGO_TARGET_DIR="$build" \
-    cargo build --locked --release --workspace --bins --target "$target"
+    cargo build --locked --offline --release --workspace --bins --target "$target"
 after_build=$(python3 -B scripts/rust_inputs.py "$root")
 if [[ $rust_inputs != "$after_build" ]]; then
     echo "Rust inputs changed during cargo build. Start a fresh release build." >&2
     exit 1
 fi
 
-for binary in isgd isgctl isg-sim; do
+for binary in isgd isgctl isg-sim isg-gui; do
     install -m 0755 -- "$build/$target/release/$binary" "$stage/$binary"
     # Resolve the full initial dependency closure with the oldest target loader.
     env -i LC_ALL=C /lib64/ld-linux-x86-64.so.2 --list "$stage/$binary"
@@ -64,7 +64,7 @@ done
     printf 'cargo_lock_sha256=%s\n' "$(sha256sum Cargo.lock | cut -d' ' -f1)"
     printf 'rust_inputs_sha256=%s\n' "$rust_inputs"
 } > "$stage/BUILD-INFO"
-(cd -- "$stage" && sha256sum isgd isgctl isg-sim BUILD-INFO > SHA256SUMS)
+(cd -- "$stage" && sha256sum isgd isgctl isg-sim isg-gui BUILD-INFO > SHA256SUMS)
 bash "$root/scripts/check-elf.sh" "$stage"
 if [[ -f $out/SHA256SUMS ]] && cmp -s -- "$stage/SHA256SUMS" "$out/SHA256SUMS"; then
     bash "$root/scripts/check-elf.sh" "$out"

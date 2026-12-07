@@ -15,8 +15,16 @@ sudo env ISG_BINDIR=/path/to/bin bash tests/run-e2e.sh six-pin-board-floor withd
 | `run-systemd-e2e.sh` | PID 1 启动临时设备与控制单元，真实 SIGKILL 后等待清理屏障，核对恢复 PID 与二次零写。在专用系统 D-Bus 上验证具名 login1、可传递的 delay inhibitor 文件描述符、成对及重复的睡眠／唤醒、GPU 与 PSU 分阶段恢复。 |
 | `run-installed-unit-e2e.sh` | 用于一次性包验收主机。要求正式 `isgd.service`、`isg-sim.service` 已经通过包附带的模拟后端配置启动。核对两个运行映像后向控制服务发送 SIGKILL，从独立设备记录检查正式 `ExecStopPost` 的 PID、两项写入、逐项回读和自动重启。 |
 | `run-golden.sh [SOURCE_ROOT]` | 对有 Rust 源码的工作区，调用五套既有 Rust 测试并逐一匹配 89 个公开向量 ID。Cargo 使用锁文件和离线依赖缓存。每组输出已实跑的 ID 并按组计数。 |
+| `run-gui-e2e.sh RELEASE_DIRECTORY` | 使用发布目录中的四个程序，逐项检查补全、JSON 和交互终端 watch、V/F 分组编辑及服务端预测、实际风扇写入、六针限功率、事务确认和到期恢复。在真实 X11 窗口核对三种会话的帧、像素、渲染器、设备与权限，并向窗口发送鼠标和键盘事件。 |
 
 systemd 两个入口均须以 root 在 systemd 为 PID 1 的已启动 Linux 上执行。私有总线夹具另需 `dbus-daemon`、系统解释器 `/usr/bin/python3` 的 dbus-python 和 PyGObject；Rocky 8 对应 `dbus-daemon`、`python3-dbus` 和 `python3-gobject-base`。信号源与连接地址均限于临时私有总线。夹具会移除临时单元和运行目录。在 SELinux 主机上，私有夹具使用系统的通用服务域；正式包入口在标准路径核对已安装 `isgd_t`、`isg_sim_t` 的 Enforcing 运行。
+
+桌面入口以普通用户在一次性 Linux 主机执行，需要非交互 `sudo`、`setpriv`、Xvfb、xauth、Mesa llvmpipe、libX11 和 libXtst。测试用 `setpriv` 为同一个非零 UID 的子进程分别设置监控和管理员附加组。若主机尚无 `isg-admin` 组，测试会临时创建该组并在结束时清除。设置 `ISG_PREVIOUS_CTL` 为原版 0.1 包解出的 `isgctl` 路径，可同时实测旧版能力枚举、状态和逐行订阅。Rust 视图测试通过真实 egui 输入事件检查曲线节点拖动和组选、预测线图例和试用入口。两个入口可分别运行。
+
+```sh
+cargo test --locked --offline -p isg-gui
+bash tests/run-gui-e2e.sh /path/to/release
+```
 
 ```sh
 sudo env ISG_BINDIR=/path/to/bin bash tests/run-systemd-e2e.sh

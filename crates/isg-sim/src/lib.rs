@@ -3,6 +3,7 @@ mod device;
 mod machine;
 mod rule_file;
 pub mod scanner;
+mod scenarios;
 mod sensors;
 #[cfg(target_os = "linux")]
 mod socket;
@@ -10,6 +11,10 @@ mod storage;
 
 pub use machine::{Effect, Program, Rule};
 pub use rule_file::parse_event;
+pub use scenarios::{
+    scenario_fan_policy, scenario_guard_policy, scenario_step_at, scenario_steps,
+    SCENARIO_WATCHDOG_TIMEOUT_S,
+};
 pub use sensors::{HidPacket, HidReport};
 #[cfg(target_os = "linux")]
 pub use socket::{inspect_socket, program_named_socket, program_socket, serve, VirtualClient};

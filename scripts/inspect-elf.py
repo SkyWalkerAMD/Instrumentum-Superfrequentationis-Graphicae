@@ -142,8 +142,14 @@ def check_binary(path):
     if re.search(r"\((?:RPATH|RUNPATH|RELR|VERDEF)\)", dynamic):
         raise ValueError("unexpected runtime search path, packed relocations or exported version table")
     libraries = set(re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dynamic))
+    # Keep a positive headless allowlist: this also excludes future GUI stacks.
     allowed = {"libc.so.6", "libgcc_s.so.1", "libdl.so.2", "libm.so.6",
                "libpthread.so.0", "librt.so.1", "ld-linux-x86-64.so.2"}
+    if path.name == "isg-gui":
+        allowed.update({"libX11.so.6", "libX11-xcb.so.1", "libXcursor.so.1", "libXi.so.6",
+                        "libxcb.so.1", "libxkbcommon.so.0", "libxkbcommon-x11.so.0",
+                        "libwayland-client.so.0", "libwayland-egl.so.1", "libGL.so.1",
+                        "libEGL.so.1"})
     if "libc.so.6" not in libraries or libraries - allowed:
         raise ValueError("unexpected DT_NEEDED libraries {!r}".format(sorted(libraries)))
     sections = readelf("--version-info", path).split("Version needs section", 1)
@@ -170,7 +176,7 @@ if __name__ == "__main__":
     try:
         release = Path(sys.argv[1])
         check_build(release)
-        for filename in ("isgd", "isgctl", "isg-sim"):
+        for filename in ("isgd", "isgctl", "isg-sim", "isg-gui"):
             try:
                 check_binary(release / filename)
             except (ValueError, struct.error) as exc:

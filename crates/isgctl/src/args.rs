@@ -1,10 +1,12 @@
 use crate::input::document;
+use crate::offline::{self, FanDraft, FanPreviewOptions, LocalResult};
 use crate::options::{clock_pstate, FanOptions, SafeguardOptions, Settings};
-use clap::{ArgAction, Parser, Subcommand};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use isg_protocol::{
-    trial_seconds, ApplyParams, ConfirmParams, DeviceParams, FanRequest, InjectParams, PciBdf,
-    ProfileRequest, Query, Request, SafeguardRequest, VfRequest, WatchParams, DEFAULT_SOCKET,
-    MAX_FRAME,
+    trial_seconds, ApplyParams, ConfirmParams, DeviceParams, EmptyParams, FanRequest, InjectParams,
+    PciBdf, ProfileRequest, Query, Request, SafeguardRequest, ScenarioParams, SimScenario,
+    VfPreviewParams, VfRequest, WatchParams, DEFAULT_SOCKET, MAX_FRAME,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -28,6 +30,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Show this connection's effective role, write permission and simulator mode.
+    Whoami,
     /// Enumerate physical GPUs and driver capabilities.
     ProbeCaps {
         /// Limit the response to one full PCI address.
@@ -49,6 +53,9 @@ pub enum Action {
         /// Requested interval between frames in milliseconds.
         #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
         interval_ms: u64,
+        /// Show a full-screen monitor on a terminal (q/Esc to exit). JSON and pipes keep their usual format.
+        #[arg(long)]
+        live: bool,
     },
     /// Start a reversible trial of one or more device settings.
     Apply {
@@ -95,6 +102,37 @@ pub enum Action {
         #[arg(long, value_name = "INPUT")]
         fault: String,
     },
+    /// Run a predefined scenario on the selected simulated GPU.
+    SimScenario {
+        #[arg(long, value_name = "BDF")]
+        device: PciBdf,
+        #[arg(value_parser = scenario_parser())]
+        scenario: SimScenario,
+    },
+    /// Write a command-completion script for the chosen shell to standard output.
+    Completions {
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+}
+
+fn scenario_parser() -> impl TypedValueParser<Value = SimScenario> {
+    PossibleValuesParser::new([
+        "thermal-cycle",
+        "pin-imbalance",
+        "stale-telemetry",
+        "watchdog-timeout",
+        "external-fan",
+        "driver-mix",
+    ])
+    .try_map(|name| serde_json::from_value(serde_json::Value::String(name)))
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 #[derive(Subcommand)]
@@ -107,6 +145,41 @@ pub enum Vf {
         /// VfEdit operation as JSON input.
         #[arg(long, value_name = "INPUT")]
         edit: String,
+        /// Apply the edit locally and save the validated draft to this file.
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Preview all 256 target and predicted points on the selected GPU.
+    Preview {
+        #[arg(long, value_name = "BDF")]
+        device: PciBdf,
+        /// A 256-point VfCurve as inline JSON, a file, @FILE, or - for stdin.
+        #[arg(long, value_name = "INPUT")]
+        curve: String,
+        #[arg(long, value_name = "auto|legacy|N", default_value = "auto", value_parser = clock_pstate)]
+        pstate: u32,
+    },
+    /// Validate a portable VfCurve file and display it or save it to the specified path.
+    Import {
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Write a validated portable VfCurve file, optionally starting from a synthetic 256-point template.
+    Export {
+        #[arg(
+            long,
+            value_name = "INPUT",
+            required_unless_present = "template",
+            conflicts_with = "template"
+        )]
+        curve: Option<String>,
+        /// Generate a synthetic 600–1110 mV baseline with zero offsets.
+        #[arg(long)]
+        template: bool,
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
     },
     /// Report offset, lock range, per-point errors and hardware limitations.
     Plan {
@@ -139,6 +212,10 @@ pub enum Vf {
 
 #[derive(Subcommand)]
 pub enum Fan {
+    /// Evaluate a policy locally over a temperature sequence with the fan controller.
+    Preview(FanPreviewOptions),
+    /// Create or change a local fan policy and save it to an explicit path.
+    Edit(FanDraft),
     /// Read fan state and ownership.
     Status {
         #[arg(long, value_name = "BDF")]
@@ -175,6 +252,14 @@ pub enum Fan {
 pub enum Safeguard {
     /// Read the active protection state and connector binding.
     Status {
+        #[arg(long, value_name = "BDF")]
+        device: PciBdf,
+        /// Include connector currents, the active protection ceiling and the event history.
+        #[arg(long)]
+        detail: bool,
+    },
+    /// Acknowledge the latest protection event on this device.
+    Ack {
         #[arg(long, value_name = "BDF")]
         device: PciBdf,
     },
@@ -242,12 +327,18 @@ pub enum View {
     Watch {
         count: Option<u64>,
         interval_ms: u64,
+        live: bool,
     },
     Trial,
     Reset,
     Confirm,
     Curve,
     Plan,
+    Preview,
+    Whoami,
+    GuardDetail,
+    Scenario,
+    FanPreview,
 }
 
 pub struct Call {
@@ -255,8 +346,14 @@ pub struct Call {
     pub view: View,
 }
 
+pub enum Task {
+    Rpc(Call),
+    Local(LocalResult),
+    Completions(CompletionShell),
+}
+
 impl Call {
-    fn new(method: &str, params: impl Serialize, view: View) -> Result<Self, String> {
+    fn rpc(method: &str, params: impl Serialize, view: View) -> Result<Task, String> {
         let params = serde_json::to_value(params).map_err(|e| e.to_string())?;
         let request = Request {
             jsonrpc: "2.0".into(),
@@ -271,33 +368,39 @@ impl Call {
         {
             return Err(format!("request exceeds the {MAX_FRAME}-byte frame limit"));
         }
-        Ok(Self { request, view })
+        Ok(Task::Rpc(Self { request, view }))
     }
 }
 
 impl Action {
-    pub fn call(self) -> Result<Call, String> {
+    pub fn prepare(self) -> Result<Task, String> {
         match self {
-            Self::ProbeCaps { device } => Call::new("probe-caps", Query { device }, View::Probe),
-            Self::Status { device } => Call::new("status", Query { device }, View::Status),
+            Self::Whoami => Call::rpc("whoami", EmptyParams {}, View::Whoami),
+            Self::ProbeCaps { device } => Call::rpc("probe-caps", Query { device }, View::Probe),
+            Self::Status { device } => Call::rpc("status", Query { device }, View::Status),
             Self::Watch {
                 device,
                 count,
                 interval_ms,
-            } => Call::new(
+                live,
+            } => Call::rpc(
                 "watch",
                 WatchParams {
                     device,
                     interval_ms,
                 },
-                View::Watch { count, interval_ms },
+                View::Watch {
+                    count,
+                    interval_ms,
+                    live,
+                },
             ),
             Self::Apply {
                 device,
                 transaction,
                 timeout_s,
                 settings,
-            } => Call::new(
+            } => Call::rpc(
                 "apply",
                 ApplyParams {
                     device,
@@ -310,7 +413,7 @@ impl Action {
             Self::Confirm {
                 device,
                 transaction,
-            } => Call::new(
+            } => Call::rpc(
                 "confirm",
                 ConfirmParams {
                     device,
@@ -318,10 +421,12 @@ impl Action {
                 },
                 View::Confirm,
             ),
-            Self::Reset { device } => Call::new("reset", DeviceParams { device }, View::Reset),
+            Self::Reset { device } => Call::rpc("reset", DeviceParams { device }, View::Reset),
             Self::Vf(vf) => vf.call(),
             Self::Fan(fan) => {
                 let params = match fan {
+                    Fan::Preview(options) => return options.preview().map(Task::Local),
+                    Fan::Edit(options) => return options.edit().map(Task::Local),
                     Fan::Status { device } => FanRequest::Status { device },
                     Fan::Configure {
                         device,
@@ -343,20 +448,40 @@ impl Action {
                     },
                     Fan::Auto { device, index } => FanRequest::Auto { device, index },
                 };
-                Call::new("fan", params, View::Fields)
+                Call::rpc("fan", params, View::Fields)
             }
             Self::Safeguard(safeguard) => {
                 let params = match safeguard {
-                    Safeguard::Status { device } => SafeguardRequest::Status { device },
+                    Safeguard::Status {
+                        device,
+                        detail: false,
+                    } => SafeguardRequest::Status { device },
+                    Safeguard::Status {
+                        device,
+                        detail: true,
+                    } => {
+                        return Call::rpc(
+                            "safeguard-detail",
+                            DeviceParams { device },
+                            View::GuardDetail,
+                        );
+                    }
+                    Safeguard::Ack { device } => {
+                        return Call::rpc(
+                            "safeguard-ack",
+                            DeviceParams { device },
+                            View::GuardDetail,
+                        );
+                    }
                     Safeguard::Configure { device, options } => SafeguardRequest::Configure {
                         device,
                         policy: options.policy()?,
                     },
                 };
-                Call::new("safeguard", params, View::Fields)
+                Call::rpc("safeguard", params, View::Fields)
             }
             Self::Profile(profile) => profile.call(),
-            Self::SimInject { device, fault } => Call::new(
+            Self::SimInject { device, fault } => Call::rpc(
                 "sim-inject",
                 InjectParams {
                     device,
@@ -364,20 +489,70 @@ impl Action {
                 },
                 View::Fields,
             ),
+            Self::SimScenario { device, scenario } => Call::rpc(
+                "sim-scenario",
+                ScenarioParams { device, scenario },
+                View::Scenario,
+            ),
+            Self::Completions { shell } => Ok(Task::Completions(shell)),
         }
     }
 }
 
 impl Vf {
-    fn call(self) -> Result<Call, String> {
+    fn call(self) -> Result<Task, String> {
         let (params, view) = match self {
-            Self::Edit { curve, edit } => (
+            Self::Edit {
+                curve,
+                edit,
+                output: None,
+            } => (
                 VfRequest::Edit {
                     curve: document(&curve, "curve")?,
                     edit: document(&edit, "edit")?,
                 },
                 View::Curve,
             ),
+            Self::Edit {
+                curve,
+                edit,
+                output: Some(output),
+            } => {
+                let mut curve = offline::curve(&curve)?;
+                isg_vf_engine::edit(&mut curve, &document(&edit, "edit")?)
+                    .map_err(|e| e.to_string())?;
+                return LocalResult::curve(curve, Some(output), "edited_curve").map(Task::Local);
+            }
+            Self::Import { input, output } => {
+                let curve = offline::import(&input)?;
+                return LocalResult::curve(curve, output, "imported_curve").map(Task::Local);
+            }
+            Self::Export { curve, output, .. } => {
+                let (curve, source) = match curve {
+                    Some(input) => (offline::curve(&input)?, "exported_curve"),
+                    None => (offline::template(), "synthetic_template"),
+                };
+                return LocalResult::curve(curve, Some(output), source).map(Task::Local);
+            }
+            Self::Preview {
+                device,
+                curve,
+                pstate,
+            } => {
+                let curve = offline::curve(&curve)?;
+                if curve.points.len() != isg_vf_engine::MAX_POINTS {
+                    return Err("V/F preview requires exactly 256 points".into());
+                }
+                return Call::rpc(
+                    "vf-preview",
+                    VfPreviewParams {
+                        device,
+                        curve,
+                        pstate,
+                    },
+                    View::Preview,
+                );
+            }
             Self::Plan {
                 device,
                 curve,
@@ -407,12 +582,12 @@ impl Vf {
                 View::Trial,
             ),
         };
-        Call::new("vf", params, view)
+        Call::rpc("vf", params, view)
     }
 }
 
 impl Profile {
-    fn call(self) -> Result<Call, String> {
+    fn call(self) -> Result<Task, String> {
         let params = match self {
             Self::List { device } => ProfileRequest::List { device },
             Self::Save { profile } => ProfileRequest::Save {
@@ -424,7 +599,7 @@ impl Profile {
                 name,
                 transaction,
             } => {
-                return Call::new(
+                return Call::rpc(
                     "profile",
                     ProfileRequest::Apply {
                         device,
@@ -439,6 +614,46 @@ impl Profile {
                 ProfileRequest::Maintenance { device, enabled }
             }
         };
-        Call::new("profile", params, View::Fields)
+        Call::rpc("profile", params, View::Fields)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn explicit_file_sources_and_destinations_are_enforced_by_clap() {
+        Cli::command().debug_assert();
+        for args in [
+            vec!["vf", "import", "--output", "only-output.json"],
+            vec!["vf", "export", "--template"],
+            vec!["vf", "export", "--output", "no-source.json"],
+            vec![
+                "vf",
+                "export",
+                "--curve",
+                "input.json",
+                "--template",
+                "--output",
+                "both.json",
+            ],
+            vec!["fan", "edit", "--node", "40=20"],
+            vec![
+                "fan",
+                "edit",
+                "--node",
+                "40=20",
+                "--clear-nodes",
+                "--output",
+                "both.json",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("isgctl").chain(args.iter().copied())).is_err(),
+                "{args:?}"
+            );
+        }
     }
 }

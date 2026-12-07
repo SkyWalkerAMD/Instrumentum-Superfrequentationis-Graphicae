@@ -177,7 +177,7 @@ fn fan_setting(s: &str) -> Result<Setting, String> {
     Ok(Setting::Fan { index, percent })
 }
 
-fn fan_node(s: &str) -> Result<FanPoint, String> {
+pub(crate) fn fan_node(s: &str) -> Result<FanPoint, String> {
     let (temp, pct) = s.split_once('=').ok_or("expected TEMP_C=PERCENT")?;
     let temp_c: f64 = temp.parse().map_err(|_| "invalid node temperature")?;
     let percent: f64 = pct.parse().map_err(|_| "invalid node percentage")?;
@@ -187,7 +187,7 @@ fn fan_node(s: &str) -> Result<FanPoint, String> {
     Ok(FanPoint { temp_c, percent })
 }
 
-fn fan_mode(s: &str) -> Result<FanMode, String> {
+pub(crate) fn fan_mode(s: &str) -> Result<FanMode, String> {
     match s {
         "linear" => Ok(FanMode::Linear),
         "step" => Ok(FanMode::Step),

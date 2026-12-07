@@ -1,6 +1,6 @@
 # ISG 控制与遥测规范
 
-ISG 由 Linux 用户态守护进程、CLI 和可独立运行的虚拟设备组成。控制路径以物理卡 UUID 和完整 PCI 地址绑定。每次重新枚举或从睡眠恢复后更新代次并重新确认绑定。驱动版本只作记录，能力取决于实际可解析的入口及其在指定卡、时钟域、P-state、方向和权限下的返回。[逐项能力与实机验收矩阵](discovery/deep/15-revised-linux-feasibility.md)
+ISG 由 Linux 用户态守护进程、CLI、桌面客户端和可独立运行的虚拟设备组成。控制路径以物理卡 UUID 和完整 PCI 地址绑定。每次重新枚举或从睡眠恢复后更新代次并重新确认绑定。驱动版本只作记录，能力取决于实际可解析的入口及其在指定卡、时钟域、P-state、方向和权限下的返回。[逐项能力与实机验收矩阵](discovery/deep/15-revised-linux-feasibility.md)
 
 ## 进程与套接字
 
@@ -9,6 +9,8 @@ ISG 由 Linux 用户态守护进程、CLI 和可独立运行的虚拟设备组�
 `isgctl` 支持全局 `--socket PATH`、`--json` 以及 `probe-caps`、`status`、`watch`、`apply`、`confirm`、`reset`、`vf`、`fan`、`safeguard`、`profile`、`sim-inject`。只读命令可直接按机器输出筛选卡。`probe-caps`、`status`、`watch` 的 `--device BDF` 可选，`watch --count N` 在 N 个事件后退出。普通用户可观察和离线计算，root 及内核确认属于 isg-admin 的命令对端可变更设备。RPC 不接受客户端自报身份。所有写入及恢复经过同一台卡的控制协调器。
 
 ## 控制协议
+
+0.2 保留 0.1 的套接字协议、方法、字段与错误码。新增的身份、增量遥测、256 点 V/F 预览、看门狗、供电保护、启动状态及模拟场景方法使用同一信封。CLI 仍可通过原有命令连接 0.1 服务。GUI 要求服务确认本连接的身份后才允许写入。连接或设备代次变化时，客户端重新获取快照、能力和游标。[0.2 CLI 与桌面协议](V02-CLI-GUI-SPEC.md) · [CLI 与桌面手册](USER-GUIDE.md)
 
 每帧以四字节大端无符号正文长度起始，正文是 1–65,536 字节 UTF-8 JSON。RPC 版本为 2.0，请求 id 为正整数。拒绝重复 JSON 键、过深嵌套、未知方法、未知输入字段、错误数量或类型。一次失败的请求单独返回错误；丢失请求边界的连接关闭。限制并发连接和慢读等待。watch 应答后通过 JSON-RPC 通知逐帧发布，支持读端取消。内部插件连接遵守来源、握手代次、时间基准、长度和权限合同。[插件协议](discovery/deep/12-plugin-interface-contract.md)
 

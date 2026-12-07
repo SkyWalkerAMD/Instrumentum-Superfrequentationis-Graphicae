@@ -1,0 +1,737 @@
+use crate::{
+    theme::{self, Appearance, Palette},
+    Options,
+};
+use egui::{
+    vec2, Align, Align2, Button, CentralPanel, Color32, ComboBox, Context, Event, FontId, Frame,
+    Key, Layout, Margin, Modifiers, Painter, Pos2, Rect, RichText, Sense, SidePanel, Stroke,
+    StrokeKind, TopBottomPanel, Ui, ViewportCommand,
+};
+use isg_gui::{
+    client::Client,
+    state::Store,
+    views::{
+        dashboard::Dashboard, fan_curve::FanEditor, profiles::Profiles, safeguard::Safeguard,
+        sim_panel::SimPanel, vf_curve::VfEditor,
+    },
+    widgets,
+};
+use std::{
+    cell::Cell,
+    num::NonZeroU32,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum View {
+    #[default]
+    Dashboard,
+    Vf,
+    Fans,
+    Safeguard,
+    Profiles,
+    Simulator,
+}
+
+impl View {
+    fn destinations(sim_mode: bool) -> impl Iterator<Item = Self> {
+        [
+            Self::Dashboard,
+            Self::Vf,
+            Self::Fans,
+            Self::Safeguard,
+            Self::Profiles,
+        ]
+        .into_iter()
+        .chain(sim_mode.then_some(Self::Simulator))
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Vf => "V/F curve",
+            Self::Fans => "Fan curves",
+            Self::Safeguard => "Safeguard",
+            Self::Profiles => "Profiles",
+            Self::Simulator => "Simulator",
+        }
+    }
+
+    fn dirty(self, store: &Store) -> bool {
+        match self {
+            Self::Dashboard => store.dirty("dashboard"),
+            Self::Vf => store.dirty("vf"),
+            Self::Fans => store.dirty("fan"),
+            _ => false,
+        }
+    }
+}
+
+pub(crate) struct Desktop {
+    client: Client,
+    store: Store,
+    socket: PathBuf,
+    appearance: Appearance,
+    brand: egui::TextureHandle,
+    view: View,
+    displayed_epoch: Option<u64>,
+    dashboard: Dashboard,
+    vf: VfEditor,
+    fans: FanEditor,
+    safeguard: Safeguard,
+    profiles: Profiles,
+    simulator: SimPanel,
+    smoke: Option<Smoke>,
+}
+
+impl Desktop {
+    pub fn new(
+        ctx: &Context,
+        options: Options,
+        brand: egui::ColorImage,
+        smoke: Option<Smoke>,
+    ) -> Self {
+        theme::install(ctx, options.theme);
+        Self {
+            client: Client::new(options.socket.clone(), ctx.clone()),
+            store: Store::new(options.readonly),
+            socket: options.socket,
+            appearance: options.theme,
+            brand: ctx.load_texture("ISG window mark", brand, egui::TextureOptions::LINEAR),
+            view: View::default(),
+            displayed_epoch: None,
+            dashboard: Dashboard::default(),
+            vf: VfEditor::default(),
+            fans: FanEditor::default(),
+            safeguard: Safeguard::default(),
+            profiles: Profiles::default(),
+            simulator: SimPanel::default(),
+            smoke,
+        }
+    }
+
+    fn render(&mut self, ctx: &Context) {
+        let actions = if ctx.current_pass_index() == 0 {
+            self.client.pump(&mut self.store);
+            if self.view == View::Simulator && !self.store.sim_mode() {
+                self.view = View::Dashboard;
+            }
+            take_shortcuts(ctx, self.view)
+        } else {
+            Vec::new()
+        };
+        let input_view = self.view;
+        let input_epoch = self.store.selection_epoch();
+        let p = Palette::for_theme(ctx.theme());
+        TopBottomPanel::top("isg-status")
+            .frame(
+                Frame::NONE
+                    .fill(p.surface)
+                    .inner_margin(Margin::symmetric(16, 8)),
+            )
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                widgets::status_bar(ui, &mut self.store);
+                if self.view != View::Dashboard {
+                    self.confirm_button(ui);
+                }
+            });
+        if ctx.content_rect().width() >= 920.0 {
+            self.sidebar(ctx, &p);
+        } else {
+            self.compact_navigation(ctx, &p);
+        }
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(p.canvas).inner_margin(Margin::symmetric(16, 12)))
+            .show(ctx, |ui| {
+                if !self.store.connected {
+                    Frame::NONE.fill(p.surface).corner_radius(6).inner_margin(10).show(ui, |ui| {
+                        ui.label(RichText::new("Waiting for isgd").strong().color(p.warning));
+                        if self.store.notice.is_empty() {
+                            ui.monospace(self.socket.display().to_string());
+                        } else {
+                            ui.label(&self.store.notice);
+                        }
+                        ui.weak("Check that isgd is running and that your account can open this socket. The desktop retries automatically.");
+                    });
+                    ui.add_space(4.0);
+                } else if !self.store.notice.is_empty() {
+                    ui.colored_label(p.warning, &self.store.notice);
+                }
+                // An input field or drag from the previous GPU must not carry into the new view.
+                let epoch = self.store.selection_epoch();
+                ui.push_id((self.view.label(), epoch), |ui| match self.view {
+                    View::Dashboard => self.dashboard.show(ui, &mut self.store),
+                    View::Vf => self.vf.show(ui, &mut self.store),
+                    View::Fans => self.fans.show(ui, &mut self.store),
+                    View::Safeguard => self.safeguard.show(ui, &mut self.store),
+                    View::Profiles => self.profiles.show(ui, &mut self.store),
+                    View::Simulator => self.simulator.show(ui, &mut self.store),
+                });
+            });
+        // A click in this input batch may have focused a text field or switched devices.
+        if !actions.is_empty()
+            && input_view == self.view
+            && input_epoch == self.store.selection_epoch()
+            && !editing_or_menu(ctx)
+        {
+            self.shortcuts(ctx, actions);
+        }
+        self.displayed_epoch = Some(self.store.selection_epoch());
+        if let Some(smoke) = &mut self.smoke {
+            smoke.frame(ctx, &self.store);
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn confirm_button(&mut self, ui: &mut Ui) {
+        let Some(transaction) = self
+            .store
+            .watchdog
+            .as_ref()
+            .and_then(|w| w.transaction.as_deref())
+        else {
+            return;
+        };
+        let response = ui.push_id((self.store.selection_epoch(), transaction), |ui| {
+            ui.add_enabled(
+                Dashboard::can_confirm(&self.store),
+                Button::new("Confirm trial"),
+            )
+            .on_hover_text("Keep the pending settings for the selected GPU")
+        });
+        if response.inner.clicked() {
+            self.dashboard.confirm(&mut self.store);
+        }
+    }
+
+    fn sidebar(&mut self, ctx: &Context, p: &Palette) {
+        SidePanel::left("isg-navigation")
+            .exact_width(176.0)
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(
+                Frame::NONE
+                    .fill(p.surface)
+                    .inner_margin(Margin::symmetric(10, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.image((self.brand.id(), vec2(32.0, 32.0)));
+                    ui.label(RichText::new("ISG").size(21.0).strong());
+                });
+                ui.add_space(10.0);
+                for view in View::destinations(self.store.sim_mode()) {
+                    if navigation_row(ui, p, view, view == self.view, view.dirty(&self.store)) {
+                        self.view = view;
+                    }
+                }
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    let menu = self.theme_menu(ui);
+                    let label = ui.label(RichText::new("Appearance").small().color(p.muted));
+                    menu.labelled_by(label.id);
+                });
+            });
+    }
+
+    fn compact_navigation(&mut self, ctx: &Context, p: &Palette) {
+        TopBottomPanel::top("isg-navigation-compact")
+            .frame(
+                Frame::NONE
+                    .fill(p.surface)
+                    .inner_margin(Margin::symmetric(12, 5)),
+            )
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.image((self.brand.id(), vec2(25.0, 25.0)));
+                    let label = ui.label("View");
+                    ComboBox::from_id_salt("view")
+                        .selected_text(self.view.label())
+                        .show_ui(ui, |ui| {
+                            for view in View::destinations(self.store.sim_mode()) {
+                                ui.selectable_value(&mut self.view, view, view.label());
+                            }
+                        })
+                        .response
+                        .labelled_by(label.id);
+                    ui.separator();
+                    let label = ui.label("Appearance");
+                    self.theme_menu(ui).labelled_by(label.id);
+                });
+            });
+    }
+
+    fn theme_menu(&mut self, ui: &mut Ui) -> egui::Response {
+        let before = self.appearance;
+        let menu = ComboBox::from_id_salt("appearance")
+            .width(96.0)
+            .selected_text(self.appearance.label())
+            .show_ui(ui, |ui| {
+                for choice in [Appearance::System, Appearance::Dark, Appearance::Light] {
+                    ui.selectable_value(&mut self.appearance, choice, choice.label());
+                }
+            })
+            .response
+            .on_hover_text("Choose the window appearance");
+        if self.appearance != before {
+            self.appearance.apply(ui.ctx());
+        }
+        menu
+    }
+
+    fn shortcuts(&mut self, ctx: &Context, actions: Vec<Shortcut>) {
+        // The worker can discover a replacement before the operator has seen its identity.
+        let same_device = self.displayed_epoch == Some(self.store.selection_epoch());
+        let writable =
+            same_device && self.store.can_write() && self.store.selected_caps().is_some();
+        for action in actions {
+            match action {
+                Shortcut::Vf => self.view = View::Vf,
+                Shortcut::Lock if same_device && self.view == View::Vf => {
+                    self.vf.toggle_lock(&mut self.store)
+                }
+                Shortcut::Apply if writable => match self.view {
+                    View::Dashboard => self.dashboard.apply(&mut self.store),
+                    View::Vf => self.vf.apply(&mut self.store),
+                    View::Fans => self.fans.apply(&mut self.store),
+                    _ => {}
+                },
+                Shortcut::Reset if writable => {
+                    self.dashboard.reset(&mut self.store);
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.render(ctx);
+    }
+}
+
+fn navigation_row(ui: &mut Ui, p: &Palette, view: View, selected: bool, dirty: bool) -> bool {
+    let (response, painter) = ui.allocate_painter(vec2(ui.available_width(), 33.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            view.label(),
+        )
+    });
+    let rect = response.rect;
+    let color = if selected { p.accent } else { p.ink };
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 5, if selected { p.selected } else { p.canvas });
+    }
+    if response.has_focus() {
+        painter.rect_stroke(rect, 5, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
+    }
+    nav_symbol(&painter, view, rect.left_center() + vec2(17.0, 0.0), color);
+    painter.text(
+        rect.left_center() + vec2(34.0, 0.0),
+        Align2::LEFT_CENTER,
+        view.label(),
+        FontId::proportional(14.0),
+        color,
+    );
+    if dirty {
+        painter.circle_filled(rect.right_center() - vec2(10.0, 0.0), 3.0, p.warning);
+    }
+    let clicked = response.clicked();
+    if dirty {
+        response.on_hover_text("Unapplied draft");
+    } else if view == View::Vf {
+        response.on_hover_text("Open the voltage / frequency editor (Ctrl+F)");
+    }
+    clicked
+}
+
+fn nav_symbol(painter: &Painter, view: View, center: Pos2, color: Color32) {
+    let pen = Stroke::new(1.5_f32, color);
+    let point = |x: f32, y: f32| center + vec2(x, y);
+    let line = |coords: &[(f32, f32)]| {
+        painter.line(coords.iter().map(|&(x, y)| point(x, y)).collect(), pen);
+    };
+    match view {
+        View::Dashboard => line(&[
+            (-8., 1.),
+            (-4., 1.),
+            (-1., -6.),
+            (2., 5.),
+            (5., -1.),
+            (8., -1.),
+        ]),
+        View::Vf => {
+            line(&[(-7., 6.), (-3., 2.), (0., 3.), (4., -4.), (8., -4.)]);
+            painter.circle_filled(point(4., -4.), 2.0, color);
+        }
+        View::Fans => {
+            painter.circle_stroke(center, 2.0, pen);
+            for angle in [0.0_f32, 2.0944, 4.1888] {
+                let axis = vec2(angle.sin(), -angle.cos());
+                let side = axis.rot90();
+                painter.line(
+                    vec![
+                        center + axis * 3.,
+                        center + axis * 7.,
+                        center + axis * 6. + side * 3.,
+                        center + side * 3.,
+                    ],
+                    pen,
+                );
+            }
+        }
+        View::Safeguard => {
+            line(&[
+                (0., -7.),
+                (6., -5.),
+                (5., 2.),
+                (0., 7.),
+                (-5., 2.),
+                (-6., -5.),
+                (0., -7.),
+            ]);
+            line(&[(-3., 0.), (-1., 2.), (3., -2.)]);
+        }
+        View::Profiles => {
+            for (y, knob) in [(-5., 2.), (0., -3.), (5., 1.)] {
+                line(&[(-7., y), (7., y)]);
+                painter.circle_filled(point(knob, y), 2., color);
+            }
+        }
+        View::Simulator => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(16., 12.)),
+                2,
+                pen,
+                StrokeKind::Middle,
+            );
+            line(&[(-5., -3.), (-2., 0.), (-5., 3.)]);
+            line(&[(1., 3.), (5., 3.)]);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    Vf,
+    Apply,
+    Reset,
+    Lock,
+}
+
+fn editing_or_menu(ctx: &Context) -> bool {
+    let focused = ctx.memory(|m| m.focused());
+    focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+        || egui::Popup::is_any_open(ctx)
+}
+
+fn take_shortcuts(ctx: &Context, view: View) -> Vec<Shortcut> {
+    if editing_or_menu(ctx) {
+        return Vec::new();
+    }
+    ctx.input_mut(|input| {
+        let mut actions = Vec::new();
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            let action = match key {
+                Key::F if modifiers.matches_exact(Modifiers::CTRL) => Shortcut::Vf,
+                Key::Enter if modifiers.matches_exact(Modifiers::CTRL) => Shortcut::Apply,
+                Key::R if modifiers.matches_exact(Modifiers::CTRL) => Shortcut::Reset,
+                Key::L if !modifiers.any() && view == View::Vf => Shortcut::Lock,
+                _ => return true,
+            };
+            if !repeat {
+                actions.push(action);
+            }
+            // egui also activates focused buttons with Enter. Consume repeats and the first press.
+            false
+        });
+        actions
+    })
+}
+
+struct SmokeFrame(u32);
+
+pub(crate) struct Smoke {
+    target: NonZeroU32,
+    renderer: String,
+    issued: u32,
+    observed: Rc<Cell<u32>>,
+    last_progress: Instant,
+    failed: bool,
+}
+
+impl Smoke {
+    pub fn new(target: NonZeroU32, renderer: String, observed: Rc<Cell<u32>>) -> Self {
+        Self {
+            target,
+            renderer,
+            issued: 0,
+            observed,
+            last_progress: Instant::now(),
+            failed: false,
+        }
+    }
+
+    fn frame(&mut self, ctx: &Context, store: &Store) {
+        if ctx.current_pass_index() != 0 || self.observed.get() == self.target.get() || self.failed
+        {
+            return;
+        }
+        // Glow returns a screenshot on the native event loop after painting and swapping that frame.
+        // Number the requests so an extra layout pass or another screenshot cannot count twice.
+        let mut pixels = None;
+        ctx.input(|input| {
+            for event in &input.events {
+                let Event::Screenshot {
+                    viewport_id,
+                    user_data,
+                    image,
+                } = event
+                else {
+                    continue;
+                };
+                let Some(tag) = user_data
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.downcast_ref::<SmokeFrame>())
+                else {
+                    continue;
+                };
+                if *viewport_id != egui::ViewportId::ROOT
+                    || tag.0 > self.issued
+                    || Some(tag.0) != self.observed.get().checked_add(1)
+                {
+                    continue;
+                }
+                if image.size.contains(&0)
+                    || image
+                        .pixels
+                        .first()
+                        .is_none_or(|first| image.pixels.iter().all(|c| c == first))
+                {
+                    eprintln!(
+                        "isg-gui smoke capture {} returned an empty or uniform framebuffer",
+                        tag.0
+                    );
+                    self.failed = true;
+                    break;
+                }
+                self.observed.set(tag.0);
+                self.last_progress = Instant::now();
+                pixels = Some(image.size);
+            }
+        });
+        if self.issued > self.observed.get()
+            && self.last_progress.elapsed() >= Duration::from_secs(60)
+        {
+            eprintln!("isg-gui timed out waiting for a rendered frame");
+            self.failed = true;
+        }
+        if self.failed {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if self.observed.get() == self.target.get() {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "isg-gui-smoke", "frames": self.observed.get(), "backend": "Glow",
+                    "renderer": self.renderer, "pixels": pixels, "connected": store.connected,
+                    "identity": store.identity, "device": store.selected,
+                    "uuid": store.selected_caps().map(|caps| &caps.identity.uuid),
+                    "can_write": store.can_write(), "readonly": store.readonly, "notice": store.notice
+                })
+            );
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else {
+            if self.issued < self.target.get() {
+                if self.issued == 0 {
+                    self.last_progress = Instant::now();
+                }
+                self.issued += 1;
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::new(
+                    SmokeFrame(self.issued),
+                )));
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{ColorImage, RawInput, Theme, ViewportId};
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn shortcuts_consume_one_physical_press_and_respect_text_focus() {
+        let ctx = Context::default();
+        let raw = RawInput {
+            events: vec![
+                press(Key::F, Modifiers::CTRL),
+                press(Key::Enter, Modifiers::CTRL),
+                press(Key::R, Modifiers::CTRL),
+                press(Key::L, Modifiers::NONE),
+                press(Key::L, Modifiers::NONE),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            assert_eq!(
+                take_shortcuts(ctx, View::Vf),
+                [
+                    Shortcut::Vf,
+                    Shortcut::Apply,
+                    Shortcut::Reset,
+                    Shortcut::Lock
+                ]
+            );
+            assert!(take_shortcuts(ctx, View::Vf).is_empty());
+            assert!(!ctx.input(|i| i.key_pressed(Key::Enter)));
+        });
+
+        let ctx = Context::default();
+        let mut text = String::new();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut text).request_focus();
+            });
+        });
+        let raw = RawInput {
+            events: vec![
+                press(Key::R, Modifiers::CTRL),
+                press(Key::L, Modifiers::NONE),
+                Event::Text("l".into()),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            assert!(take_shortcuts(ctx, View::Vf).is_empty());
+            CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut text);
+            });
+        });
+        assert_eq!(text, "l");
+    }
+
+    #[test]
+    fn shell_renders_both_layouts_and_follows_system_appearance() {
+        let ctx = Context::default();
+        let options = Options {
+            socket: PathBuf::from("/dev/null/isgd.sock"),
+            readonly: true,
+            theme: Appearance::System,
+            smoke_frames: None,
+        };
+        let icon = theme::window_icon();
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        let mut desktop = Desktop::new(&ctx, options, icon.into(), None);
+        for (width, theme) in [(1200.0, Theme::Dark), (600.0, Theme::Light)] {
+            desktop.view = View::Simulator;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))),
+                system_theme: Some(theme),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| desktop.render(ctx));
+            assert!(!output.shapes.is_empty());
+            assert_eq!(desktop.view, View::Dashboard);
+            assert_eq!(ctx.theme(), theme);
+            assert_eq!(
+                ctx.style().visuals.panel_fill,
+                Palette::for_theme(theme).canvas
+            );
+        }
+        let raw = RawInput {
+            events: vec![press(Key::F, Modifiers::CTRL)],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| desktop.render(ctx));
+        assert_eq!(desktop.view, View::Vf);
+    }
+
+    #[test]
+    fn smoke_counts_only_ordered_root_framebuffer_receipts() {
+        let ctx = Context::default();
+        let progress = Rc::new(Cell::new(0));
+        let mut smoke = Smoke::new(
+            NonZeroU32::new(2).unwrap(),
+            "test renderer".into(),
+            Rc::clone(&progress),
+        );
+        let store = Store::new(true);
+        let capture = |id| Event::Screenshot {
+            viewport_id: ViewportId::ROOT,
+            user_data: egui::UserData::new(SmokeFrame(id)),
+            image: ColorImage::new([2, 1], vec![Color32::BLACK, Color32::WHITE]).into(),
+        };
+        for (events, expected) in [
+            (Vec::new(), 0),
+            (vec![capture(2)], 0),
+            (vec![capture(1), capture(1)], 1),
+            (vec![capture(2)], 2),
+        ] {
+            let output = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| smoke.frame(ctx, &store),
+            );
+            assert_eq!(progress.get(), expected);
+            let closes = output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, ViewportCommand::Close));
+            assert_eq!(closes, expected == 2);
+        }
+    }
+
+    #[test]
+    fn missing_framebuffer_receipt_fails_smoke_without_reporting_success() {
+        let ctx = Context::default();
+        let progress = Rc::new(Cell::new(0));
+        let mut smoke = Smoke::new(
+            NonZeroU32::new(1).unwrap(),
+            "test renderer".into(),
+            Rc::clone(&progress),
+        );
+        let store = Store::new(true);
+        let _ = ctx.run(RawInput::default(), |ctx| smoke.frame(ctx, &store));
+        smoke.last_progress = Instant::now() - Duration::from_secs(61);
+        let output = ctx.run(RawInput::default(), |ctx| smoke.frame(ctx, &store));
+        assert_eq!(progress.get(), 0);
+        assert!(smoke.failed);
+        assert!(output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, ViewportCommand::Close)));
+    }
+}

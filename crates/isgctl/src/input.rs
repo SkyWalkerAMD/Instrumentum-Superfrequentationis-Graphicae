@@ -3,26 +3,34 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
+
+fn read_bounded(reader: impl Read, label: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_FRAME as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {label}: {e}"))?;
+    if bytes.len() > MAX_FRAME {
+        return Err(format!("{label} exceeds the {MAX_FRAME}-byte frame limit"));
+    }
+    Ok(bytes)
+}
+
+pub fn file_bytes(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("cannot open {label} {path:?}: {e}"))?;
+    read_bounded(file, label)
+}
 
 /// Structured options accept inline JSON, a path (optionally prefixed by @), or stdin.
 pub fn document<T: DeserializeOwned + Serialize>(source: &str, label: &str) -> Result<T, String> {
-    let read = |reader: &mut dyn Read| {
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_FRAME as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("cannot read {label}: {e}"))?;
-        Ok::<_, String>(bytes)
-    };
     let bytes = if source == "-" {
-        read(&mut io::stdin().lock())?
+        read_bounded(io::stdin().lock(), label)?
     } else if source.trim_start().starts_with(['{', '[']) {
         source.as_bytes().to_vec()
     } else {
         let path = source.strip_prefix('@').unwrap_or(source);
-        let mut file =
-            File::open(path).map_err(|e| format!("cannot open {label} {path:?}: {e}"))?;
-        read(&mut file)?
+        file_bytes(Path::new(path), label)?
     };
     if bytes.len() > MAX_FRAME {
         return Err(format!("{label} exceeds the {MAX_FRAME}-byte frame limit"));

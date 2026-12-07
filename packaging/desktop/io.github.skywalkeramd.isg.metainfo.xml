@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.skywalkeramd.isg</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>ISG GPU Control</name>
+  <name xml:lang="zh_CN">ISG GPU 控制台</name>
+  <summary>Monitor GPU sensors and tune clocks, power limits and fans</summary>
+  <summary xml:lang="zh_CN">查看 GPU 传感器，调整时钟、功率上限和风扇</summary>
+  <description>
+    <p>Follow temperatures, power and fan speeds for individual GPUs. Inspect a voltage-frequency curve, preview clock targets and review power connector alerts.</p>
+    <p xml:lang="zh_CN">按显卡查看温度、功耗和风扇转速，检查电压频率曲线、预览目标频率并查看供电接头告警。</p>
+    <p>The desktop connects to the local ISG service. Members of the isg-admin group can try and confirm device settings. The simulator provides a virtual device for exploring these controls.</p>
+    <p xml:lang="zh_CN">桌面程序连接本机 ISG 服务。isg-admin 组成员可试用并确认设备设置，也可用模拟器的虚拟设备体验这些操作。</p>
+  </description>
+  <launchable type="desktop-id">isg-gui.desktop</launchable>
+  <icon type="stock">isg-gui</icon>
+  <categories>
+    <category>System</category>
+    <category>Monitor</category>
+  </categories>
+  <keywords>
+    <keyword>GPU</keyword>
+    <keyword>telemetry</keyword>
+    <keyword>clock</keyword>
+    <keyword>voltage</keyword>
+    <keyword>power</keyword>
+    <keyword>fan</keyword>
+    <keyword xml:lang="zh_CN">GPU</keyword>
+    <keyword xml:lang="zh_CN">遥测</keyword>
+    <keyword xml:lang="zh_CN">时钟</keyword>
+    <keyword xml:lang="zh_CN">电压</keyword>
+    <keyword xml:lang="zh_CN">功率</keyword>
+    <keyword xml:lang="zh_CN">风扇</keyword>
+  </keywords>
+  <provides>
+    <binary>isg-gui</binary>
+  </provides>
+  <url type="homepage">https://github.com/SkyWalkerAMD/Instrumentum-Superfrequentationis-Graphicae</url>
+  <developer id="io.github.skywalkeramd">
+    <name>ISG contributors</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+</component>

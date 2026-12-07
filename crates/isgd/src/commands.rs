@@ -379,40 +379,50 @@ impl Service {
                 device,
                 index,
                 policy,
-            } => {
-                self.independent_control(&device, index)?;
-                let cap = self.writable(&device)?;
-                let fan = cap
-                    .fans
-                    .iter()
-                    .find(|f| f.index == index)
-                    .cloned()
-                    .ok_or_else(|| IsgError::unsupported("fan index unavailable"))?;
-                let controller = FanController::new(policy.clone(), fan)?;
-                let before = self.gpu()?.read(&device, &Field::Fan { index })?;
-                let owner = self.owner(&device, index)?;
-                if let Setting::Fan {
-                    percent: Some(p), ..
-                } = before
-                {
-                    prepare_fan_write(
-                        &cap.identity,
-                        index,
-                        p,
-                        &self.session,
-                        &before,
-                        owner.as_ref(),
-                    )?;
-                }
-                self.store.save_fan_policy(&cap.identity, index, &policy)?;
-                self.fans
-                    .insert((device.clone(), index), FanControl { policy, controller });
-                self.poll()?;
-                Ok(
-                    json!({"device":device,"index":index,"active":self.fans.contains_key(&(device.clone(),index))}),
-                )
-            }
+            } => self.configure_fan(device, index, policy, true),
         }
+    }
+
+    pub(crate) fn configure_fan(
+        &mut self,
+        device: PciBdf,
+        index: u32,
+        policy: FanPolicy,
+        persist: bool,
+    ) -> IsgResult<Value> {
+        self.independent_control(&device, index)?;
+        let cap = self.writable(&device)?;
+        let fan = cap
+            .fans
+            .iter()
+            .find(|f| f.index == index)
+            .cloned()
+            .ok_or_else(|| IsgError::unsupported("fan index unavailable"))?;
+        let controller = FanController::new(policy.clone(), fan)?;
+        let before = self.gpu()?.read(&device, &Field::Fan { index })?;
+        let owner = self.owner(&device, index)?;
+        if let Setting::Fan {
+            percent: Some(p), ..
+        } = before
+        {
+            prepare_fan_write(
+                &cap.identity,
+                index,
+                p,
+                &self.session,
+                &before,
+                owner.as_ref(),
+            )?;
+        }
+        if persist {
+            self.store.save_fan_policy(&cap.identity, index, &policy)?;
+        }
+        self.fans
+            .insert((device.clone(), index), FanControl { policy, controller });
+        self.poll()?;
+        Ok(
+            json!({"device":device,"index":index,"active":self.fans.contains_key(&(device.clone(),index))}),
+        )
     }
 
     fn guard_command(&mut self, req: SafeguardRequest) -> IsgResult<Value> {

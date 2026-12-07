@@ -17,7 +17,7 @@ image_name=Rocky-8-GenericCloud-Base-8.10-20240528.0.x86_64.qcow2
 image_url="https://download.rockylinux.org/pub/rocky/8.10/images/x86_64/$image_name"
 # SHA256 from the adjacent, dated .qcow2.CHECKSUM published by Rocky.
 image_sha=e56066c58606191e96184de9a9183a3af33c59bcbd8740d8b10ca054a7a89c14
-work=$(mktemp -d /tmp/isg-v2.XXXXXXXX)
+work=$(mktemp -d -- "${TMPDIR:-$(dirname -- "$bindir")}/isg-v2.XXXXXXXX")
 pid=
 cleanup() {
     if [[ -n $pid ]]; then
@@ -94,17 +94,28 @@ until timeout 8 "${ssh_cmd[@]}" true >/dev/null 2>&1; do
 done
 remote() { timeout --kill-after=10s 15m "${ssh_cmd[@]}" "$@"; }
 remote 'sudo cloud-init status --wait && sudo install -dm0755 /opt/isg-v2/{src,release,rpms}'
-tar -C "$root" -cf - scripts tests docs packaging crates Cargo.toml Cargo.lock README.md LICENSE |
+tar -C "$root" -cf - scripts tests docs packaging licenses crates Cargo.toml Cargo.lock README.md LICENSE |
     remote 'sudo tar --no-same-owner -xf - -C /opt/isg-v2/src'
-tar -C "$bindir" -cf - isgd isgctl isg-sim BUILD-INFO SHA256SUMS |
+tar -C "$bindir" -cf - isgd isgctl isg-sim isg-gui BUILD-INFO SHA256SUMS |
     remote 'sudo tar --no-same-owner -xf - -C /opt/isg-v2/release'
 tar -C "$rpms" -cf - . | remote 'sudo tar --no-same-owner -xf - -C /opt/isg-v2/rpms'
 # The original image has platform-python but lacks python3 and readelf.
 # Use the local repository, allowing modular EL8 RPMs with Rocky's package signatures.
-remote 'sudo dnf -y --disablerepo="*" --repofrompath=isg-v2,file:///opt/isg-v2/rpms \
-    --enablerepo=isg-v2 --setopt=isg-v2.module_hotfixes=true --setopt=isg-v2.gpgcheck=1 \
-    --setopt=isg-v2.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-rockyofficial \
-    --setopt=install_weak_deps=false install binutils diffutils python36 shadow-utils util-linux &&
-    rpm -q glibc binutils diffutils python36 shadow-utils util-linux'
+remote 'sudo tee /etc/yum.repos.d/isg-v2.repo >/dev/null' <<'REPO'
+[isg-v2]
+name=Rocky 8 signed offline guest packages
+baseurl=file:///opt/isg-v2/rpms
+enabled=0
+module_hotfixes=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-rockyofficial
+REPO
+remote 'sudo dnf -y --disablerepo="*" --enablerepo=isg-v2 --setopt=install_weak_deps=false \
+    install binutils diffutils python36 shadow-utils util-linux && rpm -q glibc binutils diffutils python36 shadow-utils util-linux'
 timeout --kill-after=15s 35m "${ssh_cmd[@]}" \
-    'cd /opt/isg-v2/src && sudo bash scripts/check-v2.sh /opt/isg-v2/release'
+    'cd /opt/isg-v2/src && sudo bash scripts/check-v2.sh /opt/isg-v2/release --headless'
+# The server phase ran while the guest still had its cloud-image graphics inventory.
+remote 'cd /opt/isg-v2/src && xargs sudo dnf -y --disablerepo="*" --enablerepo=isg-v2 \
+    --setopt=install_weak_deps=false install < scripts/v2-desktop-rpms.txt'
+timeout --kill-after=15s 12m "${ssh_cmd[@]}" \
+    'cd /opt/isg-v2/src && sudo bash scripts/check-v2.sh /opt/isg-v2/release --desktop'

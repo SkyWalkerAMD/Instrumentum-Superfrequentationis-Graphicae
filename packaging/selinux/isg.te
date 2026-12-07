@@ -94,8 +94,8 @@ allow isgd_t isgd_socket_t:sock_file { create getattr setattr unlink write };
 type_transition isgd_t isgd_runtime_t:file isgd_lock_t "isgd.sock.lock";
 allow isgd_t isgd_lock_t:file { create getattr lock open read write };
 
-# connect(2) requires write on the socket inode. RPC authorization uses the
-# peer's kernel credentials; login domains have no access to the control data.
+# isgctl and isg-gui run in the caller's login domain. connect(2) needs write
+# on the public socket inode; isgd checks the connected peer's credentials.
 allow userdomain var_run_t:dir search;
 allow userdomain isgd_runtime_t:dir search;
 allow userdomain isgd_socket_t:sock_file { getattr write };

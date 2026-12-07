@@ -52,6 +52,8 @@ pub(crate) struct Service {
     pub(crate) suspend_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) fans: BTreeMap<(PciBdf, u32), FanControl>,
     pub(crate) guards: BTreeMap<(PciBdf, String), GuardControl>,
+    pub(crate) psu_frames: BTreeMap<(PciBdf, String), PsuFrame>,
+    pub(crate) guard_journals: BTreeMap<PciBdf, crate::desktop::GuardJournal>,
     pub(crate) last_xid: BTreeMap<PciBdf, (String, u64)>,
     pub(crate) prior_readings: BTreeMap<PciBdf, Vec<Reading>>,
     pub(crate) providers: BTreeMap<(String, String), (String, BTreeSet<String>)>,
@@ -78,6 +80,8 @@ impl Service {
             suspend_gate: Default::default(),
             fans: BTreeMap::new(),
             guards: BTreeMap::new(),
+            psu_frames: BTreeMap::new(),
+            guard_journals: BTreeMap::new(),
             last_xid: BTreeMap::new(),
             prior_readings: BTreeMap::new(),
             providers: BTreeMap::new(),
@@ -146,6 +150,28 @@ impl Service {
         } else {
             boottime_ns()
         }
+    }
+
+    // A simulated cold boot can race the discovery poll. A clock sample taken
+    // before checking the boot ID belongs to this binding only if the ID still matches.
+    pub(crate) fn bound_now(&self) -> IsgResult<u64> {
+        let now = self.now()?;
+        if self.opts.sim {
+            let boot = self
+                .backend
+                .as_ref()
+                .and_then(|gpu| gpu.virtual_boot_id())
+                .ok_or_else(|| {
+                    IsgError::new(ErrorKind::Unavailable, "virtual boot identity unavailable")
+                })?;
+            if boot != self.boot {
+                return Err(IsgError::new(
+                    ErrorKind::Stale,
+                    "virtual clock belongs to a new boot, awaiting rediscovery",
+                ));
+            }
+        }
+        Ok(now)
     }
 
     pub(crate) fn enumerate(&mut self) -> IsgResult<()> {
@@ -247,14 +273,17 @@ impl Service {
     }
 
     pub(crate) fn snapshot(&mut self) -> IsgResult<TelemetryFrame> {
-        let now = self.now()?;
+        Ok(self.snapshot_at(self.now()?))
+    }
+
+    pub(crate) fn snapshot_at(&mut self, now: u64) -> TelemetryFrame {
         let mut frame = self.bus.snapshot(now);
         if self.paused() {
             for sample in &mut frame.samples {
                 sample.stale = true;
             }
         }
-        Ok(frame)
+        frame
     }
 
     pub(crate) fn selected(&self, device: Option<&PciBdf>) -> IsgResult<Vec<DeviceCaps>> {

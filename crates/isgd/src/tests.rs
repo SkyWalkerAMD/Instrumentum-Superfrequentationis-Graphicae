@@ -10,6 +10,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod desktop;
+
 const DEVICE: &str = "0000:21:00.0";
 
 #[test]

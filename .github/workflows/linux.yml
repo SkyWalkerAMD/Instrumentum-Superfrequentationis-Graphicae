@@ -1,4 +1,4 @@
-name: Linux build, packages and simulator
+name: Linux packages, desktop and simulator
 
 on:
   push:
@@ -15,28 +15,89 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 env:
   RUST_VERSION: "1.100.1"
 
 jobs:
   rust:
-    name: Workspace tests and Clippy
+    name: Workspace, headless GUI interactions and Clippy
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
-      - name: Test every workspace member
+      - name: Prepare Linux build dependencies and locked crates
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
-          cargo "+$RUST_VERSION" test --locked --workspace
-          cargo "+$RUST_VERSION" clippy --locked --workspace --all-targets --all-features -- -D warnings
+          sudo apt-get update
+          sudo apt-get -y install pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libgl-dev
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
+          cargo "+$RUST_VERSION" fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Check formatting and replay all 89 published golden vectors
+        run: |
+          cargo "+$RUST_VERSION" fmt --all -- --check
+          RUSTUP_TOOLCHAIN="$RUST_VERSION" bash tests/run-golden.sh
+      - name: Test daemon, protocol, simulator and CLI
+        run: cargo "+$RUST_VERSION" test --locked --offline --workspace --exclude isg-gui
+      - name: Exercise state directory ownership with a distinct UID
+        run: |
+          executable=$(cargo "+$RUST_VERSION" test --locked --offline -p isg-config \
+            --test ancestor_permissions --no-run --message-format=json | python3 -c '
+          import json, sys
+          entries = (json.loads(line) for line in sys.stdin)
+          binary, = (r["executable"] for r in entries if r.get("target", {}).get("name") == "ancestor_permissions" and r.get("executable"))
+          print(binary)')
+          sudo env TMPDIR=/tmp "$executable" --ignored --exact root_owned_sticky_ancestor_allows_a_private_child_and_rejects_foreign_ownership
+      - name: Test GUI state, editors and gui_interactions without a display
+        run: env -u DISPLAY -u WAYLAND_DISPLAY cargo "+$RUST_VERSION" test --locked --offline -p isg-gui
+      - name: Lint all targets and features
+        run: cargo "+$RUST_VERSION" clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+
+  upgrade-baseline:
+    name: Verify the published v0.1.0 upgrade packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download the four upstream packages and verify their pinned manifest
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/baseline"
+          cd "$RUNNER_TEMP/baseline"
+          packages=(isg-0.1.0-1.el8.x86_64.rpm isg_0.1.0-1_ubuntu{22,24,26}.04_amd64.deb)
+          url=https://github.com/SkyWalkerAMD/Instrumentum-Superfrequentationis-Graphicae/releases/download/v0.1.0
+          for file in SHA256SUMS "${packages[@]}"; do
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+              --connect-timeout 15 --max-time 120 --output "$file" "$url/$file"
+          done
+          printf '%s  SHA256SUMS\n' 33c71ba7a0ffbbc41cb2a2b989334cde23b2632a99bc86fb21954c1ea294ad0e | sha256sum --strict --check
+          for package in "${packages[@]}"; do
+            digest=$(sha256sum -- "$package")
+            grep -Fx -- "$digest" SHA256SUMS
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: v0.1.0-upgrade-packages
+          path: ${{ runner.temp }}/baseline/
+          if-no-files-found: error
 
   rocky-build:
-    name: Native Rocky 8 release, RPM and v2 execution
+    name: Offline Rocky 8 desktop and core, both RPMs and Nehalem
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 210
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+      - id: version
+        name: Read the workspace release version
+        run: |
+          python3 -c 'import tomllib; print("version=" + tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])' >> "$GITHUB_OUTPUT"
       - name: Fetch the official GNU toolchain, locked crates and system emulator
         run: |
           sudo apt-get update
@@ -45,34 +106,50 @@ jobs:
           sdk=$(rustc "+$RUST_VERSION" --print sysroot)
           CARGO_HOME="$RUNNER_TEMP/isg-cargo" RUSTC="$sdk/bin/rustc" \
             "$sdk/bin/cargo" fetch --locked --target x86_64-unknown-linux-gnu
-      - name: Build with Rocky's native linker and prepare signed offline guest tools
+      - name: Prepare the Rocky 8 build environment and signed guest RPM repository
         env:
           IMAGE: docker.io/rockylinux/rockylinux:8
         run: |
           mkdir -p "$RUNNER_TEMP/isg-out"
           docker pull --platform linux/amd64 "$IMAGE"
-          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
-          sdk=$(rustc "+$RUST_VERSION" --print sysroot)
+          base=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          echo "Rocky build image: $base"
+          docker build --platform linux/amd64 --build-arg BASE_IMAGE="$base" -t isg-rocky8-build - <<'DOCKERFILE'
+          ARG BASE_IMAGE
+          FROM ${BASE_IMAGE}
+          RUN dnf -y install dnf-plugins-core && dnf config-manager --set-enabled powertools && \
+              dnf -y install gcc gcc-c++ binutils python3 openssl-libs tar gzip xz diffutils \
+                rpm-build redhat-rpm-config checkpolicy policycoreutils-devel make shadow-utils util-linux createrepo_c \
+                pkgconf-pkg-config wayland-devel libxkbcommon-devel libxkbcommon-x11-devel libglvnd-devel \
+                libX11-devel libXcursor-devel libXi-devel libxcb-devel desktop-file-utils && dnf clean all
+          DOCKERFILE
           docker run --rm --platform linux/amd64 -w /src \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/isg-out:/out" isg-rocky8-build \
+            bash scripts/prepare-v2-rpms.sh /out/v2-rpms
+      - name: Build all four ELFs and both RPMs without network access
+        run: |
+          sdk=$(rustc "+$RUST_VERSION" --print sysroot)
+          docker run --rm --platform linux/amd64 --network none -w /src \
             --volume /var/lib/selinux \
             -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/isg-out:/out" \
             -v "$sdk:/opt/isg-rust:ro" -v "$RUNNER_TEMP/isg-cargo:/cargo" \
-            -e RUST_VERSION -e CARGO_HOME=/cargo -e CARGO_NET_OFFLINE=true "$IMAGE" bash -euo pipefail -c '
-              dnf -y install dnf-plugins-core
-              dnf config-manager --set-enabled powertools
-              dnf -y install gcc gcc-c++ binutils python3 openssl-libs tar gzip xz diffutils \
-                rpm-build redhat-rpm-config checkpolicy policycoreutils-devel make shadow-utils util-linux createrepo_c
+            -e RUST_VERSION -e CARGO_HOME=/cargo -e CARGO_NET_OFFLINE=true -e CARGO_BUILD_JOBS=3 \
+            isg-rocky8-build bash -euo pipefail -c '
               export PATH=/opt/isg-rust/bin:$PATH
               /lib64/ld-linux-x86-64.so.2 --list /opt/isg-rust/bin/cargo
               [[ $(rustc --version) = "rustc $RUST_VERSION "* ]]
               [[ $(cargo --version) = "cargo $RUST_VERSION "* ]]
+              cargo tree --locked --offline -p isg-gui -e features --target x86_64-unknown-linux-gnu > /tmp/gui-features
+              for feature in glow wayland x11 default_fonts; do
+                grep -F -- "eframe feature \"$feature\"" /tmp/gui-features
+              done
               bash scripts/build-release.sh /out/release
+              bash scripts/check-elf.sh /out/release
               python3 scripts/test-elf-rejections.py /out/release
-              bash scripts/prepare-v2-rpms.sh /out/v2-rpms
               bash packaging/rpm/build.sh /out/release /out/rpm
             '
       - name: Boot Rocky 8 and run the native release E2E on Nehalem-v1
-        timeout-minutes: 65
+        timeout-minutes: 95
         run: |
           bash scripts/run-v2-vm.sh "$RUNNER_TEMP/isg-out/release" "$RUNNER_TEMP/isg-out/v2-rpms"
           tar -C "$RUNNER_TEMP/isg-out" -czf "$RUNNER_TEMP/isg-release.tar.gz" release rpm
@@ -83,11 +160,42 @@ jobs:
           path: ${{ runner.temp }}/isg-release.tar.gz
           if-no-files-found: error
 
+  gui-smoke:
+    name: Non-root desktop on Xvfb and Mesa llvmpipe with isgd --sim
+    needs: rocky-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: rocky8-release-and-rpm
+          path: ${{ runner.temp }}/gui
+      - name: Install the software renderer and check desktop integration files
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install xvfb xauth mesa-utils libxtst6 libgl1-mesa-dri libegl-mesa0 libglx-mesa0 \
+            libwayland-client0 libwayland-egl1 libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0 \
+            desktop-file-utils appstream
+          python3 packaging/desktop/check.py
+          desktop-file-validate packaging/desktop/isg-gui.desktop
+          appstreamcli validate --no-net packaging/desktop/*.metainfo.xml
+      - name: Exercise the release GUI and check the connected framebuffer and roles
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          [[ $(id -u) -ne 0 ]]
+          tar -C "$RUNNER_TEMP/gui" -xzf "$RUNNER_TEMP/gui/isg-release.tar.gz" release
+          bash tests/run-gui-e2e.sh "$RUNNER_TEMP/gui/release"
+
   distro:
     name: ${{ matrix.label }}
-    needs: [rust, rocky-build]
+    needs: [rust, rocky-build, upgrade-baseline]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      PKG_VERSION: ${{ needs.rocky-build.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -98,18 +206,22 @@ jobs:
           - { id: rocky-8, label: "Rocky 8 userspace / RPM", kind: rocky, version: "8", runner: ubuntu-24.04, image: "docker.io/rockylinux/rockylinux:8" }
           - { id: rocky-9, label: "Rocky 9 userspace / RPM", kind: rocky, version: "9", runner: ubuntu-24.04, image: "docker.io/rockylinux/rockylinux:9" }
           - { id: rocky-10, label: "Rocky 10 userspace / RPM", kind: rocky, version: "10", runner: ubuntu-24.04, image: "docker.io/rockylinux/rockylinux:10" }
-          - { id: ubi-8, label: "RHEL 8 userspace / public UBI 8 / RPM", kind: ubi, version: "8", runner: ubuntu-24.04, image: "registry.access.redhat.com/ubi8/ubi:latest" }
-          - { id: ubi-9, label: "RHEL 9 userspace / public UBI 9 / RPM", kind: ubi, version: "9", runner: ubuntu-24.04, image: "registry.access.redhat.com/ubi9/ubi:latest" }
-          - { id: ubi-10, label: "RHEL 10 userspace / public UBI 10 / RPM", kind: ubi, version: "10", runner: ubuntu-24.04, image: "registry.access.redhat.com/ubi10/ubi:latest" }
+          - { id: ubi-8, label: "RHEL 8 userspace / UBI 8 / core upgrade and GUI dependency check", kind: ubi, version: "8", runner: ubuntu-24.04, image: "registry.access.redhat.com/ubi8/ubi:latest" }
+          - { id: ubi-9, label: "RHEL 9 userspace / UBI 9 / core upgrade and GUI dependency check", kind: ubi, version: "9", runner: ubuntu-24.04, image: "registry.access.redhat.com/ubi9/ubi:latest" }
+          - { id: ubi-10, label: "RHEL 10 userspace / UBI 10 / core upgrade and GUI dependency check", kind: ubi, version: "10", runner: ubuntu-24.04, image: "registry.access.redhat.com/ubi10/ubi:latest" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: rocky8-release-and-rpm
           path: ${{ runner.temp }}/isg-download
+      - uses: actions/download-artifact@v8
+        with:
+          name: v0.1.0-upgrade-packages
+          path: ${{ runner.temp }}/baseline
       - name: Extract the common release files
         run: tar -C "$RUNNER_TEMP/isg-download" -xzf "$RUNNER_TEMP/isg-download/isg-release.tar.gz"
-      - name: Build, install, exercise and purge the DEB in a full Ubuntu VM
+      - name: Build both native DEBs, upgrade v0.1.0, exercise systemd and purge
         if: matrix.kind == 'deb'
         env:
           EXPECTED_VERSION: ${{ matrix.version }}
@@ -119,15 +231,18 @@ jobs:
           sudo apt-get update
           sudo apt-get -y install udev systemd dbus-daemon python3-dbus python3-gi util-linux binutils diffutils
           bindir="$RUNNER_TEMP/isg-download/release"
-          bash packaging/deb/build.sh "$bindir" "$RUNNER_TEMP/isg-deb"
-          sudo bash scripts/test-package.sh deb "$bindir" "$RUNNER_TEMP"/isg-deb/*.deb --systemd
+          out="$RUNNER_TEMP/isg-deb"
+          bash packaging/deb/build.sh "$bindir" "$out"
+          sudo bash scripts/test-package.sh deb "$bindir" \
+            "$out/isg_${PKG_VERSION}-1_amd64.deb" "$out/isg-gui_${PKG_VERSION}-1_amd64.deb" \
+            --upgrade-from "$RUNNER_TEMP/baseline/isg_0.1.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" --systemd
       - uses: actions/upload-artifact@v7
         if: matrix.kind == 'deb'
         with:
           name: isg-deb-${{ matrix.id }}
           path: ${{ runner.temp }}/isg-deb/*.deb
           if-no-files-found: error
-      - name: Exercise the same release in the vendor image
+      - name: Upgrade v0.1.0 and exercise the RPM packages in the vendor image
         if: matrix.kind != 'deb'
         env:
           IMAGE: ${{ matrix.image }}
@@ -139,53 +254,73 @@ jobs:
           docker run --rm --platform linux/amd64 -w /src \
             --volume /var/lib/selinux \
             -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/isg-download:/bundle:ro" \
-            -e KIND -e EXPECTED_VERSION "$IMAGE" bash -euo pipefail -c '
+            -v "$RUNNER_TEMP/baseline:/baseline:ro" \
+            -e KIND -e EXPECTED_VERSION -e PKG_VERSION "$IMAGE" bash -euo pipefail -c '
               . /etc/os-release
               [[ ${VERSION_ID%%.*} = "$EXPECTED_VERSION" ]]
               echo "Container userspace: $PRETTY_NAME; shared kernel: $(uname -r)"
               getconf GNU_LIBC_VERSION
+              packages=(/bundle/release "/bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm"
+                "/bundle/rpm/isg-gui-$PKG_VERSION-1.el8.x86_64.rpm"
+                --upgrade-from /baseline/isg-0.1.0-1.el8.x86_64.rpm)
               if [[ $KIND = rocky ]]; then
                 [[ $ID = rocky ]]
                 dnf -y install binutils diffutils python3 shadow-utils util-linux
-                bash scripts/test-package.sh rpm /bundle/release /bundle/rpm/*.rpm
+                bash scripts/test-package.sh rpm "${packages[@]}"
               else
                 [[ $KIND = ubi && $ID = rhel ]]
-                bash scripts/test-ubi.sh /bundle/release /bundle/rpm/*.rpm
+                bash scripts/test-ubi.sh "${packages[@]}"
               fi
             '
 
   full-rhel:
     name: Full RHEL ${{ matrix.major }} / RPM / SELinux Enforcing
     if: github.event_name == 'workflow_dispatch' && inputs.full_rhel
-    needs: [rust, rocky-build]
+    needs: [rust, rocky-build, upgrade-baseline]
     strategy:
       fail-fast: false
       matrix:
         major: ["8", "9", "10"]
     runs-on: [self-hosted, linux, x64, "rhel-${{ matrix.major }}"]
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: rocky8-release-and-rpm
           path: ${{ runner.temp }}/isg-download
+      - uses: actions/download-artifact@v8
+        with:
+          name: v0.1.0-upgrade-packages
+          path: ${{ runner.temp }}/baseline
       - name: Install, exercise and remove on a disposable enforcing host
         env:
           EXPECTED_VERSION: ${{ matrix.major }}
+          PKG_VERSION: ${{ needs.rocky-build.outputs.version }}
         run: |
           . /etc/os-release
           [[ $ID = rhel && ${VERSION_ID%%.*} = "$EXPECTED_VERSION" ]]
           [[ $(cat /proc/1/comm) = systemd && $(getenforce) = Enforcing ]]
-          sudo dnf -y install binutils diffutils python3 dbus-daemon python3-dbus python3-gobject-base util-linux
+          sudo dnf -y install binutils diffutils python3 dbus-daemon python3-dbus python3-gobject-base util-linux audit mesa-dri-drivers
+          if [[ $EXPECTED_VERSION == 10 ]]; then
+            sudo dnf -y install mutter
+            display=wayland
+          else
+            sudo dnf -y install xorg-x11-server-Xvfb xorg-x11-xauth libglvnd-glx
+            display=x11
+          fi
           tar -C "$RUNNER_TEMP/isg-download" -xzf "$RUNNER_TEMP/isg-download/isg-release.tar.gz"
-          sudo bash scripts/test-package.sh rpm "$RUNNER_TEMP/isg-download/release" \
-            "$RUNNER_TEMP"/isg-download/rpm/*.rpm --enforcing
+          bundle="$RUNNER_TEMP/isg-download"
+          sudo env ISG_SELINUX_GUI_DISPLAY="$display" bash scripts/test-package.sh rpm "$bundle/release" \
+            "$bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm" "$bundle/rpm/isg-gui-$PKG_VERSION-1.el8.x86_64.rpm" \
+            --upgrade-from "$RUNNER_TEMP/baseline/isg-0.1.0-1.el8.x86_64.rpm" --enforcing
 
   assets:
     name: Verify release assets and checksums
-    needs: [rust, rocky-build, distro]
+    needs: [rust, rocky-build, distro, gui-smoke]
     runs-on: ubuntu-24.04
+    env:
+      PKG_VERSION: ${{ needs.rocky-build.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -198,24 +333,34 @@ jobs:
         with:
           pattern: isg-deb-ubuntu-*
           path: ${{ runner.temp }}/debs
-      - name: Assemble tested RPM, per-distribution DEBs and reproducible source
+      - name: Assemble and verify core and desktop assets for every target
         run: |
           set -euo pipefail
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          version=$PKG_VERSION
           if [[ $GITHUB_REF_TYPE == tag ]]; then [[ $GITHUB_REF_NAME == "v$version" ]]; fi
+          sudo apt-get update
+          sudo apt-get -y install rpm
           out="$RUNNER_TEMP/assets"
           mkdir "$out"
           git ls-files -z | python3 scripts/source-archive.py "$out/isg-$version-src.tar.gz"
-          rpm="isg-$version-1.el8.x86_64.rpm"
-          tar -xOzf "$RUNNER_TEMP/rocky/isg-release.tar.gz" "rpm/$rpm" > "$out/$rpm"
-          for ubuntu in 22 24 26; do
-            deb="$RUNNER_TEMP/debs/isg-deb-ubuntu-$ubuntu/isg_${version}-1_amd64.deb"
-            [[ $(dpkg-deb -f "$deb" Package) == isg ]]
-            [[ $(dpkg-deb -f "$deb" Version) == "$version-1" ]]
-            install -m 0644 "$deb" "$out/isg_${version}-1_ubuntu${ubuntu}.04_amd64.deb"
+          for package in isg isg-gui; do
+            rpm_file="$package-$version-1.el8.x86_64.rpm"
+            tar -xOzf "$RUNNER_TEMP/rocky/isg-release.tar.gz" "rpm/$rpm_file" > "$out/$rpm_file"
+            [[ $(rpm -qp --queryformat '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}' "$out/$rpm_file") == "$package $version-1.el8 x86_64" ]]
+            for ubuntu in 22 24 26; do
+              deb="$RUNNER_TEMP/debs/isg-deb-ubuntu-$ubuntu/${package}_${version}-1_amd64.deb"
+              [[ $(dpkg-deb -f "$deb" Package) == "$package" ]]
+              [[ $(dpkg-deb -f "$deb" Version) == "$version-1" ]]
+              [[ $(dpkg-deb -f "$deb" Architecture) == amd64 ]]
+              if [[ $package == isg-gui ]]; then
+                dpkg-deb -f "$deb" Depends | grep -F -- "isg (= $version-1)"
+              fi
+              install -m 0644 "$deb" "$out/${package}_${version}-1_ubuntu${ubuntu}.04_amd64.deb"
+            done
           done
           cd "$out"
           sha256sum -- *.tar.gz *.rpm *.deb | LC_ALL=C sort -k2 > SHA256SUMS
+          [[ $(wc -l < SHA256SUMS) == 9 ]]
           sha256sum --strict --check SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:

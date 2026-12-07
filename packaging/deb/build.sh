@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export LC_ALL=C
+export LC_ALL=C TZ=UTC
 umask 022
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
@@ -18,6 +18,8 @@ if [[ ! $version =~ ^[0-9]+([.][0-9]+)+([+~.][a-zA-Z0-9.]+)?$ ]]; then
 fi
 version="$version-1"
 dpkg --validate-version "$version"
+export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1796601600}
+[[ $SOURCE_DATE_EPOCH =~ ^[0-9]{1,10}$ ]] || { echo "Invalid SOURCE_DATE_EPOCH." >&2; exit 2; }
 if [[ $(dpkg --print-architecture) != amd64 ]]; then echo "Build on Ubuntu amd64." >&2; exit 1; fi
 bash "$root/scripts/check-elf.sh" "$bindir"
 
@@ -30,7 +32,22 @@ case "$rule" in /lib/udev/rules.d/50-udev-default.rules|/usr/lib/udev/rules.d/50
 mkdir -p -- "$out"
 work=$(mktemp -d -- "$out/.isg-deb.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-stage="$work/pkg"
+install_copyright() {
+    local dir=$1 notices=$2
+    install -dm0755 -- "$dir"
+    install -m0644 -- "$notices" "$dir/"
+    {
+        printf 'Upstream: https://github.com/SkyWalkerAMD/Instrumentum-Superfrequentationis-Graphicae\nAuthors: ISG contributors\n\n'
+        cat -- "$root/LICENSE"
+        printf '\n'
+        cat -- "$notices"
+        printf '\n'
+        cat -- "$root/licenses/RUST-LIBRARY-NOTICES.txt"
+    } > "$dir/copyright"
+    chmod 0644 "$dir/copyright"
+}
+stage="$work/isg"
+gui="$work/isg-gui"
 install -dm0755 -- "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/sbin" \
     "$stage${unit%/*}" "$stage${rule%/*}" "$stage/usr/share/doc/isg"
 install -m0755 -- "$bindir/isgd" "$stage/usr/sbin/"
@@ -39,8 +56,17 @@ install -m0644 -- "$root/packaging/systemd/isgd.service" "$root/packaging/system
 install -m0644 -- "$root/packaging/udev/70-isg.rules" "$stage${rule%/*}/"
 install -Dm0644 -- "$root/packaging/systemd/sim.conf" "$stage/usr/share/isg/sim.conf"
 install -m0644 -- "$root/packaging/systemd/sim.conf" "$stage/usr/share/doc/isg/"
-install -m0644 -- "$root/LICENSE" "$stage/usr/share/doc/isg/copyright"
+install_copyright "$stage/usr/share/doc/isg" "$root/licenses/CORE-NOTICES.txt"
+install -m0644 -- "$root/licenses/RUST-LIBRARY-NOTICES.txt" "$stage/usr/share/doc/isg/"
 install -m0755 -- "$root"/packaging/deb/{postinst,prerm,postrm} "$stage/DEBIAN/"
+install -dm0755 -- "$gui/DEBIAN"
+install -Dm0755 -- "$bindir/isg-gui" "$gui/usr/bin/isg-gui"
+install -Dm0644 -- "$root/packaging/desktop/isg-gui.desktop" "$gui/usr/share/applications/isg-gui.desktop"
+install -Dm0644 -- "$root/packaging/desktop/isg-gui.svg" "$gui/usr/share/icons/hicolor/scalable/apps/isg-gui.svg"
+appstream=io.github.skywalkeramd.isg.metainfo.xml
+install -Dm0644 -- "$root/packaging/desktop/$appstream" "$gui/usr/share/metainfo/$appstream"
+install_copyright "$gui/usr/share/doc/isg-gui" "$root/licenses/GUI-NOTICES.txt"
+install -m0644 -- "$root/licenses/wayland-blur.xml" "$gui/usr/share/doc/isg-gui/"
 
 maintainer="${DEBFULLNAME:-ISG contributors} <${DEBEMAIL:-root@localhost}>"
 if [[ $maintainer == *$'\n'* || $maintainer == *$'\r'* ]]; then
@@ -60,10 +86,32 @@ Installed-Size: $installed_size
 Description: ISG headless GPU control and telemetry
  Includes the ISG daemon, command-line client and independent simulator.
 EOF
-(cd -- "$stage" && find . -type f ! -path './DEBIAN/*' -printf '%P\0' |
-    sort -z | xargs -0 -r md5sum > DEBIAN/md5sums)
-filename="isg_${version}_amd64.deb"
-dpkg-deb --root-owner-group -Zxz --build "$stage" "$work/$filename"
-dpkg-deb --info "$work/$filename" >/dev/null
-mv -fT -- "$work/$filename" "$out/$filename"
-printf 'DEB: %s/%s\n' "$out" "$filename"
+# winit/glutin also load X11, Wayland, XKB and GL libraries with dlopen.
+installed_size=$(du -sk --exclude=DEBIAN -- "$gui" | cut -f1)
+cat > "$gui/DEBIAN/control" <<EOF
+Package: isg-gui
+Version: $version
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: $maintainer
+Depends: isg (= $version), libc6 (>= 2.28), libgcc-s1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1, libgl1, hicolor-icon-theme
+Installed-Size: $installed_size
+Description: ISG GPU monitor and control desktop
+ Provides a native X11 and Wayland interface to the local ISG service.
+EOF
+for name in isg isg-gui; do
+    pkg="$work/$name"
+    (cd -- "$pkg" && find . -type f ! -path './DEBIAN/*' -printf '%P\0' |
+        sort -z | xargs -0 -r md5sum > DEBIAN/md5sums)
+    find "$pkg" -depth -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+    filename="${name}_${version}_amd64.deb"
+    dpkg-deb --root-owner-group -Zxz --build "$pkg" "$work/$filename"
+    dpkg-deb --info "$work/$filename" >/dev/null
+done
+python3 -B "$root/scripts/check-package-split.py" deb "$work/isg_${version}_amd64.deb" "$work/isg-gui_${version}_amd64.deb"
+for name in isg isg-gui; do
+    filename="${name}_${version}_amd64.deb"
+    mv -fT -- "$work/$filename" "$out/$filename"
+    printf 'DEB: %s/%s\n' "$out" "$filename"
+done

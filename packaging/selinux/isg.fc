@@ -1,4 +1,6 @@
 /usr/sbin/isgd                     -- system_u:object_r:isgd_exec_t:s0
+# EL10 targeted policy maps /usr/sbin to /usr/bin before looking up file contexts.
+/usr/bin/isgd                      -- system_u:object_r:isgd_exec_t:s0
 /usr/bin/isg-sim                   -- system_u:object_r:isg_sim_exec_t:s0
 /usr/libexec/isg/plugins/[a-zA-Z0-9_.-]+ -- system_u:object_r:isg_plugin_exec_t:s0
 /etc/systemd/system/isg-plugin-[a-zA-Z0-9_.-]+\.service(\.d(/.*)?)?     system_u:object_r:isg_plugin_unit_t:s0

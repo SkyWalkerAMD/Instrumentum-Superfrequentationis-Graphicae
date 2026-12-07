@@ -1,0 +1,28 @@
+[package]
+name = "isg-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+isg-protocol.workspace = true
+isg-vf-engine.workspace = true
+isg-fan-engine.workspace = true
+clap.workspace = true
+egui.workspace = true
+egui_plot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe.workspace = true
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "gui_interactions"
+path = "../../tests/gui_interactions.rs"

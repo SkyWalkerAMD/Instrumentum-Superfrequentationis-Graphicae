@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ISG GPU Control
+Name[zh_CN]=ISG GPU 控制台
+Comment=Monitor GPU sensors and tune clocks, power limits and fans
+Comment[zh_CN]=查看 GPU 传感器，调整时钟、功率上限和风扇
+Exec=isg-gui
+Icon=isg-gui
+StartupWMClass=isg-gui
+Terminal=false
+Categories=System;Monitor;
+Keywords=GPU;telemetry;clock;voltage;power;fan;
+Keywords[zh_CN]=GPU;遥测;时钟;电压;功率;风扇;

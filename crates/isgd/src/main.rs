@@ -1,6 +1,10 @@
 #[cfg(target_os = "linux")]
 mod commands;
 #[cfg(target_os = "linux")]
+mod delta;
+#[cfg(target_os = "linux")]
+mod desktop;
+#[cfg(target_os = "linux")]
 mod ipc;
 #[cfg(target_os = "linux")]
 mod lifecycle;
@@ -10,6 +14,8 @@ mod logind;
 mod os;
 #[cfg(target_os = "linux")]
 mod plugins;
+#[cfg(target_os = "linux")]
+mod scenario;
 #[cfg(target_os = "linux")]
 mod service;
 #[cfg(all(test, target_os = "linux"))]

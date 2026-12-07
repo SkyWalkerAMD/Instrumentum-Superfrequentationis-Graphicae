@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">ISG GPU Control</title>
+  <path fill="#17252c" stroke="#48606a" stroke-width="2" d="M14 3h30l17 17v30a11 11 0 0 1-11 11H14A11 11 0 0 1 3 50V14A11 11 0 0 1 14 3Z"/>
+  <path fill="#101a20" d="M9 42h11l9-17 8 7 9-13h8v29H9Z"/>
+  <path fill="none" stroke="#79deb9" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" d="M11 42h10l8-16 8 6 9-13h6"/>
+  <path fill="#efbe76" stroke="#17252c" stroke-width="2" stroke-linejoin="round" d="m37 25 7 7-7 7-7-7Z"/>
+  <path fill="none" stroke="#78909a" stroke-width="3" stroke-linecap="round" d="M12 51h8m7 0h3m7 0h3m7 0h5"/>
+</svg>

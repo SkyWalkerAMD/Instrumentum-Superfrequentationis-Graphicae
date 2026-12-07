@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use isg_protocol::{Command as WireCommand, Request, AUTO_CLOCK_PSTATE, MAX_FRAME};
+use isg_protocol::{Command as WireCommand, DesktopCommand, Request, AUTO_CLOCK_PSTATE, MAX_FRAME};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -75,37 +75,477 @@ impl SocketFixture {
         child.stdin.take().unwrap().write_all(input).unwrap();
         thread::scope(|scope| {
             let server = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(15);
-                let mut stream = loop {
-                    match self.listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => panic!("accept failed or timed out: {e}"),
-                    }
-                };
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .unwrap();
-                let mut prefix = [0; 4];
-                stream.read_exact(&mut prefix).unwrap();
-                let length = u32::from_be_bytes(prefix) as usize;
-                assert!((1..=MAX_FRAME).contains(&length));
-                let mut body = vec![0; length];
-                stream.read_exact(&mut body).unwrap();
-                let value: Value = serde_json::from_slice(&body).unwrap();
-                let request: Request = serde_json::from_value(value.clone()).unwrap();
-                WireCommand::decode(request).unwrap();
+                let (value, mut stream) = self.request();
                 serve(value, &mut stream);
             });
             let output = child.wait_with_output().unwrap();
             server.join().unwrap();
             output
         })
+    }
+
+    fn request(&self) -> (Value, UnixStream) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept failed or timed out: {e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut prefix = [0; 4];
+        stream.read_exact(&mut prefix).unwrap();
+        let length = u32::from_be_bytes(prefix) as usize;
+        assert!((1..=MAX_FRAME).contains(&length));
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let request: Request = serde_json::from_value(value.clone()).unwrap();
+        if let Some(desktop) = DesktopCommand::decode(&request) {
+            desktop.unwrap();
+        } else {
+            WireCommand::decode(request).unwrap();
+        }
+        (value, stream)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "support/terminal.rs"]
+mod terminal;
+
+fn offline(fixture: &SocketFixture, args: &[&str]) -> Output {
+    isgctl()
+        .arg("--socket")
+        .arg(fixture.dir.join("offline.sock"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn desktop_identity_guard_and_scenarios_use_the_selected_connection_and_device() {
+    let f = SocketFixture::new();
+    let identity = json!({"can_write":false,"effective_role":"monitor","sim_mode":true});
+    let output = f.run(&["whoami", "--json"], |r, s| {
+        assert_eq!(r["method"], "whoami");
+        assert_eq!(r["params"], json!({}));
+        ok(s, identity.clone());
+    });
+    success(&output);
+    assert_eq!(single(&output), identity);
+    let detail = json!({"device":BDF,"connectors":[],"device_min_mw":null,"default_mw":null,
+        "protection_ceiling_mw":null,"acknowledged":false,"events":[]});
+    for (op, method) in [("status", "safeguard-detail"), ("ack", "safeguard-ack")] {
+        let mut args = vec!["safeguard", op, "--device", BDF, "--json"];
+        if op == "status" {
+            args.push("--detail");
+        }
+        let output = f.run(&args, |r, s| {
+            assert_eq!(r["method"], method);
+            assert_eq!(r["params"], json!({"device":BDF}));
+            ok(s, detail.clone());
+        });
+        success(&output);
+        assert_eq!(single(&output), detail);
+    }
+    for name in [
+        "thermal-cycle",
+        "pin-imbalance",
+        "stale-telemetry",
+        "watchdog-timeout",
+        "external-fan",
+        "driver-mix",
+    ] {
+        let output = f.run(
+            &["sim-scenario", "--device", BDF, name, "--json"],
+            |r, s| {
+                assert_eq!(r["method"], "sim-scenario");
+                assert_eq!(r["params"], json!({"device":BDF, "scenario":name}));
+                ok(s, json!({"device":BDF,"scenario":name,"applied_steps":2}));
+            },
+        );
+        success(&output);
+        assert_eq!(single(&output)["applied_steps"], 2);
+    }
+    let wrong = f.run(
+        &["sim-scenario", "--device", BDF, "driver-mix", "--json"],
+        |_, s| {
+            ok(
+                s,
+                json!({"device":"0000:40:00.0","scenario":"driver-mix","applied_steps":3}),
+            );
+        },
+    );
+    assert_eq!(single(&wrong)["source"], "protocol");
+    assert!(!wrong.status.success());
+    let denied = f.run(&["safeguard","ack","--device",BDF,"--json"], |_, s| {
+        frame(s, &json!({"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"monitor cannot acknowledge"}}));
+    });
+    assert!(!denied.status.success());
+    assert_eq!(single(&denied)["source"], "daemon");
+    let bad_name = offline(&f, &["sim-scenario", "--device", BDF, "unknown", "--json"]);
+    assert_eq!(bad_name.status.code(), Some(2));
+    assert_eq!(single(&bad_name)["source"], "input");
+}
+
+#[test]
+fn vf_files_round_trip_locked_duplicates_and_leave_invalid_edits_untouched() {
+    let f = SocketFixture::new();
+    let a = f.dir.join("a.json");
+    let b = f.dir.join("b.json");
+    let a = a.to_str().unwrap();
+    let b = b.to_str().unwrap();
+    let curve = json!({
+        "points":[{"mv":800.125,"base_mhz":1431.6751389000537,"offset_mhz":-42.25},
+            {"mv":800.125,"base_mhz":1500.75,"offset_mhz":1.25}],
+        "lock":{"kind":"node","index":1}
+    });
+    fs::write(a, curve.to_string()).unwrap();
+    success(&offline(&f, &["vf", "import", "--input", a, "--output", b]));
+    let exported = offline(&f, &["vf", "export", "--curve", b, "--output", a, "--json"]);
+    success(&exported);
+    assert_eq!(single(&exported)["points"], 2);
+    assert_eq!(fs::read(a).unwrap(), fs::read(b).unwrap());
+    assert_eq!(
+        single(&offline(&f, &["vf", "import", "--input", a, "--json"])),
+        curve
+    );
+    let original = fs::read(b).unwrap();
+    let invalid = offline(
+        &f,
+        &[
+            "vf",
+            "edit",
+            "--curve",
+            b,
+            "--edit",
+            r#"{"op":"toggle_lock","index":4}"#,
+            "--output",
+            b,
+            "--json",
+        ],
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(fs::read(b).unwrap(), original);
+    for input in [
+        r#"{"points":[{"mv":2,"base_mhz":2,"offset_mhz":0},{"mv":1,"base_mhz":1,"offset_mhz":0}]}"#,
+        r#"{"points":[],"lock":{"kind":"node","index":1}}"#,
+        r#"{"points":[],"points":[]}"#,
+        r#"{"points":[],"unexpected":0}"#,
+    ] {
+        fs::write(a, input).unwrap();
+        let invalid = offline(&f, &["vf", "import", "--input", a, "--output", b, "--json"]);
+        assert_eq!(invalid.status.code(), Some(2), "{input}");
+        assert_eq!(fs::read(b).unwrap(), original);
+    }
+    success(&offline(
+        &f,
+        &[
+            "vf",
+            "edit",
+            "--curve",
+            b,
+            "--edit",
+            r#"{"op":"reset"}"#,
+            "--output",
+            b,
+        ],
+    ));
+    let edited = single(&offline(&f, &["vf", "import", "--input", b, "--json"]));
+    assert_eq!(edited["lock"], json!({"kind":"none"}));
+    assert_eq!(edited["points"][0]["offset_mhz"], 0.0);
+    assert_eq!(edited["points"][1]["base_mhz"], 1500.75);
+    use std::os::unix::fs::{symlink, FileTypeExt, PermissionsExt};
+    let link = f.dir.join("draft-link");
+    symlink(b, &link).unwrap();
+    fs::set_permissions(b, fs::Permissions::from_mode(0o640)).unwrap();
+    success(&offline(
+        &f,
+        &[
+            "vf",
+            "export",
+            "--template",
+            "--output",
+            link.to_str().unwrap(),
+        ],
+    ));
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::metadata(b).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(
+        single(&offline(&f, &["vf", "import", "--input", b, "--json"]))["points"]
+            .as_array()
+            .unwrap()
+            .len(),
+        256
+    );
+    let socket = f.dir.join("control.sock");
+    let special = offline(
+        &f,
+        &[
+            "vf",
+            "export",
+            "--template",
+            "--output",
+            socket.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(!special.status.success());
+    assert_eq!(single(&special)["source"], "output");
+    assert!(fs::metadata(socket).unwrap().file_type().is_socket());
+}
+
+#[test]
+fn vf_template_and_read_only_preview_return_256_aligned_predictions() {
+    let f = SocketFixture::new();
+    let path = f.dir.join("curve.json");
+    let path = path.to_str().unwrap();
+    let synthetic = offline(
+        &f,
+        &["vf", "export", "--template", "--output", path, "--json"],
+    );
+    success(&synthetic);
+    assert_eq!(single(&synthetic)["source"], "synthetic_template");
+    let draft: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let points = draft["points"].as_array().unwrap();
+    assert_eq!(points.len(), 256);
+    assert_eq!(points[0]["mv"], 600.0);
+    assert_eq!(points[255]["base_mhz"], 2535.0);
+    let mv: Vec<_> = points.iter().map(|p| &p["mv"]).collect();
+    let target: Vec<_> = points.iter().map(|p| &p["base_mhz"]).collect();
+    let preview = json!({"device":BDF,"voltage_mv":mv,"target_mhz":target,"clamp_notes":["offset clamped"],
+        "plan":{"settings":[],"offset_mhz":0,"cap":null,"max_abs_error_mhz":0.0,"rms_error_mhz":0.0,
+        "point_count":256,"approximate":true,"offset_api":"clock_offsets","pstate":0,
+        "predicted_mhz":target,"error_mhz":vec![0.0;256],"sum_squared_error_mhz2":0.0,"limitations":[]}});
+    let args = ["vf", "preview", "--device", BDF, "--curve", path];
+    let human = f.run(&args, |req, s| {
+        assert_eq!(req["method"], "vf-preview");
+        assert_eq!(
+            req["params"],
+            json!({"device":BDF,"curve":draft,"pstate":AUTO_CLOCK_PSTATE})
+        );
+        ok(s, preview.clone());
+    });
+    success(&human);
+    let table = std::str::from_utf8(&human.stdout).unwrap();
+    for label in [
+        "TARGET MHz",
+        "PREDICTED MHz",
+        "ERROR MHz",
+        "rms_error_mhz",
+        "offset clamped",
+        "2535",
+    ] {
+        assert!(table.contains(label), "{label}");
+    }
+    let mut args = args.to_vec();
+    args.push("--json");
+    let json = f.run(&args, |_, s| ok(s, preview.clone()));
+    success(&json);
+    assert_eq!(single(&json), preview);
+    let incomplete = f.run(&args, |_, s| {
+        let mut bad = preview.clone();
+        bad["plan"]["error_mhz"].as_array_mut().unwrap().pop();
+        ok(s, bad);
+    });
+    assert!(!incomplete.status.success());
+    assert_eq!(single(&incomplete)["source"], "protocol");
+    fs::write(path, r#"{"points":[]}"#).unwrap();
+    let sparse = offline(&f, &args);
+    assert_eq!(sparse.status.code(), Some(2));
+    assert_eq!(single(&sparse)["source"], "input");
+}
+
+#[test]
+fn fan_file_edits_and_preview_exercise_controller_hysteresis_refresh_and_auto() {
+    let f = SocketFixture::new();
+    let path = f.dir.join("fan.json");
+    let path = path.to_str().unwrap();
+    let edited = offline(
+        &f,
+        &[
+            "fan",
+            "edit",
+            "--node",
+            "35=0",
+            "--node",
+            "60=45",
+            "--node",
+            "85=90",
+            "--mode",
+            "linear",
+            "--hysteresis-c",
+            "3",
+            "--interval-ms",
+            "1000",
+            "--zero-auto",
+            "--output",
+            path,
+        ],
+    );
+    success(&edited);
+    let preview = |temps: &str, extra: &[&str]| {
+        let mut args = vec![
+            "fan",
+            "preview",
+            "--policy",
+            path,
+            "--temp-c",
+            temps,
+            "--index",
+            "2",
+            "--min-percent",
+            "20",
+            "--max-percent",
+            "70",
+            "--json",
+        ];
+        args.extend(extra);
+        let output = offline(&f, &args);
+        success(&output);
+        single(&output)
+    };
+    let values = preview("35,60,58,80,80", &[]);
+    assert_eq!(values["assumed_caps"]["index"], 2);
+    let samples = values["samples"].as_array().unwrap();
+    assert_eq!(
+        samples[0]["request"],
+        json!({"kind":"fan","index":2,"percent":null})
+    );
+    assert_eq!(samples[1]["request"]["percent"], 45);
+    assert!(samples[2]["request"].is_null());
+    assert_eq!(samples[2]["cached_percent"], 45);
+    assert_eq!(samples[3]["raw_percent"], 81.0);
+    assert_eq!(samples[3]["request"]["percent"], 70);
+    assert!(samples[4]["request"].is_null());
+    assert_eq!(samples[4]["elapsed_ms"], 4000);
+    let saved = fs::read(path).unwrap();
+    let invalid = offline(
+        &f,
+        &[
+            "fan", "edit", "--policy", path, "--node", "35=80", "--node", "70=20", "--output",
+            path, "--json",
+        ],
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(fs::read(path).unwrap(), saved);
+    success(&offline(
+        &f,
+        &[
+            "fan",
+            "edit",
+            "--policy",
+            path,
+            "--mode",
+            "step",
+            "--force-refresh",
+            "--zero-auto=false",
+            "--output",
+            path,
+        ],
+    ));
+    let changed = preview("35,70,70", &["--step-ms", "500"]);
+    assert_eq!(changed["samples"][0]["request"]["percent"], 20);
+    assert!(changed["samples"][1]["request"].is_null());
+    assert_eq!(changed["samples"][2]["raw_percent"], 45.0);
+    assert_eq!(changed["samples"][2]["request"]["percent"], 45);
+    success(&offline(
+        &f,
+        &[
+            "fan",
+            "edit",
+            "--policy",
+            path,
+            "--clear-nodes",
+            "--output",
+            path,
+        ],
+    ));
+    let cleared = preview("60", &[]);
+    assert!(cleared["samples"][0]["raw_percent"].is_null());
+    assert!(cleared["samples"][0]["request"].is_null());
+}
+
+#[test]
+fn completions_include_real_subcommands_and_shell_registration() {
+    let f = SocketFixture::new();
+    for (shell, register) in [
+        ("bash", "complete "),
+        ("zsh", "#compdef isgctl"),
+        ("fish", "complete -c isgctl"),
+    ] {
+        let output = offline(&f, &["completions", shell]);
+        success(&output);
+        let script = std::str::from_utf8(&output.stdout).unwrap();
+        for word in [
+            register,
+            "sim-scenario",
+            "watchdog-timeout",
+            "preview",
+            "safeguard",
+        ] {
+            assert!(script.contains(word), "{shell} script lacks {word}");
+        }
+        if shell == "bash" {
+            let path = f.dir.join("isgctl.bash");
+            fs::write(&path, script).unwrap();
+            let run = Command::new("bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r#"source "$1"
+COMP_WORDS=(isgctl vf pre)
+COMP_CWORD=2
+_isgctl isgctl pre vf
+printf '%s\n' "${COMPREPLY[@]}""#,
+                    "completion-test",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            success(&run);
+            assert_eq!(std::str::from_utf8(&run.stdout).unwrap().trim(), "preview");
+        }
+    }
+    let bad = offline(&f, &["completions", "unknown", "--json"]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn redirected_live_watch_preserves_both_legacy_text_and_json_frames() {
+    let f = SocketFixture::new();
+    for json in [false, true] {
+        let mut args = vec!["watch", "--live", "--count", "2"];
+        if json {
+            args.push("--json");
+        }
+        let output = f.run(&args, |r, s| {
+            assert_eq!(r["params"], json!({"device":null,"interval_ms":1000}));
+            ok(s, json!({"subscribed":true}));
+            notify(s, sample_frame(7));
+            notify(s, sample_frame(8));
+        });
+        success(&output);
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(!stdout.contains('\x1b'));
+        if json {
+            let frames: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(frames, vec![sample_frame(7), sample_frame(8)]);
+        } else {
+            assert!(stdout.contains("Samples") && stdout.contains("sim.hid-psu"));
+        }
     }
 }
 

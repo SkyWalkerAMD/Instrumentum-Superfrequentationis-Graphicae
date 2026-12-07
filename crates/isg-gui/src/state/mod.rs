@@ -1,0 +1,355 @@
+mod monitor;
+mod request;
+
+use isg_protocol::{
+    BootGuardStatus, DeviceCaps, DeviceIdentity, DeviceStatus, EffectiveRole, GuardDetail, PciBdf,
+    RpcError, Sample, StreamKey, TelemetryFrame, WatchdogStatus, WhoAmI,
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Instant;
+
+pub(crate) use monitor::Poll;
+use monitor::{Clock, Polls};
+pub use request::RpcCall;
+pub(crate) use request::{classify, fits_frame, Queued, Route};
+
+const REQUEST_LIMIT: usize = 32;
+
+struct Pending {
+    write: bool,
+    holds_watchdog: bool,
+}
+
+/// A bus address can be reused after unplug, driver reload, or device replacement.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DraftKey {
+    pub bdf: PciBdf,
+    pub uuid: String,
+    pub generation: u64,
+}
+
+impl From<&DeviceIdentity> for DraftKey {
+    fn from(id: &DeviceIdentity) -> Self {
+        Self {
+            bdf: id.bdf.clone(),
+            uuid: id.uuid.clone(),
+            generation: id.generation,
+        }
+    }
+}
+
+pub(crate) fn write_role(identity: &WhoAmI) -> bool {
+    identity.can_write && identity.effective_role == EffectiveRole::Administrator
+}
+
+#[derive(Default)]
+pub struct Store {
+    pub connected: bool,
+    pub notice: String,
+    pub identity: Option<WhoAmI>,
+    pub devices: Vec<DeviceCaps>,
+    pub selected: Option<PciBdf>,
+    pub status: Option<DeviceStatus>,
+    pub telemetry: Option<TelemetryFrame>,
+    pub history: BTreeMap<StreamKey, VecDeque<Sample>>,
+    pub watchdog: Option<WatchdogStatus>,
+    pub guard: Option<GuardDetail>,
+    pub bootguard: Option<BootGuardStatus>,
+    pub readonly: bool,
+    readonly_at_start: bool,
+    peer: Option<WhoAmI>,
+    uncertain_write: Option<String>,
+    connection: u64,
+    selection: u64,
+    cancelled: Arc<AtomicBool>,
+    preferred: Option<PciBdf>,
+    replies: BTreeMap<String, Value>,
+    pending: BTreeMap<String, Pending>,
+    dirty: BTreeMap<DraftKey, BTreeSet<String>>,
+    outgoing: VecDeque<Queued>,
+    polls: Polls,
+    clock: Option<Clock>,
+    virtual_clock: bool,
+    telemetry_current: bool,
+}
+
+impl Store {
+    pub fn new(readonly: bool) -> Self {
+        Self {
+            readonly,
+            readonly_at_start: readonly,
+            ..Self::default()
+        }
+    }
+
+    pub fn can_write(&self) -> bool {
+        self.connected
+            && !self.readonly
+            && !self.readonly_at_start
+            && self.identity == self.peer
+            && self.identity.as_ref().is_some_and(write_role)
+    }
+
+    pub fn sim_mode(&self) -> bool {
+        self.connected
+            && self.identity == self.peer
+            && self.identity.as_ref().is_some_and(|p| p.sim_mode)
+    }
+
+    pub fn selected_caps(&self) -> Option<&DeviceCaps> {
+        let selected = self.selected.as_ref()?;
+        self.devices
+            .iter()
+            .find(|caps| &caps.identity.bdf == selected)
+    }
+
+    pub fn draft_key(&self) -> Option<DraftKey> {
+        self.selected_caps()
+            .map(|cap| DraftKey::from(&cap.identity))
+    }
+
+    pub fn connection_epoch(&self) -> u64 {
+        self.connection
+    }
+
+    /// Changes even when the user switches away and back to the same card.
+    pub fn selection_epoch(&self) -> u64 {
+        self.selection
+    }
+
+    pub fn select(&mut self, device: &PciBdf) {
+        if self.selected.as_ref() != Some(device)
+            && self.devices.iter().any(|cap| &cap.identity.bdf == device)
+        {
+            self.clear_selection();
+            self.selected = Some(device.clone());
+            self.preferred = Some(device.clone());
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancelled = Arc::default();
+        self.selection = self.selection.wrapping_add(1);
+        self.selected = None;
+        self.replies.clear();
+        self.pending.clear();
+        self.outgoing.clear();
+        self.history.clear();
+        self.status = None;
+        self.telemetry = None;
+        self.telemetry_current = false;
+        self.watchdog = None;
+        self.guard = None;
+        self.bootguard = None;
+        self.clock = None;
+        self.polls.reset_selection();
+    }
+
+    pub(crate) fn online(&mut self, connection: u64, peer: Result<WhoAmI, String>) {
+        if connection <= self.connection {
+            return;
+        }
+        self.clear_selection();
+        self.devices.clear();
+        self.polls = Polls::default();
+        self.connection = connection;
+        self.connected = true;
+        self.notice = self.uncertain_write.clone().unwrap_or_default();
+        self.identity = match peer {
+            Ok(id) if id.can_write == (id.effective_role == EffectiveRole::Administrator) => {
+                Some(id)
+            }
+            Ok(_) => {
+                self.notice = "Inconsistent daemon role. Write access is disabled.".into();
+                None
+            }
+            Err(message) => {
+                self.notice = format!("Daemon identity unavailable. {message}");
+                None
+            }
+        };
+        self.peer.clone_from(&self.identity);
+        self.virtual_clock = self.sim_mode();
+    }
+
+    pub(crate) fn offline(&mut self, connection: u64, reason: String) {
+        if connection < self.connection {
+            return;
+        }
+        if self.connected {
+            let had_write = self.pending.values().any(|p| p.write);
+            if had_write {
+                let target = self
+                    .selected
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "the device".into());
+                self.uncertain_write = Some(format!(
+                    "Connection lost. Check {target} for the outcome of pending changes."
+                ));
+            }
+            self.clear_selection();
+            self.devices.clear();
+            self.identity = None;
+            self.peer = None;
+            self.connected = false;
+            self.virtual_clock = false;
+        }
+        self.notice = self
+            .uncertain_write
+            .as_ref()
+            .map_or(reason.clone(), |message| format!("{message} {reason}"));
+    }
+
+    pub fn request(&mut self, key: &str, method: &str, params: Value, write: bool) -> bool {
+        if !self.connected || key.is_empty() || key.len() > 128 || self.pending.contains_key(key) {
+            return false;
+        }
+        if self.pending.len() + self.replies.len() >= REQUEST_LIMIT
+            && !self.replies.contains_key(key)
+        {
+            self.notice = "Request queue is full.".into();
+            return false;
+        }
+        let mut call = RpcCall {
+            key: key.into(),
+            method: method.into(),
+            params,
+            write,
+        };
+        let device = self.draft_key();
+        let policy = match classify(&call, device.as_ref()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.notice = e.message;
+                return false;
+            }
+        };
+        call.write |= policy.write;
+        if (call.write && !self.can_write()) || (policy.sim_only && !self.sim_mode()) {
+            self.notice = "The current session does not have permission for this request.".into();
+            return false;
+        }
+        let pending = Pending {
+            write: call.write,
+            holds_watchdog: call.write && call.method != "sim-scenario",
+        };
+        if pending.holds_watchdog {
+            self.watchdog = None;
+        }
+        let work = self.queued(call, Route::View, Instant::now());
+        self.replies.remove(key);
+        self.pending.insert(key.into(), pending);
+        self.outgoing.push_back(work);
+        true
+    }
+
+    pub fn pending(&self, key: &str) -> bool {
+        self.pending.contains_key(key)
+    }
+
+    pub fn reply(&self, key: &str) -> Option<&Value> {
+        self.replies.get(key)
+    }
+
+    /// A success is the daemon's result. A failure contains the JSON-RPC error object.
+    pub fn take_reply(&mut self, key: &str) -> Option<Value> {
+        self.replies.remove(key)
+    }
+
+    pub fn set_dirty(&mut self, section: &str, dirty: bool) {
+        let Some(device) = self.draft_key() else {
+            return;
+        };
+        if dirty {
+            self.dirty.entry(device).or_default().insert(section.into());
+        } else if let Some(sections) = self.dirty.get_mut(&device) {
+            sections.remove(section);
+            if sections.is_empty() {
+                self.dirty.remove(&device);
+            }
+        }
+    }
+
+    pub fn dirty(&self, section: &str) -> bool {
+        self.draft_key()
+            .as_ref()
+            .and_then(|key| self.dirty.get(key))
+            .is_some_and(|sections| sections.contains(section))
+    }
+
+    fn queued(&self, call: RpcCall, route: Route, now: Instant) -> Queued {
+        Queued {
+            call,
+            route,
+            connection: self.connection,
+            selection: self.selection,
+            device: self.draft_key(),
+            cancelled: self.cancelled.clone(),
+            readonly: self.readonly || self.readonly_at_start,
+            queued_at: now,
+        }
+    }
+
+    pub(crate) fn next_call(&mut self, now: Instant) -> Option<Queued> {
+        if !self.connected {
+            return None;
+        }
+        if let Some(mut user) = self.outgoing.pop_front() {
+            user.readonly |= self.readonly || self.readonly_at_start;
+            return Some(user);
+        }
+        let poll = self.polls.next(now, self.selected.is_some())?;
+        let cursor = self.cursor();
+        let call = poll.call(self.selected.as_ref(), cursor);
+        Some(self.queued(call, Route::Poll(poll, cursor), now))
+    }
+
+    pub(crate) fn complete(&mut self, work: Queued, result: Result<Value, RpcError>, at: Instant) {
+        if !self.connected
+            || work.connection != self.connection
+            || work.selection != self.selection
+            || work.cancelled.load(Ordering::Acquire)
+        {
+            return;
+        }
+        match work.route {
+            Route::Poll(poll, base) => {
+                self.poll_result(poll, base, result, at);
+            }
+            Route::View => {
+                self.pending.remove(&work.call.key);
+                if work.call.write {
+                    self.watchdog = None;
+                    self.status = None;
+                    self.guard = None;
+                    self.bootguard = None;
+                    self.polls.refresh();
+                }
+                let value = match result {
+                    Ok(value) => value,
+                    Err(e) => {
+                        if e.code == -32005 {
+                            self.clear_selection();
+                            self.devices.clear();
+                            self.notice = e.message;
+                            return;
+                        }
+                        self.notice = format!("{}: {}", work.call.method, e.message);
+                        json!({ "error": e })
+                    }
+                };
+                self.replies.insert(work.call.key, value);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

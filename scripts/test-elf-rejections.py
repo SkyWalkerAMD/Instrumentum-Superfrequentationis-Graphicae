@@ -13,7 +13,7 @@ from pathlib import Path
 
 def checksums(directory):
     with (directory / "SHA256SUMS").open("w") as output:
-        for name in ("isgd", "isgctl", "isg-sim", "BUILD-INFO"):
+        for name in ("isgd", "isgctl", "isg-sim", "isg-gui", "BUILD-INFO"):
             digest = hashlib.sha256((directory / name).read_bytes()).hexdigest()
             print("{}  {}".format(digest, name), file=output)
 
@@ -54,13 +54,27 @@ if __name__ == "__main__":
         must_reject(directory, "SHA256SUMS")
         shutil.copy2(str(source / "isgd"), str(directory / "isgd"))
 
-        binary = directory / "isgctl"
+        binary = directory / "isg-gui"
         versions = subprocess.check_output(["readelf", "--wide", "--version-info", str(binary)],
                                            env=dict(os.environ, LC_ALL="C"))
         name = re.search(rb"Name: (GLIBC_2\.\d+(?:\.\d+)*)\s", versions).group(1)
         binary.write_bytes(binary.read_bytes().replace(name + b"\0", name.replace(b"_2.", b"_9.", 1) + b"\0"))
         checksums(directory)
         must_reject(directory, "required GLIBC versions outside ceiling")
+        shutil.copy2(str(source / "isg-gui"), str(binary))
+
+        # An ELF may pass on the graphical builder but fail on a server.
+        # Shorten an existing SONAME in place, preserving the ELF string table.
+        binary = directory / "isgctl"
+        data = binary.read_bytes()
+        dynamic = subprocess.check_output(["readelf", "--wide", "--dynamic", str(binary)],
+                                          env=dict(os.environ, LC_ALL="C"))
+        target = b"libGL.so.1"
+        original = next(name for name in re.findall(rb"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
+                        if len(name) >= len(target) and not name.startswith(b"ld-linux"))
+        binary.write_bytes(data.replace(original + b"\0", target.ljust(len(original) + 1, b"\0")))
+        checksums(directory)
+        must_reject(directory, "unexpected DT_NEEDED libraries")
         shutil.copy2(str(source / "isgctl"), str(binary))
 
         add_v3_note(directory / "isg-sim")

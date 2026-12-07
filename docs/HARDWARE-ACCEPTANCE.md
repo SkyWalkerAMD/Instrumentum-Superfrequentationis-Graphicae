@@ -13,6 +13,7 @@ uname -r
 nvidia-smi --query-gpu=uuid,pci.bus_id,name,driver_version,power.limit,power.default_limit,power.min_limit,power.max_limit --format=csv
 isgctl --json probe-caps | tee isg-caps.json
 isgctl --json status | tee isg-baseline.json
+isgctl --json whoami | tee isg-identity.json
 ```
 
 从枚举中选取本次测量的 BDF。以下命令把 NVML 给出的八位域规范化，取第一张卡；多卡验收逐个指定已确认的卡。
@@ -63,3 +64,18 @@ sudo isgctl --json apply --device "$bdf" --transaction "$restore" --timeout-s 60
 isgctl --json status --device "$bdf"
 sudo isgctl --json confirm --device "$bdf" --transaction "$restore"
 ```
+
+## 桌面与硬件签收记录
+
+安装精确匹配的 `isg` 与 `isg-gui` 包，从普通桌面账户先打开 `isg-gui --readonly`。记录发行版、包版本、CPU、会话类型、渲染器、驱动版本、GPU UUID、完整 BDF、固件及操作者的 `can_write`。确认 `whoami.sim_mode=false`。若同时签收 X11 与 Wayland，请分别登录两个原生桌面会话并记录各自结果。
+
+| 项目 | 现场操作与证据 |
+|---|---|
+| 同时监控多卡 | 逐卡核对顶部 BDF 和 UUID、驱动返回的能力、核心／热点／显存温度及逐颗测点。记录传感器名称、单位、来源与采集时刻。没有读数的通道单列“未提供”。选回前一张卡后核对其草稿及样本归属。 |
+| 只读与重连 | 在只读会话验证写控件状态。先结束未确认试用，再重启服务；记录离线提示、重连后的角色和第一条新样本。记录重连期间实际下发的事务与读回值。 |
+| V/F 与看门狗 | 保存 256 点目标、预计有效曲线、最大／RMS 误差、钳位和可读的配置值。用同一负载的外部观测单独记录实际时钟。运行上节的低功率试用流程，核对界面倒计时、到期回退及独立设置回读。 |
+| 独立风扇 | 逐一记录通道编号、起始所有者、模式和实际转速。试用可恢复策略后交还固件，核对其他扇的所有权与目标。对缺少 RPM 测点的通道记录独立仪器读数或标记“待实测”。 |
+| 配置与启动 | 在当前卡捕获、导出、导入一个可恢复的配置；将同一文件尝试导入另一张卡，记录身份拒绝。记录启动槽位、维护状态、确认与回退。重启验收同时保留服务日志和驱动读数。 |
+| 实体 PSU | 记录 PSU 型号、序列号、连接器与 GPU 的绑定、固件告警、各针 mA、样本年龄和独立仪器。只有具备对应型号的只读 HID 适配器和现场条件时才签收该行。确认告警后再次核对实际保护上限。 |
+
+记录可按“时间、设备、操作、请求值、回执、配置回读、独立观测、恢复值、结论”逐行保存。Xvfb／llvmpipe 的真实窗口和模拟器日志用于签收桌面渲染及协议；实体 GPU、真实显示负载、风扇 RPM 和 PSU 仍按本表分别签收。[桌面与模拟演示](USER-GUIDE.md)

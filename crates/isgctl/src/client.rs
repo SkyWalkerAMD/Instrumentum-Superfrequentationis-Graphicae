@@ -1,12 +1,14 @@
 use crate::args::{Call, View};
+use crate::live;
 use crate::output;
 use isg_protocol::{
-    parse_json, read_frame, write_frame, ApplyOutcome, ApplyReport, Notification, PciBdf,
-    ProbeResult, Response, RpcError, StatusResult, TelemetryFrame, VfCurve, VfPlan,
+    parse_json, read_frame, write_frame, ApplyOutcome, ApplyReport, GuardDetail, Notification,
+    PciBdf, ProbeResult, Response, RpcError, ScenarioResult, StatusResult, TelemetryFrame, VfCurve,
+    VfPlan, VfPreview, WhoAmI,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncRead;
@@ -166,7 +168,43 @@ fn check_result(call: &Call, result: &Value) -> Result<bool, Error> {
                 ));
             }
         }
-        View::Fields => {}
+        View::Whoami => {
+            decoded::<WhoAmI>(result, "connection identity")?;
+        }
+        View::GuardDetail => {
+            let detail: GuardDetail = decoded(result, "safeguard detail")?;
+            if !matches_device(call, &detail.device) {
+                return Err(Error::Protocol(
+                    "safeguard result identifies a different GPU".into(),
+                ));
+            }
+        }
+        View::Scenario => {
+            let scenario: ScenarioResult = decoded(result, "scenario result")?;
+            if !matches_device(call, &scenario.device)
+                || result["scenario"] != call.request.params["scenario"]
+            {
+                return Err(Error::Protocol(
+                    "scenario result identifies a different GPU or scenario".into(),
+                ));
+            }
+        }
+        View::Preview => {
+            let preview: VfPreview = decoded(result, "V/F preview")?;
+            let n = isg_vf_engine::MAX_POINTS;
+            if !matches_device(call, &preview.device)
+                || preview.voltage_mv.len() != n
+                || preview.target_mhz.len() != n
+                || preview.plan.point_count != n
+                || preview.plan.predicted_mhz.len() != n
+                || preview.plan.error_mhz.len() != n
+            {
+                return Err(Error::Protocol(
+                    "expected 256 target, prediction and error points for the requested GPU".into(),
+                ));
+            }
+        }
+        View::Fields | View::FanPreview => {}
         View::Watch { .. } => {
             if result.get("subscribed").and_then(Value::as_bool) != Some(true) {
                 return Err(Error::Protocol(
@@ -176,6 +214,22 @@ fn check_result(call: &Call, result: &Value) -> Result<bool, Error> {
         }
     }
     Ok(true)
+}
+
+pub(crate) async fn next_frame(
+    stream: &mut (impl AsyncRead + Unpin),
+    wait: Duration,
+) -> Result<(Value, TelemetryFrame), Error> {
+    let value = receive(stream, "telemetry notification", wait).await?;
+    let notification: Notification = serde_json::from_value(value)
+        .map_err(|e| Error::Protocol(format!("invalid notification envelope: {e}")))?;
+    if notification.jsonrpc != "2.0" || notification.method != "telemetry" {
+        return Err(Error::Protocol(
+            "expected a JSON-RPC 2.0 telemetry notification".into(),
+        ));
+    }
+    let frame = decoded(&notification.params, "telemetry frame")?;
+    Ok((notification.params, frame))
 }
 
 pub async fn run(
@@ -197,24 +251,27 @@ pub async fn run(
         .and_then(|value| response(value, call.request.id))
         .map_err(|e| e.after_send(call))?;
     let success = check_result(call, &result).map_err(|e| e.after_send(call))?;
-    let View::Watch { count, interval_ms } = call.view else {
+    let View::Watch {
+        count,
+        interval_ms,
+        live,
+    } = call.view
+    else {
         output::result(out, &result, call.view, json).map_err(Error::Output)?;
         return Ok(success);
     };
 
     let wait = Duration::from_millis(interval_ms).saturating_add(REPLY_WAIT);
+    if live && !json && io::stdout().is_terminal() {
+        let device = call.request.params["device"]
+            .as_str()
+            .unwrap_or("all devices");
+        return live::watch(out, &mut stream, device, wait, count).await;
+    }
     let mut seen = 0;
     while count.is_none_or(|limit| seen < limit) {
-        let value = receive(&mut stream, "telemetry notification", wait).await?;
-        let notification: Notification = serde_json::from_value(value)
-            .map_err(|e| Error::Protocol(format!("invalid notification envelope: {e}")))?;
-        if notification.jsonrpc != "2.0" || notification.method != "telemetry" {
-            return Err(Error::Protocol(
-                "expected a JSON-RPC 2.0 telemetry notification".into(),
-            ));
-        }
-        decoded::<TelemetryFrame>(&notification.params, "telemetry frame")?;
-        output::result(out, &notification.params, call.view, json).map_err(Error::Output)?;
+        let (value, _) = next_frame(&mut stream, wait).await?;
+        output::result(out, &value, call.view, json).map_err(Error::Output)?;
         seen += 1;
     }
     Ok(true)

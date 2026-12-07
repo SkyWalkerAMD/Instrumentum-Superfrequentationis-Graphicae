@@ -1,11 +1,13 @@
 mod args;
 mod client;
 mod input;
+mod live;
+mod offline;
 mod options;
 mod output;
 
-use args::{Action, Cli};
-use clap::Parser;
+use args::{Action, Cli, CompletionShell, Task};
+use clap::{CommandFactory, Parser};
 use client::Error;
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -54,14 +56,55 @@ async fn main() -> ExitCode {
         }
     };
     let stream = matches!(&cli.command, Action::Watch { .. });
-    let call = match cli.command.call() {
-        Ok(call) => call,
+    let task = match cli.command.prepare() {
+        Ok(task) => task,
         Err(e) => return failure(Error::Input(e), cli.json, stream, 2),
     };
-    let result = client::run(&cli.socket, &call, cli.json, &mut io::stdout().lock()).await;
+    let mut out = io::stdout().lock();
+    let result = match task {
+        Task::Rpc(call) => client::run(&cli.socket, &call, cli.json, &mut out).await,
+        Task::Local(local) => local.emit(cli.json, &mut out),
+        Task::Completions(shell) => completions(shell, cli.json, &mut out).map_err(Error::Output),
+    };
+    drop(out);
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => failure(e, cli.json, stream, 1),
     }
+}
+
+fn completions(shell: CompletionShell, json: bool, out: &mut impl Write) -> io::Result<bool> {
+    let generator = match shell {
+        CompletionShell::Bash => clap_complete::Shell::Bash,
+        CompletionShell::Zsh => clap_complete::Shell::Zsh,
+        CompletionShell::Fish => clap_complete::Shell::Fish,
+    };
+    let mut script = Vec::new();
+    let mut cli = Cli::command();
+    clap_complete::generate(generator, &mut cli, "isgctl", &mut script);
+    if matches!(shell, CompletionShell::Fish) {
+        // The Fish generator covers named options. Include our enumerated positionals as well.
+        for sub in cli.get_subcommands() {
+            let Some(arg) = sub.get_positionals().next() else {
+                continue;
+            };
+            let Some(values) = arg.get_value_parser().possible_values() else {
+                continue;
+            };
+            let choices = values
+                .map(|v| v.get_name().to_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            writeln!(script, "complete -c isgctl -n '__fish_isgctl_using_subcommand {}; and not __fish_seen_subcommand_from {choices}' -f -a '{choices}'", sub.get_name())?;
+        }
+    }
+    if json {
+        let script = String::from_utf8(script).map_err(io::Error::other)?;
+        output::json_line(out, &serde_json::Value::String(script))?;
+    } else {
+        out.write_all(&script)?;
+        out.flush()?;
+    }
+    Ok(true)
 }

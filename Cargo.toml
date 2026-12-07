@@ -12,10 +12,11 @@ members = [
     "crates/isg-config",
     "crates/isgd",
     "crates/isgctl",
+    "crates/isg-gui",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -35,6 +36,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8.23"
 clap = { version = "4.6", features = ["derive", "env"] }
+clap_complete = "=4.6.12"
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = { version = "=0.33.3", default-features = false, features = ["default_fonts"] }
+egui_plot = { version = "=0.34.1", default-features = false }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

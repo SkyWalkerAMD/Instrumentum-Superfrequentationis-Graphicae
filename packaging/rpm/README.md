@@ -1,19 +1,24 @@
 # Rocky Linux 与 RHEL 打包
 
-在 Rocky Linux 8 的 x86_64 环境构建公共发布件。RPM 会核对三个 ELF 的构建记录、SHA-256、CPU 与 glibc 要求，并在打包完成前逐一比较安装文件与输入文件。构建主机需要 rpm-build、bash、binutils、coreutils、diffutils、python3、GNU tar，以及提供 `checkmodule` 和 `semodule_package` 的发行版软件包。
+在 Rocky Linux 8 x86_64 上打包。构建脚本核对四个 ELF 的来源记录、SHA-256、CPU 与 glibc 要求，逐字节比较安装树中的程序，再核对桌面元数据和两个 RPM 的依赖。构建主机需要 rpm-build、redhat-rpm-config、bash、binutils、coreutils、diffutils、util-linux、python3、GNU tar，以及提供 `checkmodule` 和 `semodule_package` 的发行版软件包。
 
 ```sh
-bash scripts/build-release.sh /tmp/isg-release
-bash packaging/rpm/build.sh /tmp/isg-release /tmp/isg-packages
-rpm -K /tmp/isg-packages/isg-*.rpm
+out=$(realpath -m ../.tmp-codex/isg-rpm)
+mkdir -p "$out/tmp"
+export TMPDIR="$out/tmp"
+bash scripts/build-release.sh "$out/release"
+bash packaging/rpm/build.sh "$out/release" "$out/packages"
+core="$out/packages/isg-0.2.0-1.el8.x86_64.rpm"
+gui="$out/packages/isg-gui-0.2.0-1.el8.x86_64.rpm"
+rpm -K --nosignature "$core" "$gui"
 ```
 
-打包脚本可接受第三个参数指定上游版本，默认读取工作区版本。使用同一组发布文件、打包源码、EL8 工具链与 `SOURCE_DATE_EPOCH` 可以复核 RPM 的字节摘要。脚本默认使用 2026-12-07 00:00 UTC 的时间戳。EL9、EL10 的发行验收使用同一份 EL8 RPM。
+打包脚本可接受第三个参数指定上游版本，默认读取工作区版本。使用同一组发布文件、打包源码、EL8 工具链与 `SOURCE_DATE_EPOCH` 可以复核 RPM 的字节摘要。脚本默认使用 2026-12-07 00:00 UTC 的时间戳。EL9、EL10 的发行验收使用同一对 EL8 RPM。
 
 ## 安装与运行
 
 ```sh
-dnf install /tmp/isg-packages/isg-*.rpm
+dnf install "$core"
 getent group isg-admin
 semodule -s targeted -lfull | awk '$1 == 200 && $2 == "isg"'
 matchpathcon /usr/sbin/isgd /usr/bin/isg-sim
@@ -22,6 +27,17 @@ isgctl status
 ```
 
 初装后由管理员选择何时启动。发行版应已加载目标驱动，启动时 `/proc/devices` 中的 `nvidia-frontend` 用于建立该服务的设备白名单。先由驱动和 udev 建立正确标记的设备，再启动或重新启动服务。普通登录用户可通过 `/run/isg/isgd.sock` 查询。需要控制权的账号加入 `isg-admin` 后重新登录，使新进程取得补充组。包升级按原有活动状态重新启动服务。卸载保留该组和 `/var/lib/isg`、`/var/lib/isg-sim` 中的状态。
+
+从 0.1 升级时执行 `dnf upgrade "$core"`。核心包继续提供 `isgd`、`isgctl`、`isg-sim`、两份 systemd unit、模拟器配置示例、udev 规则及 SELinux 模块。需要桌面时安装对应的 `isg-gui`，它精确依赖相同架构、版本和发行号的核心包。以后同时升级这两个已装包。两包各自将第三方许可说明安装在 `/usr/share/licenses/<包名>/`，省略可选文档时仍会安装许可。
+
+```sh
+dnf install "$core" "$gui"
+rpm -q --requires isg-gui
+```
+
+在普通账户的 X11 或 Wayland 会话中打开应用菜单中的 **ISG GPU Control**，也可运行 `isg-gui --readonly`。桌面包提供 `/usr/bin/isg-gui`、`isg-gui.desktop`、hicolor 可缩放图标及 AppStream 组件 `io.github.skywalkeramd.isg`。X11、Wayland、键盘映射与 OpenGL/EGL 客户端库由桌面包声明。实际渲染使用桌面系统提供的 OpenGL 驱动。公共 UBI 仓库只发布 RHEL 软件包的子集，验收时需核对依赖的实际提供者。[Red Hat UBI 仓库范围](https://access.redhat.com/kb/4238681)
+
+保留上述显式安装的核心包时执行 `dnf remove isg-gui`。桌面包的安装与卸载均不会触发控制服务的重启。卸载整套程序可执行 `dnf remove isg-gui isg`。
 
 硬件服务仅保留驱动执行管理调用所需的 `CAP_SYS_ADMIN`，限制设备 cgroup、系统调用和可写目录。策略沿用发行版为 NVIDIA 字符设备分配的 `xserver_misc_device_t`，并按 NVIDIA 的 `'F'` ioctl 类型授权。udev 规则只为 NVIDIA PCI 显示控制器增加库存属性 `ISG_GPU_CANDIDATE=1`。不同驱动、GPU 和外部传感器的实机控制与恢复需按硬件验收记录签收。[NVIDIA 内核权限检查](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-linux.h) · [NVIDIA ioctl 类型](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-ioctl-numbers.h) · [EL8 设备访问限制](https://redhat-plumbers.github.io/systemd-rhel8/systemd.resource-control.html) · [硬件验收](../../docs/HARDWARE-ACCEPTANCE.md)
 
@@ -45,13 +61,22 @@ ps -eZ | grep -E 'isgd_t|isg_sim_t'
 ## 独立编译策略
 
 ```sh
-sh packaging/selinux/build.sh /tmp/isg-policy
-semodule -s targeted -X 200 -i /tmp/isg-policy/isg.pp
+sh packaging/selinux/build.sh "$out/policy"
+semodule -s targeted -X 200 -i "$out/policy/isg.pp"
 restorecon -v /usr/sbin/isgd /usr/bin/isg-sim
 restorecon -Rv /var/lib/isg /var/lib/isg-sim
 ```
 
-在已安装 `selinux-policy-targeted` 的测试 chroot 中使用 `semodule -n -s targeted -X 200 -i /tmp/isg-policy/isg.pp` 只更新该 chroot 的策略存储。内核 Enforcing 签收还需在目标宿主机实际运行两条 unit，核对进程与套接字标签、普通用户观察、越权请求拒绝、退出恢复和审计日志。包提供的 `isg_connect(domain)` 接口可供独立的受限客户端域接入公共 RPC。
+在已安装 `selinux-policy-targeted` 的测试 chroot 中，`semodule -n -s targeted -X 200 -i "$out/policy/isg.pp"` 只更新 chroot 的策略存储。Enforcing 验收在完整系统中检查运行中的 `isgd_t` 和 `isg_sim_t`。普通桌面客户端沿用登录域，连接时需要搜索 `/run/isg`、写入 `isgd_socket_t` 的套接字节点和连接 `isgd_t` 的 Unix 流套接字。服务端用此次连接的内核凭据区分监控与管理身份。`isg_connect(domain)` 接口可供独立受限客户端域接入同一 RPC。
+
+在可丢弃的 SELinux Enforcing 整机上，把真实的 0.1 RPM 放在下面指定的位置，使用管理员账户运行升级验收。
+
+```sh
+bash scripts/test-package.sh rpm "$out/release" "$core" "$gui" \
+  --upgrade-from "$out/v0.1.0/isg-0.1.0-1.el8.x86_64.rpm" --enforcing
+```
+
+单独复核连接权限时，先安装两包并按上节启动模拟后端。运行 `bash packaging/selinux/check-client.sh MONITOR_ACCOUNT ADMIN_ACCOUNT`，两个参数分别为普通监控账户、已加入 `isg-admin` 的普通账户。脚本输出实际安全上下文，验证公共连接的两种身份，并检查两个账户直接访问私有模拟套接字时均收到权限错误。
 
 ## 可选的受限提供者
 

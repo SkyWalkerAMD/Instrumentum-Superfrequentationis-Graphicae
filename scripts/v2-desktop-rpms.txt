@@ -1,0 +1,17 @@
+xorg-x11-server-Xvfb
+xorg-x11-xauth
+mesa-dri-drivers
+mesa-libEGL
+mesa-libGL
+libglvnd-egl
+libglvnd-glx
+libwayland-client
+libwayland-egl
+libX11
+libX11-xcb
+libXcursor
+libXi
+libxcb
+libxkbcommon
+libxkbcommon-x11
+hicolor-icon-theme

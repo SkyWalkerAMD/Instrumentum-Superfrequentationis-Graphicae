@@ -364,6 +364,29 @@ fn vf_plan(out: &mut impl Write, result: &Value) -> io::Result<()> {
     table(out, &["POINT", "PREDICTED MHz", "ERROR MHz"], &rows)
 }
 
+fn vf_preview(out: &mut impl Write, result: &Value) -> io::Result<()> {
+    fields(out, result, &["voltage_mv", "target_mhz", "plan"])?;
+    let plan = &result["plan"];
+    fields(out, plan, &["predicted_mhz", "error_mhz"])?;
+    let rows = (0..isg_vf_engine::MAX_POINTS)
+        .map(|i| {
+            vec![
+                i.to_string(),
+                cell(&result["voltage_mv"][i]),
+                cell(&result["target_mhz"][i]),
+                cell(&plan["predicted_mhz"][i]),
+                cell(&plan["error_mhz"][i]),
+            ]
+        })
+        .collect::<Vec<_>>();
+    writeln!(out)?;
+    table(
+        out,
+        &["POINT", "mV", "TARGET MHz", "PREDICTED MHz", "ERROR MHz"],
+        &rows,
+    )
+}
+
 pub fn result(out: &mut impl Write, value: &Value, view: View, json: bool) -> io::Result<()> {
     if json {
         return json_line(out, value);
@@ -372,6 +395,22 @@ pub fn result(out: &mut impl Write, value: &Value, view: View, json: bool) -> io
         View::Probe | View::Status => devices(out, value, view)?,
         View::Watch { .. } => telemetry(out, value)?,
         View::Plan => vf_plan(out, value)?,
+        View::Preview => vf_preview(out, value)?,
+        View::FanPreview => {
+            fields(out, value, &["samples"])?;
+            records(
+                out,
+                "Fan controller preview",
+                &value["samples"],
+                &[
+                    "elapsed_ms",
+                    "temp_c",
+                    "raw_percent",
+                    "request",
+                    "cached_percent",
+                ],
+            )?;
+        }
         View::Trial | View::Reset => trial(out, value)?,
         View::Curve => {
             fields(out, value, &["points"])?;

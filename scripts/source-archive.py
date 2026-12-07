@@ -2,9 +2,11 @@
 
 import gzip
 import io
+import os
 from pathlib import Path, PurePosixPath
 import sys
 import tarfile
+import tempfile
 
 
 def main():
@@ -17,24 +19,30 @@ def main():
     records = sys.stdin.buffer.read().split(b"\0")
     if records.pop() != b"" or not records or len(set(records)) != len(records):
         raise ValueError("Expected a nonempty, unique, NUL-terminated file list")
-    with output.open("wb") as raw, gzip.GzipFile(
-        filename="", mode="wb", compresslevel=9, fileobj=raw, mtime=0
-    ) as compressed, tarfile.open(fileobj=compressed, mode="w|", format=tarfile.GNU_FORMAT) as tar:
-        for record in sorted(records):
-            name = record.decode("utf-8")
-            relative = PurePosixPath(name)
-            if (relative.is_absolute() or relative.as_posix() != name or "\\" in name
-                    or ":" in name or ".." in relative.parts):
-                raise ValueError(f"Invalid archive path: {name}")
-            source = root.joinpath(*relative.parts)
-            if source.resolve() != source or not source.is_file():
-                raise ValueError(f"Expected a regular source file: {name}")
-            data = source.read_bytes()
-            header = tarfile.TarInfo(name)
-            hook = name in {"packaging/deb/postinst", "packaging/deb/prerm", "packaging/deb/postrm"}
-            header.mode = 0o755 if name.endswith(".sh") or hook else 0o644
-            header.size = len(data)
-            tar.addfile(header, io.BytesIO(data))
+    with tempfile.TemporaryDirectory(dir=str(output.parent), prefix=".isg-archive-") as tmp:
+        staged = Path(tmp) / "source.tar.gz"
+        with staged.open("wb") as raw, gzip.GzipFile(
+            filename="", mode="wb", compresslevel=9, fileobj=raw, mtime=0
+        ) as compressed, tarfile.open(fileobj=compressed, mode="w|", format=tarfile.GNU_FORMAT) as tar:
+            for record in sorted(records):
+                name = record.decode("utf-8")
+                relative = PurePosixPath(name)
+                if (relative.is_absolute() or relative.as_posix() != name or "\\" in name
+                        or ":" in name or ".." in relative.parts):
+                    raise ValueError(f"Invalid archive path: {name}")
+                private = {".tmp-codex", ".tmp-isg-qa", ".git", "target", "__pycache__"}
+                if private.intersection(relative.parts) or relative.suffix.lower() in {".qcow2", ".vhdx", ".img", ".pyc"}:
+                    raise ValueError(f"Cache, local image or temporary file in source manifest: {name}")
+                source = root.joinpath(*relative.parts)
+                if source.resolve() != source or not source.is_file():
+                    raise ValueError(f"Expected a regular source file: {name}")
+                data = source.read_bytes()
+                header = tarfile.TarInfo(name)
+                hook = name in {"packaging/deb/postinst", "packaging/deb/prerm", "packaging/deb/postrm"}
+                header.mode = 0o755 if name.endswith(".sh") or hook else 0o644
+                header.size = len(data)
+                tar.addfile(header, io.BytesIO(data))
+        os.replace(str(staged), str(output))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
-use crate::service::{filter_telemetry, Service};
+use crate::delta::{DeltaSnapshot, DeltaWindow};
+use crate::scenario::ScenarioRun;
+use crate::service::{conflict, encode, filter_telemetry, Service};
 use isg_protocol::*;
 use isg_telemetry_bus::PluginEvent;
 use serde_json::Value;
@@ -16,8 +18,29 @@ pub(crate) struct Publication {
     pub(crate) virtual_clock: bool,
 }
 
+pub(crate) enum Method {
+    Existing(Command),
+    Desktop(DesktopCommand),
+}
+
+impl Method {
+    fn requires_write(&self) -> bool {
+        match self {
+            Self::Existing(c) => c.requires_write(),
+            Self::Desktop(c) => c.requires_write(),
+        }
+    }
+}
+
+pub(crate) enum Answer {
+    Json(Value),
+    Snapshot(DeltaSnapshot),
+}
+
+type Reply = oneshot::Sender<IsgResult<Answer>>;
+
 pub(crate) enum Work {
-    Request(Box<Command>, oneshot::Sender<IsgResult<Value>>),
+    Request(Box<Method>, bool, Reply),
     Poll(oneshot::Sender<()>),
     Sleep(bool, oneshot::Sender<IsgResult<()>>),
     Plugin(PluginEvent),
@@ -27,6 +50,85 @@ pub(crate) enum Work {
 
 pub(crate) type Control = mpsc::Sender<Work>;
 pub(crate) type State = watch::Receiver<(u64, bool)>;
+
+struct ScenarioJob {
+    run: ScenarioRun,
+    reply: Reply,
+}
+
+impl ScenarioJob {
+    fn finish(self, service: &mut Service, result: IsgResult<ScenarioResult>) {
+        let cleanup = self.run.finish(service, result.is_err());
+        let result = match (result, cleanup) {
+            (Err(failure), Err(cleanup)) => {
+                Err(conflict(format!("{failure}. Scenario recovery: {cleanup}")))
+            }
+            (result, Ok(())) => result,
+            (_, Err(cleanup)) => Err(cleanup),
+        };
+        let _ = self.reply.send(result.and_then(encode).map(Answer::Json));
+    }
+}
+
+fn request(
+    service: &mut Service,
+    job: &mut Option<ScenarioJob>,
+    method: Method,
+    admin: bool,
+    reply: Reply,
+) {
+    if method.requires_write() {
+        if !admin {
+            let _ = reply.send(Err(IsgError::new(
+                ErrorKind::Permission,
+                "root or isg-admin membership required",
+            )));
+            return;
+        }
+        if job.is_some() {
+            match &method {
+                Method::Existing(
+                    Command::Reset(_)
+                    | Command::Profile(ProfileRequest::Maintenance { enabled: true, .. }),
+                ) => {
+                    if let Some(job) = job.take() {
+                        job.finish(service, Err(conflict("scenario interrupted by operator")));
+                    }
+                }
+                Method::Desktop(DesktopCommand::SafeguardAck(_)) => {}
+                _ => {
+                    let _ = reply.send(Err(conflict("a simulated scenario is already running")));
+                    return;
+                }
+            }
+        }
+    }
+    let result = match method {
+        Method::Existing(c) => service.dispatch(c),
+        Method::Desktop(c) => match c {
+            DesktopCommand::Whoami(_) => encode(service.whoami(admin)),
+            DesktopCommand::VfPreview(p) => service.vf_preview(p).and_then(encode),
+            DesktopCommand::WatchdogStatus(p) => service.watchdog_status(p.device).and_then(encode),
+            DesktopCommand::SafeguardDetail(p) => service.guard_detail(p.device).and_then(encode),
+            DesktopCommand::SafeguardAck(p) => service.acknowledge_guard(p.device).and_then(encode),
+            DesktopCommand::BootguardStatus(p) => {
+                service.bootguard_status(p.device).and_then(encode)
+            }
+            DesktopCommand::TelemetryDelta(p) => {
+                let _ = reply.send(service.delta_snapshot(p.device).map(Answer::Snapshot));
+                return;
+            }
+            DesktopCommand::SimScenario(p) => match ScenarioRun::start(service, p) {
+                Ok(run) => {
+                    *job = Some(ScenarioJob { run, reply });
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+        },
+    };
+    let _ = reply.send(result.map(Answer::Json));
+}
 
 pub(crate) fn worker(
     mut service: Service,
@@ -44,18 +146,24 @@ pub(crate) fn worker(
     state.send_replace((service.bus.epoch(), service.sleeping));
     let _ = ready.send(());
     let mut last_poll_error = None;
+    let mut scenario: Option<ScenarioJob> = None;
     while let Some(msg) = rx.blocking_recv() {
         match msg {
-            Work::Request(cmd, reply) => {
-                let result = service.dispatch(*cmd);
-                let _ = reply.send(result);
+            Work::Request(cmd, admin, reply) => {
+                request(&mut service, &mut scenario, *cmd, admin, reply);
             }
             Work::Poll(reply) => {
                 if service.sleeping {
                     let _ = reply.send(());
                     continue;
                 }
-                if let Err(e) = service.poll() {
+                if let Some(mut job) = scenario.take() {
+                    match job.run.advance(&mut service) {
+                        Ok(None) => scenario = Some(job),
+                        Ok(Some(result)) => job.finish(&mut service, Ok(result)),
+                        Err(e) => job.finish(&mut service, Err(e)),
+                    }
+                } else if let Err(e) = service.poll() {
                     if last_poll_error.as_ref() != Some(&e) {
                         tracing::warn!(error=%e,"device polling");
                         last_poll_error = Some(e);
@@ -66,6 +174,11 @@ pub(crate) fn worker(
                 let _ = reply.send(());
             }
             Work::Sleep(s, reply) => {
+                if s {
+                    if let Some(job) = scenario.take() {
+                        job.finish(&mut service, Err(conflict("scenario interrupted by sleep")));
+                    }
+                }
                 let _ = reply.send(service.transition(s));
             }
             Work::Plugin(event) => {
@@ -83,9 +196,21 @@ pub(crate) fn worker(
                 }
             }
             Work::Reload(reply) => {
+                if let Some(job) = scenario.take() {
+                    job.finish(
+                        &mut service,
+                        Err(conflict("scenario interrupted by reload")),
+                    );
+                }
                 let _ = reply.send(service.reload());
             }
             Work::Shutdown(reply) => {
+                if let Some(job) = scenario.take() {
+                    job.finish(
+                        &mut service,
+                        Err(conflict("scenario interrupted by shutdown")),
+                    );
+                }
                 let _ = reply.send(service.cleanup());
                 return;
             }
@@ -121,7 +246,7 @@ pub(crate) async fn polling(tx: Control) {
     }
 }
 
-fn decode(bytes: &[u8]) -> Result<(u64, Command), (Option<u64>, RpcError)> {
+fn decode(bytes: &[u8]) -> Result<(u64, Method), (Option<u64>, RpcError)> {
     let json = parse_json(bytes, 20).map_err(|e| (None, RpcError::new(-32600, e.to_string())))?;
     let id = json.get("id").and_then(Value::as_u64).filter(|id| *id > 0);
     if json.get("params").is_some_and(|v| !v.is_object()) {
@@ -134,6 +259,12 @@ fn decode(bytes: &[u8]) -> Result<(u64, Command), (Option<u64>, RpcError)> {
     let request = serde_json::from_value::<Request>(json)
         .map_err(|e| (id, RpcError::new(-32600, e.to_string())))?;
     let id = request.id;
+    if let Some(decoded) = DesktopCommand::decode(&request) {
+        // All new parameter objects (including nested curves and cursors) reject unknown fields.
+        return decoded
+            .map(|cmd| (id, Method::Desktop(cmd)))
+            .map_err(|e| (Some(id).filter(|n| *n > 0), e));
+    }
     let cmd = Command::decode(request).map_err(|e| (Some(id).filter(|n| *n > 0), e))?;
     let shape = match &cmd {
         Command::ProbeCaps(p) | Command::Status(p) => serde_json::to_value(p),
@@ -154,7 +285,7 @@ fn decode(bytes: &[u8]) -> Result<(u64, Command), (Option<u64>, RpcError)> {
             RpcError::new(-32602, "unknown nested request member"),
         ));
     }
-    Ok((id, cmd))
+    Ok((id, Method::Existing(cmd)))
 }
 
 fn known_keys(input: &Value, typed: &Value) -> bool {
@@ -223,6 +354,7 @@ pub(crate) async fn connection(
     frames: watch::Receiver<Option<Arc<Publication>>>,
 ) -> io::Result<()> {
     let admin = crate::os::may_write(&stream, group)?;
+    let mut deltas = DeltaWindow::default();
     loop {
         let data = timeout(Duration::from_secs(5), read_frame(&mut stream))
             .await
@@ -246,16 +378,35 @@ pub(crate) async fn connection(
             .await?;
             continue;
         }
-        let watch = if let Command::Watch(w) = &cmd {
+        let cursor = match &cmd {
+            Method::Desktop(DesktopCommand::TelemetryDelta(p)) => {
+                deltas.select(&p.device);
+                p.cursor
+            }
+            _ => None,
+        };
+        let watch = if let Method::Existing(Command::Watch(w)) = &cmd {
             Some(w.clone())
         } else {
             None
         };
         let (a, b) = oneshot::channel();
-        tx.send(Work::Request(Box::new(cmd), a))
+        tx.send(Work::Request(Box::new(cmd), admin, a))
             .await
             .map_err(io::Error::other)?;
-        match b.await.map_err(io::Error::other)? {
+        let mut issued = None;
+        let result = b
+            .await
+            .map_err(io::Error::other)?
+            .and_then(|answer| match answer {
+                Answer::Snapshot(current) => {
+                    let value = encode(deltas.respond(cursor, &current));
+                    issued = Some(current);
+                    value
+                }
+                Answer::Json(value) => Ok(value),
+            });
+        match result {
             Ok(result) => {
                 let response = Response::ok(id, result);
                 if serde_json::to_vec(&response)
@@ -274,6 +425,9 @@ pub(crate) async fn connection(
                     continue;
                 }
                 send(&mut stream, &response).await?;
+                if let Some(snapshot) = issued {
+                    deltas.issued(snapshot);
+                }
                 if let Some(w) = watch {
                     return watch_stream(stream, frames, w).await;
                 }
