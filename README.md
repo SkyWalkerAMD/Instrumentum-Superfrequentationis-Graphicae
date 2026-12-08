@@ -2,11 +2,13 @@
 
 ISG 是 Linux 上的 GPU 监控与控制工具。普通用户可以从桌面或终端查看多张卡的温度、频率、功率、风扇和供电告警。管理员可通过同一守护进程试用设置、确认结果或回滚。可用的调节范围取决于当前 GPU 与驱动实际提供的接口。
 
+当前开发分支为 **0.4.0 本地候选版**。新版按设备绑定读取 GPU 遥测，使用独立计算进程做可取消的压力测试。每次测试均记录计划最小工作量、完成量、数据差异和终止原因。安装本地候选包后，可在源码根目录运行 `bash docs/examples/sim-v04.sh` 体验模拟设备上的完整与提前取消两条路径。[0.4 GPU 接口](docs/V04-GPU-COMPUTE-SPEC.md) · [无卡演示](docs/examples/sim-v04.sh)
+
 0.3.0 支持四锚点 OC Scanner、外部遥测插件、被动 HID 输入和 JSONL 录制回放。没有 NVIDIA 显卡或数字电源也可以使用随包模拟器跑完整扫描、验机和告警回放。当前公共 NVML 后端的扫描能力为 `unsupported`。实体 HID 接入需要绑定具体设备，由 systemd 限定设备权限和系统调用。实体 GPU 的可逆调参和具体电源型号的被动输入需分别现场验收。[无卡演示](#无卡体验) · [实体 HID 接入条件](docs/PLUGINS.md#实体-hid-的接入条件) · [实机验收](docs/HARDWARE-ACCEPTANCE.md)
 
 | 安装选择 | 内容 | 适用场景 |
 |---|---|---|
-| `isg` | `isgd`、`isgctl`、独立的 `isg-sim`、systemd 服务和 udev 规则。RPM 另含 SELinux 策略。 | 无头服务器、SSH、自动采集、无卡模拟 |
+| `isg` | `isgd`、`isgctl`、`isg-sim`、独立的 `isg-compute-worker`、systemd 单元和 udev 规则。RPM 另含 SELinux 策略。 | 无头服务器、SSH、自动采集、GPU 压测、无卡模拟 |
 | `isg` 与 `isg-gui` | 同版本核心包，加上原生 Glow 桌面程序、应用菜单入口和图标。 | X11 或 Wayland 桌面、V/F 与逐扇曲线编辑 |
 
 ## 安装与升级

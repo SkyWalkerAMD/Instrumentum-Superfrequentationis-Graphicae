@@ -47,7 +47,7 @@ bash "$root/scripts/check-elf.sh" "$bindir"
 if ! getent group isg-admin >/dev/null; then groupadd --system isg-admin; fi
 cd -- "$root"
 if [[ $phase != --desktop ]]; then
-    for name in isgd isgctl isg-sim; do
+    for name in isgd isgctl isg-sim isg-compute-worker; do
         env -i LC_ALL=C /lib64/ld-linux-x86-64.so.2 --list "$bindir/$name"
     done
     ISG_BINDIR="$bindir" bash tests/run-e2e.sh

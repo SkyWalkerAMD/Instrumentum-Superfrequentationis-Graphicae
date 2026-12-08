@@ -77,7 +77,7 @@ jobs:
         run: cargo "+$RUST_VERSION" clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
 
   upgrade-baseline:
-    name: Verify published v0.2.0 core and GUI packages and the v0.1.0 client
+    name: Verify published v0.3.0 packages and historical clients
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -93,7 +93,7 @@ jobs:
         run: |
           distros=$(jq -c --argjson full "$FULL_RHEL" '{include: map(select(.kind != "rhel" or $full))}' .github/workflows/distros.json)
           echo "distros=$distros" >> "$GITHUB_OUTPUT"
-      - name: Download release packages and verify both pinned manifests
+      - name: Download release packages and verify each pinned manifest
         run: |
           set -euo pipefail
           base=https://github.com/SkyWalkerAMD/Instrumentum-Superfrequentationis-Graphicae/releases/download
@@ -116,7 +116,9 @@ jobs:
           fetch v0.1.0 33c71ba7a0ffbbc41cb2a2b989334cde23b2632a99bc86fb21954c1ea294ad0e \
             isg_0.1.0-1_ubuntu24.04_amd64.deb
           fetch v0.2.0 033b96323edbf1a78a9bf96d2c8ce7f663787b94e7344a39ee0fa5557f64817e \
-            {isg,isg-gui}-0.2.0-1.el8.x86_64.rpm {isg,isg-gui}_0.2.0-1_ubuntu{22,24,26}.04_amd64.deb
+            isg_0.2.0-1_ubuntu24.04_amd64.deb
+          fetch v0.3.0 90c79c03d5a743181828b6ae36e4e97e34bf2ac6b40a7dc5972a962035d057c0 \
+            {isg,isg-gui}-0.3.0-1.el8.x86_64.rpm {isg,isg-gui}_0.3.0-1_ubuntu{22,24,26}.04_amd64.deb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
         with:
           name: published-upgrade-packages
@@ -125,7 +127,7 @@ jobs:
           overwrite: true
 
   rocky-build:
-    name: Independent Rocky 8 builds of all four ELFs, both RPMs and Nehalem
+    name: Independent Rocky 8 builds of all five ELFs, both RPMs and Nehalem
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     outputs:
@@ -166,7 +168,7 @@ jobs:
           docker run --rm --platform linux/amd64 -w /src \
             -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/isg-out:/out" isg-rocky8-build \
             bash scripts/prepare-v2-rpms.sh /out/v2-rpms
-      - name: Rebuild all four ELFs from two fresh trees, compare every byte and produce both RPMs offline
+      - name: Rebuild all five ELFs from two fresh trees, compare every byte and produce both RPMs offline
         run: |
           sdk=$(rustc "+$RUST_VERSION" --print sysroot)
           docker run --rm --platform linux/amd64 --network none -w /src \
@@ -219,7 +221,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -y install xvfb xauth mesa-utils libxtst6 libgl1-mesa-dri libegl-mesa0 libglx-mesa0 \
             libwayland-client0 libwayland-egl1 libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0 \
-            desktop-file-utils appstream
+            desktop-file-utils appstream libvulkan1 mesa-vulkan-drivers
           python3 packaging/desktop/check.py
           desktop-file-validate packaging/desktop/isg-gui.desktop
           appstreamcli validate --no-net packaging/desktop/*.metainfo.xml
@@ -231,6 +233,10 @@ jobs:
           [[ $(id -u) -ne 0 ]]
           tar -C "$RUNNER_TEMP/gui" -xzf "$RUNNER_TEMP/gui/isg-release.tar.gz" release
           bash tests/run-gui-e2e.sh "$RUNNER_TEMP/gui/release"
+      - name: Submit a software Vulkan compute workload and verify its readback
+        run: |
+          test "$(id -u)" -ne 0
+          "$RUNNER_TEMP/gui/release/isg-compute-worker" --self-check-vulkan-software
 
   simulator:
     name: Scanner, authenticated read-only plugin, recording, accept --sim and previous clients
@@ -249,18 +255,30 @@ jobs:
         with:
           name: published-upgrade-packages
           path: ${{ runner.temp }}/baseline
-      - name: Exercise the release binaries and both official old clients against the new daemon
+      - name: Exercise the release binaries and official historical clients against the new daemon
         run: |
           bundle="$RUNNER_TEMP/bundle"
           tar -C "$bundle" -xzf "$bundle/isg-release.tar.gz" release
           baseline="$RUNNER_TEMP/baseline"
-          for v in 0.1.0 0.2.0; do
-            dpkg-deb -x "$baseline/v$v/isg_${v}-1_ubuntu24.04_amd64.deb" "$baseline/cli-$v"
-            test -x "$baseline/cli-$v/usr/bin/isgctl"
+          trusted=$(sudo -n mktemp -d /var/tmp/isg-release-e2e.XXXXXXXX)
+          trap 'sudo -n rm -rf -- "$trusted"' EXIT
+          # The root broker verifies every ancestor of its simulator worker.
+          # Public release files remain traversable by the unprivileged test clients.
+          sudo -n chmod 0755 "$trusted"
+          for binary in isgd isgctl isg-sim isg-gui isg-compute-worker; do
+            sudo -n install -o root -g root -m 0755 "$bundle/release/$binary" "$trusted/$binary"
           done
-          sudo env ISG_BINDIR="$bundle/release" \
-            ISGCTL_V01="$baseline/cli-0.1.0/usr/bin/isgctl" ISGCTL_V02="$baseline/cli-0.2.0/usr/bin/isgctl" \
+          sudo -n install -o root -g root -m 0644 "$bundle/release/BUILD-INFO" "$bundle/release/SHA256SUMS" "$trusted/"
+          bash scripts/check-elf.sh "$trusted"
+          for v in 0.1.0 0.2.0 0.3.0; do
+            dpkg-deb -x "$baseline/v$v/isg_${v}-1_ubuntu24.04_amd64.deb" "$baseline/cli-$v"
+            sudo -n install -D -o root -g root -m 0755 "$baseline/cli-$v/usr/bin/isgctl" "$trusted/cli-$v/isgctl"
+          done
+          sudo -n env ISG_BINDIR="$trusted" \
+            ISGCTL_V01="$trusted/cli-0.1.0/isgctl" ISGCTL_V02="$trusted/cli-0.2.0/isgctl" \
             python3 -B tests/v03_e2e.py
+          sudo -n env ISG_BINDIR="$trusted" ISG_V03_CTL="$trusted/cli-0.3.0/isgctl" \
+            python3 -B tests/v04_e2e.py
 
   distro:
     name: ${{ matrix.label }}
@@ -286,7 +304,7 @@ jobs:
           path: ${{ runner.temp }}/baseline
       - name: Extract the common release files
         run: tar -C "$RUNNER_TEMP/isg-download" -xzf "$RUNNER_TEMP/isg-download/isg-release.tar.gz"
-      - name: Upgrade both v0.2.0 DEBs, exercise systemd and purge
+      - name: Upgrade both v0.3.0 DEBs, exercise systemd, downgrade and purge
         if: matrix.kind == 'deb'
         env:
           EXPECTED_VERSION: ${{ matrix.version }}
@@ -300,8 +318,8 @@ jobs:
           bash packaging/deb/build.sh "$bindir" "$out"
           sudo bash scripts/test-package.sh deb "$bindir" \
             "$out/isg_${PKG_VERSION}-1_amd64.deb" "$out/isg-gui_${PKG_VERSION}-1_amd64.deb" \
-            --upgrade-from "$RUNNER_TEMP/baseline/v0.2.0/isg_0.2.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" \
-            --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.2.0/isg-gui_0.2.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" --systemd
+            --upgrade-from "$RUNNER_TEMP/baseline/v0.3.0/isg_0.3.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" \
+            --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.3.0/isg-gui_0.3.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" --systemd
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
         if: matrix.kind == 'deb'
         with:
@@ -309,7 +327,7 @@ jobs:
           path: ${{ runner.temp }}/isg-deb/*.deb
           if-no-files-found: error
           overwrite: true
-      - name: Upgrade v0.2.0 core and desktop RPMs in the vendor image
+      - name: Upgrade and downgrade v0.3.0 core and desktop RPMs in the vendor image
         if: matrix.kind == 'rocky' || matrix.kind == 'ubi'
         env:
           IMAGE: ${{ matrix.image }}
@@ -329,8 +347,8 @@ jobs:
               getconf GNU_LIBC_VERSION
               packages=(/bundle/release "/bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm"
                 "/bundle/rpm/isg-gui-$PKG_VERSION-1.el8.x86_64.rpm"
-                --upgrade-from /baseline/v0.2.0/isg-0.2.0-1.el8.x86_64.rpm
-                --upgrade-from-gui /baseline/v0.2.0/isg-gui-0.2.0-1.el8.x86_64.rpm)
+                --upgrade-from /baseline/v0.3.0/isg-0.3.0-1.el8.x86_64.rpm
+                --upgrade-from-gui /baseline/v0.3.0/isg-gui-0.3.0-1.el8.x86_64.rpm)
               if [[ $KIND = rocky ]]; then
                 [[ $ID = rocky ]]
                 dnf -y install binutils diffutils findutils python3 shadow-utils util-linux
@@ -359,8 +377,8 @@ jobs:
           bundle="$RUNNER_TEMP/isg-download"
           sudo env ISG_SELINUX_GUI_DISPLAY="$display" bash scripts/test-package.sh rpm "$bundle/release" \
             "$bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm" "$bundle/rpm/isg-gui-$PKG_VERSION-1.el8.x86_64.rpm" \
-            --upgrade-from "$RUNNER_TEMP/baseline/v0.2.0/isg-0.2.0-1.el8.x86_64.rpm" \
-            --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.2.0/isg-gui-0.2.0-1.el8.x86_64.rpm" --enforcing
+            --upgrade-from "$RUNNER_TEMP/baseline/v0.3.0/isg-0.3.0-1.el8.x86_64.rpm" \
+            --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.3.0/isg-gui-0.3.0-1.el8.x86_64.rpm" --enforcing
 
   assets:
     name: Verify release assets and checksums

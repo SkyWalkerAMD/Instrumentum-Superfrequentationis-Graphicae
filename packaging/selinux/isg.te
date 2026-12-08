@@ -1,18 +1,19 @@
-module isg 1.1;
+module isg 1.2;
 
 require {
     attribute domain, file_type, exec_type, entry_type, userdomain, device_node;
     attribute non_security_file_type, non_auth_file_type, systemd_unit_file_type;
     role system_r;
     type init_t, kernel_t, init_var_run_t, root_t, var_t, var_lib_t, var_run_t;
-    type device_t, urandom_device_t, xserver_misc_device_t, sysfs_t;
+    type device_t, urandom_device_t, xserver_misc_device_t, dri_device_t, sysfs_t;
+    type cgroup_t, udev_var_run_t;
     type proc_t, sysctl_t, sysctl_kernel_t, etc_t, passwd_file_t;
     type system_dbusd_t, system_dbusd_var_run_t, systemd_logind_t;
     type systemd_logind_inhibit_var_run_t;
     type bin_t, lib_t, usr_t, tmpfs_t;
     class process { transition fork getattr getcap getsched signal signull sigkill sigchld };
     class process2 { nnp_transition nosuid_transition };
-    class capability sys_admin;
+    class capability { kill sys_admin };
     class fd use;
     class filesystem getattr;
     class service { start stop status };
@@ -21,7 +22,7 @@ require {
     class file { append create entrypoint execute execute_no_trans getattr lock map open read rename setattr unlink write };
     class lnk_file { getattr read };
     class chr_file { getattr ioctl map open read write };
-    class fifo_file { getattr write };
+    class fifo_file { create getattr ioctl open read write };
     class sock_file { create getattr setattr unlink write };
     class unix_stream_socket { accept bind connect connectto create getattr getopt ioctl listen read setopt shutdown write };
     class unix_dgram_socket { connect create getattr sendto write };
@@ -33,12 +34,16 @@ attribute isg_service_domain;
 attribute isg_service_entry;
 attribute isg_service_runtime;
 attribute isg_service_state;
+attribute isg_compute_domain;
 type isgd_t, domain, isg_unit_domain, isg_service_domain;
 type isg_sim_t, domain, isg_unit_domain, isg_service_domain;
 type isg_plugin_t, domain, isg_unit_domain;
+type isg_compute_t, domain, isg_unit_domain, isg_compute_domain;
+type isg_compute_sim_t, domain, isg_compute_domain;
 type isgd_exec_t, file_type, exec_type, entry_type, non_security_file_type, non_auth_file_type, isg_service_entry;
 type isg_sim_exec_t, file_type, exec_type, entry_type, non_security_file_type, non_auth_file_type, isg_service_entry;
 type isg_plugin_exec_t, file_type, exec_type, entry_type, non_security_file_type, non_auth_file_type, isg_service_entry;
+type isg_compute_exec_t, file_type, exec_type, entry_type, non_security_file_type, non_auth_file_type, isg_service_entry;
 type isgd_runtime_t, file_type, non_security_file_type, non_auth_file_type, isg_service_runtime;
 type isg_sim_runtime_t, file_type, non_security_file_type, non_auth_file_type, isg_service_runtime;
 type isgd_socket_t, file_type, non_security_file_type, non_auth_file_type;
@@ -51,6 +56,9 @@ type isg_plugin_input_t, file_type, non_security_file_type, non_auth_file_type;
 type isg_plugin_hid_device_t, device_node;
 type isgd_unit_t, file_type, non_security_file_type, non_auth_file_type, systemd_unit_file_type;
 type isg_plugin_unit_t, file_type, non_security_file_type, non_auth_file_type, systemd_unit_file_type;
+type isg_compute_unit_t, file_type, non_security_file_type, non_auth_file_type, systemd_unit_file_type;
+type isg_compute_runtime_t, file_type, non_security_file_type, non_auth_file_type, isg_service_runtime;
+type isg_compute_socket_t, file_type, non_security_file_type, non_auth_file_type;
 type isgd_state_t, file_type, non_security_file_type, non_auth_file_type, isg_service_state;
 type isg_sim_state_t, file_type, non_security_file_type, non_auth_file_type, isg_service_state;
 type isgd_conf_t, file_type, non_security_file_type, non_auth_file_type;
@@ -58,6 +66,8 @@ type isgd_conf_t, file_type, non_security_file_type, non_auth_file_type;
 role system_r types isgd_t;
 role system_r types isg_sim_t;
 role system_r types isg_plugin_t;
+role system_r types isg_compute_t;
+role system_r types isg_compute_sim_t;
 type_transition init_t isgd_exec_t:process isgd_t;
 type_transition init_t isg_sim_exec_t:process isg_sim_t;
 type_transition init_t isg_plugin_exec_t:process isg_plugin_t;
@@ -213,6 +223,58 @@ allow isgd_t { system_dbusd_t systemd_logind_t init_t }:dbus send_msg;
 allow { system_dbusd_t systemd_logind_t init_t } isgd_t:dbus send_msg;
 allow isgd_t systemd_logind_t:fd use;
 allow isgd_t systemd_logind_inhibit_var_run_t:fifo_file { getattr write };
+
+# PID 1 owns the 0700 directory and 0600 Accept=yes listener. The broker
+# connects by pathname. The hardware worker only receives the accepted fd 3.
+type_transition init_t var_run_t:dir isg_compute_runtime_t "isg-compute";
+type_transition init_t isg_compute_runtime_t:sock_file isg_compute_socket_t "worker.sock";
+allow init_t isg_compute_socket_t:sock_file { create getattr setattr unlink write };
+allow isgd_t isg_compute_runtime_t:dir { getattr search };
+allow isgd_t isg_compute_socket_t:sock_file { getattr write };
+type_transition init_t isg_compute_exec_t:process isg_compute_t;
+# systemd may create its listening socket with the service's process SID.
+allow init_t isg_compute_t:unix_stream_socket { accept bind create getattr getopt ioctl listen read setopt shutdown write };
+allow isgd_t isg_compute_t:unix_stream_socket connectto;
+allow isg_compute_t { self init_t }:unix_stream_socket { getattr getopt ioctl read setopt shutdown write };
+
+# The system bus checks status/stop using the vendor template's file label.
+# isgd authenticates SCM_CREDENTIALS, MainPID, instance name and pinned cgroup
+# before using the unit reference or signalling the retained pidfd.
+allow isgd_t isg_compute_unit_t:service { status stop };
+allow isgd_t isg_compute_t:dir search;
+allow isgd_t isg_compute_t:file { getattr open read };
+allow isgd_t cgroup_t:dir { getattr open read search };
+allow isgd_t cgroup_t:file { getattr open read };
+# Reopen cgroup.procs/events relative to the held directory via /proc/self/fd.
+allow isgd_t self:dir search;
+allow isgd_t self:lnk_file { getattr read };
+allow isgd_t self:capability kill;
+allow isgd_t isg_compute_t:process sigkill;
+
+# Executing this same fixed binary from the broker selects the simulator
+# domain, including under NoNewPrivileges. Its protocol uses inherited pipes.
+type_transition isgd_t isg_compute_exec_t:process isg_compute_sim_t;
+allow isgd_t isg_compute_exec_t:file { execute getattr map open read };
+allow isgd_t isg_compute_sim_t:process { transition sigkill };
+allow isgd_t isg_compute_sim_t:process2 nnp_transition;
+allow isg_compute_sim_t isgd_t:process sigchld;
+allow isgd_t self:fifo_file { create getattr ioctl open read write };
+allow isg_compute_sim_t isgd_t:fd use;
+allow isg_compute_sim_t isgd_t:fifo_file { getattr ioctl read write };
+allow isg_compute_domain isg_compute_exec_t:file { entrypoint execute getattr map open read };
+allow isg_compute_domain self:process { fork getattr getsched sigchld };
+
+# The Vulkan loader enumerates the distribution's ICD manifests. The worker
+# resolves its render node's PCI identity via sysfs and reads udev metadata.
+allow isg_compute_t { root_t var_run_t tmpfs_t }:dir { getattr search };
+allow isg_compute_t { device_t etc_t usr_t lib_t sysfs_t udev_var_run_t }:dir { getattr open read search };
+allow isg_compute_t { etc_t usr_t sysfs_t udev_var_run_t }:file { getattr open read };
+allow isg_compute_t { usr_t sysfs_t udev_var_run_t }:lnk_file { getattr read };
+# EL labels primary and render DRM nodes dri_device_t. The vendor template's
+# PrivateDevices, renderD128..191 bind mounts and matching literal DeviceAllow
+# entries restrict the actual nodes; the renderer uses the DRM ioctl family.
+allow isg_compute_t dri_device_t:chr_file { getattr ioctl map open read write };
+allowxperm isg_compute_t dri_device_t:chr_file ioctl { 0x6400-0x64ff };
 
 optional {
     require { type machineid_t; }

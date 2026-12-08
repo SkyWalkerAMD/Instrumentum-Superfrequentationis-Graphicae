@@ -1,6 +1,6 @@
 # Linux 发布与验收
 
-以下命令从源码根目录运行，输出目录放在源码树外。四个发布程序 `isgd`、`isgctl`、`isg-sim`、`isg-gui` 在原生 Rocky Linux 8 x86_64 中各构建两次。CI 使用官方 Rust 1.100.1 GNU 工具链，在 Ubuntu runner 上获取工具链和锁定的 crate，再由 Rocky 8 的 glibc 和 GCC 完成编译、链接与装载。
+以下命令从源码根目录运行，输出目录放在源码树外。五个发布程序 `isgd`、`isgctl`、`isg-sim`、`isg-gui`、`isg-compute-worker` 在原生 Rocky Linux 8 x86_64 中各构建两次。CI 使用官方 Rust 1.100.1 GNU 工具链，在 Ubuntu runner 上获取工具链和锁定的 crate，再由 Rocky 8 的 glibc 和 GCC 完成编译、链接与装载。
 
 ```sh
 # Rocky 8，配置 GNU Rust 工具链并启用 powertools，以获取桌面开发包。
@@ -26,17 +26,17 @@ printf '\n[patch.crates-io]\nwayland-protocols-plasma = { path = "%s/plasma" }\n
 CARGO_TARGET_DIR="$work/target" cargo --config "$work/vendor.toml" build --offline --release -p isg-gui
 ```
 
-首次构建使用新目录或空目录。双构建门禁冻结一份源码，在两个独立绝对路径展开，各自使用全新的 Cargo 目标目录和临时目录。脚本对两份发布件分别校验 ABI 和校验和，逐件比较四个 ELF 的 SHA-256 和全部字节。成功后，输出目录中保留一份发布件，旁边的 `.reproducible.sha256` 文件仅记录四个 ELF，可用于比较 main 和 tag。构建固定使用 `SOURCE_DATE_EPOCH=1796601600`，GNU ld 按内容生成 SHA-1 build ID。Rust 编译器包装器会将源码、注册表、每个外部 crate、目标及临时目录映射到固定前缀，包含 GUI 的 EGL 和 GLX 生成绑定。[0.2 差异定位](../docs/V03-SCANNER-PLUGINS-SPEC.md)
+首次构建使用新目录或空目录。双构建门禁冻结一份源码，在两个独立绝对路径展开，各自使用全新的 Cargo 目标目录和临时目录。脚本对两份发布件分别校验 ABI 和校验和，逐件比较五个 ELF 的 SHA-256 和全部字节。成功后，输出目录中保留一份发布件，旁边的 `.reproducible.sha256` 文件仅记录五个 ELF，可用于比较 main 和 tag。构建固定使用 `SOURCE_DATE_EPOCH=1796601600`，GNU ld 按内容生成 SHA-1 build ID。Rust 编译器包装器会将源码、注册表、每个外部 crate、目标及临时目录映射到固定前缀，包含 GUI 的 EGL 和 GLX 生成绑定。[0.2 差异定位](../docs/V03-SCANNER-PLUGINS-SPEC.md)
 
-单次调试构建仍可执行 `bash scripts/build-release.sh OUTPUT_DIRECTORY`。`CARGO_TARGET_DIR` 指向源码树外的缓存根目录，实际的目标目录由编译方案和 Rust 输入的两份摘要决定。两种构建均使用 `--locked --offline`。`CARGO_HOME` 可以指向已完成 `cargo fetch` 的缓存或含本地 vendor 配置的目录。
+单次发布构建可执行 `bash scripts/build-release.sh OUTPUT_DIRECTORY`。`CARGO_TARGET_DIR` 指向源码树外的缓存根目录，实际的目标目录由编译方案和 Rust 输入的两份摘要决定。两种入口均使用 Cargo 的 `--release --locked --offline`，目标为 `x86_64-unknown-linux-gnu`。Rust 使用 `-Ctarget-cpu=x86-64-v2`，EL8 GCC 使用 `-march=x86-64 -mtune=generic`。五个 ELF 均由 `/lib64/ld-linux-x86-64.so.2` 装载。`CARGO_HOME` 可以指向已完成 `cargo fetch` 的缓存或含本地 vendor 配置的目录。
 
-`BUILD-INFO` 格式 2 记录系统、工具链、编译参数、固定的源码时间以及 `cargo_lock_sha256`、`rust_inputs_sha256`、`release_recipe_sha256`。`SHA256SUMS` 覆盖该记录及四个 ELF。运行 `python3 -B scripts/rust_inputs.py --release-recipe .` 可复算 Cargo 配置、构建脚本及编译器包装器的摘要。在源码根目录运行 `python3 -B scripts/rust_inputs.py .` 可独立复算 Rust 输入摘要。输入包括根目录的 Cargo.toml、Cargo.lock 和 crates 下的全部普通文件，遇到符号链接、硬链接或特殊文件则失败。摘要以 ASCII `ISG-RUST-INPUTS-v1` 和一个零字节开头，再按 UTF-8 相对路径的字节排序，逐文件写入四字节大端路径长度、路径字节和文件内容的 32 字节 SHA-256，最后对整体取 SHA-256。
+`BUILD-INFO` 格式 2 记录系统、工具链、编译参数、固定的源码时间以及 `cargo_lock_sha256`、`rust_inputs_sha256`、`release_recipe_sha256`。`SHA256SUMS` 覆盖该记录及五个 ELF。运行 `python3 -B scripts/rust_inputs.py --release-recipe .` 可复算 Cargo 配置、构建脚本及编译器包装器的摘要。在源码根目录运行 `python3 -B scripts/rust_inputs.py .` 可独立复算 Rust 输入摘要。输入包括根目录的 Cargo.toml、Cargo.lock 和 crates 下的全部普通文件，遇到符号链接、硬链接或特殊文件则失败。摘要以 ASCII `ISG-RUST-INPUTS-v1` 和一个零字节开头，再按 UTF-8 相对路径的字节排序，逐文件写入四字节大端路径长度、路径字节和文件内容的 32 字节 SHA-256，最后对整体取 SHA-256。
 
 构建在 Cargo 编译前后两次核对输入摘要。`check-elf.sh` 在源码树中会复算摘要，RPM 打包内部只有发布件的暂存目录会校验记录格式和发布件校验和。摘要提供可复核的源码关联，确认发布者身份需独立验证签名。
 
-门禁按数值比较每个 ELF 导入的 GLIBC 符号，上限为 2.28，同时检查加载器、直接依赖、GNU ISA needed/used 位和构建参数。无头程序的 DT_NEEDED 仅允许 glibc、加载器和 libgcc；GUI 另有 X11、Wayland、XKB 和 OpenGL 的 SONAME 清单。缺少 ISA 属性的程序会在日志中标注。`test-elf-rejections.py` 在真实发布件的副本中分别注入校验和错误、过高的 GUI GLIBC、无头图形依赖、模拟器 v3 属性、错误编译参数和错误源码摘要，逐项检查门禁能否拒绝。
+门禁按数值比较每个 ELF 导入的 GLIBC 符号，上限为 2.28，同时检查加载器、直接依赖、GNU ISA needed/used 位和构建参数。四个无头程序的 DT_NEEDED 限于 glibc、加载器和 libgcc。GUI 另有 X11、Wayland、XKB 和 OpenGL 的 SONAME 清单。缺少 ISA 属性的程序会在日志中标注。`test-elf-rejections.py` 在真实发布件的副本中分别制造工作进程缺失、校验和错误、过高的 GUI GLIBC、无头图形依赖、模拟器 v3 属性、错误编译参数和错误源码摘要，逐项检查门禁能否拒绝。
 
-Nehalem-v1 完整虚拟机先核对每颗在线 CPU 的 v2 指令特性，再在原有云镜像的运行库上执行三个无头程序的完整模拟端到端测试。随后安装签名的桌面运行库，由普通监控账户在 Xvfb 和 Mesa llvmpipe 上渲染 24 帧，核对 GUI 上报的 GL renderer、像素尺寸、权限以及模拟 GPU 的 BDF 与 UUID。[QEMU CPU 与 ABI 对照](https://www.qemu.org/docs/master/system/qemu-cpu-models.html)
+Nehalem-v1 完整虚拟机先核对每颗在线 CPU 的 v2 指令特性，在云镜像的原有运行库上检查四个无头 ELF 的装载，再运行模拟端到端测试。随后安装签名的桌面运行库，由普通监控账户在 Xvfb 和 Mesa llvmpipe 上渲染 24 帧，核对 GUI 上报的 GL renderer、像素尺寸、权限以及模拟 GPU 的 BDF 与 UUID。[QEMU CPU 与 ABI 对照](https://www.qemu.org/docs/master/system/qemu-cpu-models.html)
 
 ```sh
 # 已启动的 Rocky 8 v2 虚拟机。
@@ -65,9 +65,48 @@ bash packaging/deb/build.sh /tmp/isg-release /tmp/isg-deb
 bash packaging/rpm/build.sh /tmp/isg-release /tmp/isg-rpm
 ```
 
-两个入口均输出 `isg` 与 `isg-gui`，第三个参数可指定上游版本，默认读取 Cargo.toml。`isg` 包含原有三个无头程序、服务、udev 规则与各发行版适用的策略。初装创建 isg-admin 系统组，服务由管理员按需启用。`/usr/share/isg/sim.conf` 可配合 isg-sim.service 启动独立虚拟设备。保留文档的系统还可从 `/usr/share/doc/isg/sim.conf` 读取相同模板。`isg-gui` 精确依赖同版核心，包含普通用户桌面程序、Desktop Entry、SVG 图标及 AppStream 元数据。各包附带对应的第三方授权说明。卸包保留持久状态和授权组。
+两个入口均输出 `isg` 与 `isg-gui`，第三个参数可指定上游版本，默认读取 Cargo.toml。`isg` 安装 `/usr/sbin/isgd`、`/usr/bin/isgctl`、`/usr/bin/isg-sim` 和 `/usr/libexec/isg/isg-compute-worker`，并提供 systemd 单元、udev 规则与各发行版适用的策略。公共控制套接字是 `/run/isg/isgd.sock`。`isg-compute.socket` 在 `/run/isg-compute/worker.sock` 接受私有连接，每个连接激活一个 `isg-compute@.service`。初装创建 `isg-admin` 系统组和 `isg-compute` 专用系统账户，服务由管理员按需启用。`/usr/share/isg/sim.conf` 可配合 isg-sim.service 启动独立虚拟设备。保留文档的系统还可从 `/usr/share/doc/isg/sim.conf` 读取相同模板。`isg-gui` 精确依赖同版核心，包含普通用户桌面程序 `/usr/bin/isg-gui`、Desktop Entry、SVG 图标及 AppStream 元数据。各包附带对应的第三方授权说明。卸包保留持久状态和授权组。
 
 `git ls-files -z | python3 scripts/source-archive.py /tmp/isg-src.tar.gz` 按固定顺序、权限和零时间戳生成源码包。所有 `.sh`、DEB 维护脚本及含有效解释器 shebang 的文件使用 0755，其余文件使用 0644。文件清单包含项目缓存、临时测试目录或虚拟机镜像时，脚本会中止。
+
+## v0.4 四目标离线演练
+
+将同一份 v0.4.0 发布目录、候选核心包与桌面包、正式 v0.3.0 的 `SHA256SUMS` 与对应旧包放在工程盘。Rocky Linux 8、9、10 共用 EL8 x86_64 RPM 对。Ubuntu 24.04 使用 Noble amd64 DEB 对。候选 DEB 支持 `packaging/deb/build.sh` 的 `_amd64.deb` 文件名和发行时的 `_ubuntu24.04_amd64.deb` 文件名，每个输入目录只放一种命名的成对文件。
+
+```sh
+# 从源码根目录打印四台来宾各自的命令，无需启动来宾或准备文件。
+python3 -B scripts/rehearse-v04.py --plan
+
+# 在暂存机只读核对四个目标，可用 --target 只检查一个目标所需的文件。
+python3 -B scripts/rehearse-v04.py --preflight \
+    --release-dir /staging/v0.4.0/bundle --rpm-dir /staging/v0.4.0/rpm \
+    --deb-dir /staging/v0.4.0/deb --baseline-dir /staging/v0.3.0
+```
+
+预检先核对正式清单自身的 SHA-256 `90c79c03d5a743181828b6ae36e4e97e34bf2ac6b40a7dc5972a962035d057c0`，再逐个复算所选旧核心包、旧 GUI 包。它验证当前清单中五个 x86-64 ELF 与 `BUILD-INFO` 的全部字节，并打印候选包的文件摘要。[预演脚本](rehearse-v04.py)
+
+原生执行需要已装齐依赖的全新 x86_64 虚拟机，PID 1 为 systemd。Rocky 还需 SELinux Enforcing、正在运行的 auditd、内核审计以及 `rpm2cpio`、`cpio`。Ubuntu 需 `dpkg-deb` 和 GNU tar。将输入及对应源码放入每台虚拟机，在该机运行其发行版对应的一行。示例采用 `--plan` 列出的 `/staging` 布局，`--work-dir` 是存放日志及审计证据的现有目录。
+
+```sh
+# 每条命令分别在匹配的可丢弃来宾内执行。
+sudo python3 -B scripts/rehearse-v04.py --run --target rocky8 --work-dir /var/tmp
+sudo python3 -B scripts/rehearse-v04.py --run --target rocky9 --work-dir /var/tmp
+sudo python3 -B scripts/rehearse-v04.py --run --target rocky10 --work-dir /var/tmp
+sudo python3 -B scripts/rehearse-v04.py --run --target ubuntu24.04 --work-dir /var/tmp
+```
+
+每次执行将发布件复制到 root 创建的独立临时目录，重新校验并运行 `check-elf.sh`。`check-package-split.py` 检查候选包的依赖与文件归属，脚本逐个比对包内五个 ELF 与发布清单。从已验证的旧核心包只提取 `usr/bin/isgctl`，核对其摘要，再显式设置 `ISG_BINDIR` 和 `ISG_V03_CTL` 独立运行 `tests/v04_e2e.py`。之后调用 `ISG_PACKAGE_OFFLINE=1` 的 `scripts/test-package.sh`，Rocky 使用 `--enforcing`，Ubuntu 使用 `--systemd`，完成 0.3.0 → 0.4.0 → 0.3.0 及服务卸载检查。日志分为 `v04-e2e.log` 和 `package-roundtrip.log`，Rocky 另存原始审计记录。[打包和安装态检查](../docs/V04-PACKAGING.md)
+
+可另外以普通账户在装有 CPU Vulkan ICD 的原生 Linux 上验证实际提交和读回。设 `ISG_BINDIR` 为已校验的五个发布程序所在目录，按平台选择以下一条命令。Rocky 8.10 的两个 Mesa 变量只传给本次软件验证进程。结果记录为软件 Vulkan 验证。[计算工作进程](../docs/V04-COMPUTE-WORKER.md)
+
+```sh
+# 常规 CPU Vulkan ICD
+"$ISG_BINDIR/isg-compute-worker" --self-check-vulkan-software
+
+# Rocky Linux 8.10 的发行版 Mesa lavapipe
+RH_SW_VULKAN=1 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+    "$ISG_BINDIR/isg-compute-worker" --self-check-vulkan-software
+```
 
 ## 验证已安装的包
 
@@ -75,31 +114,31 @@ bash packaging/rpm/build.sh /tmp/isg-release /tmp/isg-rpm
 
 ```sh
 # 完整 Ubuntu VM，PID 1 为 systemd，安装 dbus-daemon、python3-dbus、python3-gi、util-linux。
-sudo bash scripts/test-package.sh deb /tmp/isg-release /tmp/isg-deb/isg_*.deb /tmp/isg-deb/isg-gui_*.deb \
-    --upgrade-from /tmp/previous/isg_0.2.0-1_ubuntu24.04_amd64.deb \
-    --upgrade-from-gui /tmp/previous/isg-gui_0.2.0-1_ubuntu24.04_amd64.deb --systemd
+sudo env ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh deb /tmp/isg-release /tmp/isg-deb/isg_0.4.0-1_amd64.deb /tmp/isg-deb/isg-gui_0.4.0-1_amd64.deb \
+    --upgrade-from /tmp/previous/isg_0.3.0-1_ubuntu24.04_amd64.deb \
+    --upgrade-from-gui /tmp/previous/isg-gui_0.3.0-1_ubuntu24.04_amd64.deb --systemd
 
-# Rocky 容器用户态
-bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.*.rpm /tmp/isg-rpm/isg-gui-*.rpm \
-    --upgrade-from /tmp/previous/isg-0.2.0-1.el8.x86_64.rpm \
-    --upgrade-from-gui /tmp/previous/isg-gui-0.2.0-1.el8.x86_64.rpm
+# 已装齐依赖的 Rocky 容器用户态。
+ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.4.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.4.0-1.el8.x86_64.rpm \
+    --upgrade-from /tmp/previous/isg-0.3.0-1.el8.x86_64.rpm \
+    --upgrade-from-gui /tmp/previous/isg-gui-0.3.0-1.el8.x86_64.rpm
 
 # UBI 8 / 9 / 10，从本版的公开仓获取依赖，再离线安装并验收 RPM。
-bash scripts/test-ubi.sh /tmp/isg-release /tmp/isg-rpm/isg-0.*.rpm /tmp/isg-rpm/isg-gui-*.rpm \
-    --upgrade-from /tmp/previous/isg-0.2.0-1.el8.x86_64.rpm \
-    --upgrade-from-gui /tmp/previous/isg-gui-0.2.0-1.el8.x86_64.rpm
+bash scripts/test-ubi.sh /tmp/isg-release /tmp/isg-rpm/isg-0.4.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.4.0-1.el8.x86_64.rpm \
+    --upgrade-from /tmp/previous/isg-0.3.0-1.el8.x86_64.rpm \
+    --upgrade-from-gui /tmp/previous/isg-gui-0.3.0-1.el8.x86_64.rpm
 
 # 已注册、SELinux Enforcing 的完整 RHEL VM，PID 1 为 systemd。
-sudo bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.*.rpm /tmp/isg-rpm/isg-gui-*.rpm \
-    --upgrade-from /tmp/previous/isg-0.2.0-1.el8.x86_64.rpm \
-    --upgrade-from-gui /tmp/previous/isg-gui-0.2.0-1.el8.x86_64.rpm --enforcing
+sudo env ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.4.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.4.0-1.el8.x86_64.rpm \
+    --upgrade-from /tmp/previous/isg-0.3.0-1.el8.x86_64.rpm \
+    --upgrade-from-gui /tmp/previous/isg-gui-0.3.0-1.el8.x86_64.rpm --enforcing
 ```
 
-升级输入取自已核验 SHA256SUMS 的 0.2.0 正式发行件。测试用旧程序在模拟设备上保存配置并选择启动槽位，以原生包管理器同时升级已装的核心和 GUI，再核对持久状态、管理员配置的内容和权限、授权组 GID 以及新程序的读回结果。启用 systemd 验收时，升级期间保持模拟后端的 drop-in 和两个活动服务，核验新进程正在运行已安装的 ELF。脚本随后独立安装和移除 GUI，降级到原来的正式包对并重开配置，最后验证卸载、核心重新安装和再次卸载。EL Enforcing 还核对已加载策略对被动 HID、提供者套接字和输入文件的访问决定。
+升级输入取自已核验 `SHA256SUMS` 的 0.3.0 正式核心包与桌面包。测试用旧程序在模拟设备上保存配置并选择启动槽位，以原生包管理器同时升级已装的核心和 GUI，再核对持久状态、管理员配置的内容和权限、授权组 GID 以及新程序的读回结果。启用 systemd 验收时，升级期间保持模拟后端的 drop-in 和两个活动服务，核验新进程正在运行已安装的 ELF。脚本随后独立安装和移除 GUI，降级到原来的正式包对并重开配置，核对旧提供者入口的字节以及工作进程与私有套接字的清理，最后验证卸载、核心重新安装和再次卸载。EL Enforcing 还核对已加载策略对被动 HID、提供者套接字和输入文件的访问决定。
 
-完整 systemd 主机还会实际启动手册中的回放提供者，检查包内受限入口的进程身份、握手、16 项已轮询的遥测源，以及合成数据的 `stale` 标记。每个整机测试独占本机的软件包数据库、测试账户和服务配置。[安装态提供者检查](test-installed-provider.sh)
+完整 systemd 主机通过私有套接字实际激活计算工作进程，核对内核对端凭据、沙箱属性和断开连接后的进程退出。随后启动手册中的回放提供者，检查包内受限入口的进程身份、握手、16 项已轮询的遥测源，以及合成数据的 `stale` 标记。每个整机测试独占本机的软件包数据库、测试账户和服务配置。[安装态计算检查](test-installed-compute.py) · [安装态提供者检查](test-installed-provider.sh)
 
-Enforcing 验收覆盖基线安装至最终卸载，要求内核审计启用、起止丢失计数均为零。默认要求原始 AVC 与 USER_AVC 均为零。Rocky 8 事务窗口仅接受发行版系统 D-Bus 进程发出的精确 policyload 通知。逐条记录将原文、UTC、序号与已成功的具名事务、内核策略加载和实际加载进程关联。0.2 兼容模块撤销后，验收另行记录 0.3 控制器重启，再从已在线的模拟设备和插件读取至少 15 秒。独立稳态窗口要求原始 AVC、USER_AVC、策略重载和丢失计数均为零。脚本打印证据目录，可用 `ISG_PACKAGE_AUDIT_DIR` 指定其上级目录。目录包含按时间抓取的完整原始事件、边界标记和实时策略状态。[生命周期审计](test-package-audit.py)
+Enforcing 验收覆盖基线安装至最终卸载，要求内核审计启用、起止丢失计数均为零。默认要求原始 AVC 与 USER_AVC 均为零。Rocky 8 事务窗口仅接受发行版系统 D-Bus 进程发出的精确 policyload 通知。逐条记录将原文、UTC、序号与已成功的具名事务、内核策略加载和实际加载进程关联。另行记录候选 0.4 控制器重启，再从已在线的模拟设备和插件读取至少 15 秒。历史 0.2.0 基线在此步骤前还会撤销临时 NSS 兼容模块。独立稳态窗口要求原始 AVC、USER_AVC、策略重载和丢失计数均为零。脚本打印证据目录，可用 `ISG_PACKAGE_AUDIT_DIR` 指定其上级目录。目录包含按时间抓取的完整原始事件、边界标记和实时策略状态。[生命周期审计](test-package-audit.py)
 
 Rocky 8 每次装卸还记录 SELinux 状态页和内核访问判定中的策略代次。冷启动状态页可以显示 0，此时第一次事务要求实测代次从 1 增至 2。完整原始区间内，每笔事务必须各有一条成功的内核加载、同一序号的成功写入系统调用，以及一条可归属的 D-Bus 通知。`lifecycle.json` 的 `missing_notice_seqnos` 列出缺少的通知，任何缺失都会使验收失败。[Linux 4.18 SELinux 状态页实现](https://github.com/torvalds/linux/blob/v4.18/security/selinux/ss/status.c#L47-L62)
 

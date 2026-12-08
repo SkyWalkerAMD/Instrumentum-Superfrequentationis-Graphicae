@@ -1,6 +1,47 @@
 #!/bin/sh
 set -eu
 
-if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-    deb-systemd-invoke stop isgd.service isg-sim.service
+case "$1" in
+    remove) ;;
+    # dpkg calls the outgoing package's prerm with the incoming version, even
+    # on downgrade. Later hooks may already have lost the socket and template.
+    upgrade) dpkg --compare-versions "$2" lt '0.4.0~' || exit 0 ;;
+    *) exit 0 ;;
+esac
+
+stop_unit() {
+    state=$(systemctl --system is-active "$1") || :
+    case "$state" in inactive|failed|unknown) return 0 ;; esac
+    deb-systemd-invoke stop "$1"
+    # A policy-rc.d refusal returns success. Report any unit that still needs
+    # the executable or accepted workers it is about to lose.
+    state=$(systemctl --system is-active "$1") || :
+    case "$state" in inactive|failed|unknown) ;;
+        *) echo "isg: cannot remove $1 while its state is '$state'" >&2; exit 1 ;;
+    esac
+}
+
+if [ -d /run/systemd/system ]; then
+    # BindsTo/After in the worker template stops instances before their socket.
+    stop_unit isg-compute.socket
+    # An independently stopping instance can outlive an already inactive socket.
+    if ! timeout -k 1s 15s sh -ec '
+        while :; do
+            workers=$(systemctl --system list-units --type=service \
+                --state=activating,active,reloading,deactivating --plain --no-legend \
+                --no-pager "isg-compute@*.service")
+            [ -n "$workers" ] || exit 0
+            sleep 1
+        done'; then
+        echo 'isg: cannot confirm that all private compute workers have stopped' >&2
+        exit 1
+    fi
+    if [ "$1" = remove ]; then
+        stop_unit isgd.service
+        stop_unit isg-sim.service
+    fi
+fi
+# systemd removes the socket file. Leave any administrator-owned contents.
+if [ -d /run/isg-compute ] && [ ! -L /run/isg-compute ]; then
+    rmdir --ignore-fail-on-non-empty -- /run/isg-compute
 fi

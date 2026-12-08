@@ -58,7 +58,8 @@ if [[ $rust_inputs != "$after_build" || $recipe != "$after_recipe" ]]; then
     exit 1
 fi
 
-for binary in isgd isgctl isg-sim isg-gui; do
+binaries=(isgd isgctl isg-sim isg-gui isg-compute-worker)
+for binary in "${binaries[@]}"; do
     install -m 0755 -- "$build/$target/release/$binary" "$stage/$binary"
     # Resolve the full initial dependency closure with the oldest target loader.
     env -i LC_ALL=C /lib64/ld-linux-x86-64.so.2 --list "$stage/$binary"
@@ -71,7 +72,7 @@ done
     printf 'rust_inputs_sha256=%s\n' "$rust_inputs"
     printf 'source_date_epoch=1796601600\nrelease_recipe_sha256=%s\n' "$recipe"
 } > "$stage/BUILD-INFO"
-(cd -- "$stage" && sha256sum isgd isgctl isg-sim isg-gui BUILD-INFO > SHA256SUMS)
+(cd -- "$stage" && sha256sum "${binaries[@]}" BUILD-INFO > SHA256SUMS)
 bash "$root/scripts/check-elf.sh" "$stage"
 if [[ -f $out/SHA256SUMS ]] && cmp -s -- "$stage/SHA256SUMS" "$out/SHA256SUMS"; then
     bash "$root/scripts/check-elf.sh" "$out"

@@ -1,0 +1,12 @@
+[Unit]
+Description=ISG private GPU compute socket
+PartOf=isgd.service
+
+[Socket]
+ListenStream=/run/isg-compute/worker.sock
+Accept=yes
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes

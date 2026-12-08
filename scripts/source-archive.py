@@ -8,6 +8,9 @@ import sys
 import tarfile
 import tempfile
 
+PRIVATE_DIRS = {".tmp-codex", ".tmp-isg-qa", ".git", "target", "__pycache__", "rea-db", "unpacked"}
+EXCLUDED_EXTENSIONS = {".7z", ".zip", ".exe", ".dll", ".sys", ".qcow2", ".vhdx", ".img", ".pyc"}
+
 
 def main():
     if len(sys.argv) != 2:
@@ -30,9 +33,9 @@ def main():
                 if (relative.is_absolute() or relative.as_posix() != name or "\\" in name
                         or ":" in name or ".." in relative.parts):
                     raise ValueError(f"Invalid archive path: {name}")
-                private = {".tmp-codex", ".tmp-isg-qa", ".git", "target", "__pycache__"}
-                if private.intersection(relative.parts) or relative.suffix.lower() in {".qcow2", ".vhdx", ".img", ".pyc"}:
-                    raise ValueError(f"Cache, local image or temporary file in source manifest: {name}")
+                if (PRIVATE_DIRS.intersection(part.casefold() for part in relative.parts)
+                        or relative.suffix.casefold() in EXCLUDED_EXTENSIONS):
+                    raise ValueError(f"Private input or temporary file in source manifest: {name}")
                 source = root.joinpath(*relative.parts)
                 if source.resolve() != source or not source.is_file():
                     raise ValueError(f"Expected a regular source file: {name}")

@@ -26,15 +26,16 @@ NOTICE = re.compile(
     r"exe=\"/usr/bin/dbus-daemon\" sauid=([0-9]+) hostname=\? addr=\? terminal=\?'"
 )
 ENRICHMENT = 'UID="dbus" AUID="unset" SAUID="dbus"'
-UPGRADE = ("compat-before-baseline", "baseline-install", "candidate-upgrade", "compat-after-upgrade",
-           "compat-before-rollback", "baseline-downgrade", "baseline-erase", "compat-after-rollback",
+UPGRADE = ("baseline-install", "candidate-upgrade", "baseline-downgrade", "baseline-erase",
            "candidate-fresh-install", "candidate-erase")
+UPGRADE_V02 = ("compat-before-baseline", "baseline-install", "candidate-upgrade", "compat-after-upgrade",
+               "compat-before-rollback", "baseline-downgrade", "baseline-erase", "compat-after-rollback",
+               "candidate-fresh-install", "candidate-erase")
 FRESH = ("candidate-install", "candidate-erase")
 RPM_TRANSACTIONS = {
-    "baseline-install": ("install", "0.2.0"), "candidate-upgrade": ("update", "0.3.0"),
-    "baseline-downgrade": ("update", "0.2.0"), "baseline-erase": ("remove", "0.2.0"),
-    "candidate-fresh-install": ("install", "0.3.0"), "candidate-install": ("install", "0.3.0"),
-    "candidate-erase": ("remove", "0.3.0"),
+    "baseline-install": "install", "candidate-upgrade": "update",
+    "baseline-downgrade": "update", "baseline-erase": "remove",
+    "candidate-fresh-install": "install", "candidate-install": "install", "candidate-erase": "remove",
 }
 Event = collections.namedtuple("Event", "node kind timestamp serial body extra raw")
 RUNTIME_WINDOWS = ("managed", "restart", "steady", "held")
@@ -162,10 +163,17 @@ def prove_load(load, syscalls):
     return proof[0]
 
 
-def rpm_transaction(operation, updates, actor):
+def transaction_version(operation, plan):
+    if operation.startswith("baseline-"):
+        return "0.2.0" if plan == UPGRADE_V02 else "0.3.0"
+    return "0.4.0"
+
+
+def rpm_transaction(operation, updates, actor, plan):
     if operation not in RPM_TRANSACTIONS:
         return None
-    action, version = RPM_TRANSACTIONS[operation]
+    action = RPM_TRANSACTIONS[operation]
+    version = transaction_version(operation, plan)
     matching = []
     for update in updates:
         origin = fields(update.body)
@@ -195,7 +203,9 @@ def rocky_notices(selected, tag, identity, errors, transactions):
             raise ValueError("duplicate transaction marker " + name)
         boundaries[operation, edge] = (e, int(page), int(decision) if decision is not None else None)
         order.append((operation, edge))
-    plan = UPGRADE if ("baseline-install", "begin") in order else FRESH
+    plan = FRESH
+    if ("baseline-install", "begin") in order:
+        plan = UPGRADE_V02 if ("compat-before-baseline", "begin") in order else UPGRADE
     if order != [(op, edge) for op in plan for edge in ("begin", "commit")]:
         raise ValueError("incomplete or unexpected package/policy transaction order: {!r}".format(order))
     if len({decision is None for _, _, decision in boundaries.values()}) != 1:
@@ -224,7 +234,7 @@ def rocky_notices(selected, tag, identity, errors, transactions):
         if any(actor.get(k) != loader.get(k) or actor.get(k) != completed.get(k) for k in ("auid", "ses")):
             raise ValueError("kernel policy loader does not belong to the authorized session for " + op)
         rpm = rpm_transaction(op, [e for e in selected if e.kind == "SOFTWARE_UPDATE" and
-                                   first.serial < e.serial < last.serial], actor)
+                                   first.serial < e.serial < last.serial], actor, plan)
         observation = dict(transaction=op, transaction_begin=first.serial, transaction_commit=last.serial,
                            status_page_before=pre_page, status_page_after=post_page, decision_before=pre_decision,
                            decision_after=post_decision, expected_notice_seqno=post, load_serial=load.serial,
@@ -406,8 +416,8 @@ def verify_runtime(tag, directory, interval):
 
 
 def policy_state(directory):
-    if command("getenforce") != "Enforcing" or command("rpm", "-q", "--qf", "%{VERSION}", "isg") != "0.3.0":
-        raise ValueError("steady runtime requires the installed Enforcing v0.3.0 package")
+    if command("getenforce") != "Enforcing" or command("rpm", "-q", "--qf", "%{VERSION}", "isg") != "0.4.0":
+        raise ValueError("steady runtime requires the installed Enforcing v0.4.0 package")
     modules = [line.split() for line in command("semodule", "-s", "targeted", "-lfull").splitlines()]
     main = [row for row in modules if len(row) >= 2 and row[1] == "isg"]
     if (len(main) != 1 or main[0][0] != "200" or "disabled" in main[0] or
@@ -451,9 +461,10 @@ def runtime_inputs(tag, directory, rpm, release):
     package = command("rpm", "-qp", "--qf", fmt, rpm)
     if package != command("rpm", "-q", "--qf", fmt, "isg"):
         raise ValueError("runtime RPM differs from the installed core package")
-    executables = {name: digest(release / name) for name in ("isgd", "isgctl", "isg-sim", "isg-gui")}
+    executables = {name: digest(release / name) for name in ("isgd", "isgctl", "isg-sim", "isg-gui", "isg-compute-worker")}
     installed = {}
-    for path in ("/usr/sbin/isgd", "/usr/bin/isgctl", "/usr/bin/isg-sim", "/usr/libexec/isg/plugins/isgctl"):
+    for path in ("/usr/sbin/isgd", "/usr/bin/isgctl", "/usr/bin/isg-sim", "/usr/libexec/isg/plugins/isgctl",
+                 "/usr/libexec/isg/isg-compute-worker"):
         installed[path] = digest(path)
         if installed[path] != executables[Path(path).name] or command("rpm", "-qf", "--qf", fmt, path) != package:
             raise ValueError("installed payload differs from the release: " + path)

@@ -24,7 +24,7 @@ jobs:
       contents: read
 
   compare:
-    name: Compare the four release ELFs from main and the annotated tag
+    name: Compare the five release ELFs from main and the annotated tag
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -64,9 +64,9 @@ jobs:
             dir="$RUNNER_TEMP/$ref"
             tar -C "$dir" -xzf "$dir/isg-release.tar.gz" release release.reproducible.sha256
             bash scripts/check-elf.sh "$dir/release"
-            (cd "$dir/release" && sha256sum isgd isgctl isg-sim isg-gui | diff -u ../release.reproducible.sha256 -)
+            (cd "$dir/release" && sha256sum isgd isgctl isg-sim isg-gui isg-compute-worker | diff -u ../release.reproducible.sha256 -)
           done
-          for binary in isgd isgctl isg-sim isg-gui; do
+          for binary in isgd isgctl isg-sim isg-gui isg-compute-worker; do
             cmp -- "$RUNNER_TEMP/main/release/$binary" "$RUNNER_TEMP/tag/release/$binary"
           done
           cat "$RUNNER_TEMP/tag/release.reproducible.sha256"

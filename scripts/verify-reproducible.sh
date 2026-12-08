@@ -19,7 +19,7 @@ trap 'rm -rf -- "$work"' EXIT
 # this one snapshot, even if the working tree changes during compilation.
 tar -C "$root" --exclude=__pycache__ --exclude='*.pyc' -cf "$work/input.tar" \
     .cargo Cargo.toml Cargo.lock crates docs licenses packaging scripts tests LICENSE README.md
-names=(isgd isgctl isg-sim isg-gui)
+names=(isgd isgctl isg-sim isg-gui isg-compute-worker)
 for run in first second; do
     tree="$work/$run/source-$run"
     mkdir -p -- "$tree"
@@ -50,4 +50,4 @@ else
     mv -T -- "$work/first/release" "$out"
 fi
 mv -fT -- "$work/first/ELF.sha256" "$out.reproducible.sha256"
-printf 'Four byte-identical ELFs verified: %s\n' "$out.reproducible.sha256"
+printf 'Five byte-identical ELFs verified: %s\n' "$out.reproducible.sha256"

@@ -181,7 +181,7 @@ if __name__ == "__main__":
     try:
         release = Path(sys.argv[1])
         check_build(release)
-        for filename in ("isgd", "isgctl", "isg-sim", "isg-gui"):
+        for filename in ("isgd", "isgctl", "isg-sim", "isg-gui", "isg-compute-worker"):
             try:
                 check_binary(release / filename)
             except (ValueError, struct.error) as exc:

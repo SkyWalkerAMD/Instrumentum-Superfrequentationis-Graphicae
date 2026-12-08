@@ -1,5 +1,7 @@
 [Unit]
 Description=ISG GPU control and telemetry
+Wants=isg-compute.socket
+After=isg-compute.socket
 After=systemd-modules-load.service nvidia-persistenced.service dbus.socket
 
 [Service]
@@ -20,7 +22,8 @@ StateDirectoryMode=0700
 UMask=0077
 
 # NVIDIA's Linux resource manager checks capable(CAP_SYS_ADMIN) for admin calls.
-CapabilityBoundingSet=CAP_SYS_ADMIN
+# CAP_KILL allows deadline enforcement on the authenticated compute worker UID.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_KILL
 DevicePolicy=closed
 DeviceAllow=char-nvidia-frontend rw
 NoNewPrivileges=yes
@@ -38,6 +41,8 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# EL8's syscall groups can predate pidfds even when libseccomp knows them.
+SystemCallFilter=pidfd_open pidfd_send_signal
 SystemCallFilter=~@mount @module @raw-io @reboot @swap @debug
 SystemCallErrorNumber=ENOSYS
 

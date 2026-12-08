@@ -53,10 +53,12 @@ install -dm0755 -- "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/sbin" \
 install -m0755 -- "$bindir/isgd" "$stage/usr/sbin/"
 install -m0755 -- "$bindir/isgctl" "$bindir/isg-sim" "$stage/usr/bin/"
 install -Dm0755 -- "$bindir/isgctl" "$stage/usr/libexec/isg/plugins/isgctl"
-install -m0644 -- "$root/packaging/systemd/isgd.service" "$root/packaging/systemd/isg-sim.service" "$stage${unit%/*}/"
+install -Dm0755 -- "$bindir/isg-compute-worker" "$stage/usr/libexec/isg/isg-compute-worker"
+install -m0644 -- "$root"/packaging/systemd/{isgd.service,isg-sim.service,isg-compute.socket,isg-compute@.service} "$stage${unit%/*}/"
 install -m0644 -- "$root/packaging/udev/70-isg.rules" "$stage${rule%/*}/"
 install -Dm0644 -- "$root/packaging/systemd/sim.conf" "$stage/usr/share/isg/sim.conf"
 install -m0644 -- "$root/packaging/systemd/sim.conf" "$stage/usr/share/doc/isg/"
+install -Dm0644 -- "$root/docs/examples/sim-v04.sh" "$stage/usr/share/doc/isg/examples/sim-v04.sh"
 install_copyright "$stage/usr/share/doc/isg" "$root/licenses/CORE-NOTICES.txt"
 install -m0644 -- "$root/licenses/RUST-LIBRARY-NOTICES.txt" "$stage/usr/share/doc/isg/"
 install -m0755 -- "$root"/packaging/deb/{postinst,prerm,postrm} "$stage/DEBIAN/"
@@ -82,11 +84,12 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Maintainer: $maintainer
-Depends: libc6 (>= 2.28), libgcc-s1, adduser, init-system-helpers (>= 1.56), systemd, udev
+Depends: libc6 (>= 2.28), libgcc-s1, passwd, init-system-helpers (>= 1.56), systemd, udev
+Suggests: python3
 Installed-Size: $installed_size
 Description: ISG headless GPU control and telemetry
- Includes the ISG daemon, command-line client, independent simulator and
- confined read-only provider entrypoint for telemetry and passive HID input.
+ Includes the ISG daemon, command-line client, independent simulator,
+ private compute worker and confined read-only provider entrypoint.
 EOF
 # winit/glutin also load X11, Wayland, XKB and GL libraries with dlopen.
 installed_size=$(du -sk --exclude=DEBIAN -- "$gui" | cut -f1)

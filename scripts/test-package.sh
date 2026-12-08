@@ -17,6 +17,7 @@ shift 4
 mode=
 previous=
 previous_gui=
+baseline_version=
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --upgrade-from)
@@ -50,7 +51,9 @@ printf 'Package test on %s, %s, kernel %s, %s\n' "$PRETTY_NAME" "$(uname -m)" "$
 bash scripts/check-elf.sh "$bindir"
 python3 -B scripts/check-package-split.py "$kind" "$core" "$gui"
 provider_helper=/usr/libexec/isg/plugins/isgctl
-for file in /usr/sbin/isgd /usr/bin/isg-sim /usr/bin/isgctl /usr/bin/isg-gui "$provider_helper"; do
+worker=/usr/libexec/isg/isg-compute-worker
+compute_socket=/run/isg-compute/worker.sock
+for file in /usr/sbin/isgd /usr/bin/isg-sim /usr/bin/isgctl /usr/bin/isg-gui "$provider_helper" "$worker" "$compute_socket"; do
     [[ ! -e $file && ! -L $file ]] || fail "use a fresh test system, $file exists"
 done
 for dir in /var/lib/isg /var/lib/isg-sim; do
@@ -68,7 +71,7 @@ esac
 if [[ -n $mode ]]; then
     [[ $(cat /proc/1/comm) = systemd ]] || fail "systemd must be PID 1"
     for prefix in /etc/systemd/system /run/systemd/system; do
-        for name in isgd.service isg-sim.service; do
+        for name in isgd.service isg-sim.service isg-compute.socket isg-compute@.service; do
             [[ ! -e $prefix/$name && ! -e $prefix/$name.d ]] || fail "pre-existing service override for $name"
         done
     done
@@ -336,10 +339,14 @@ old_packages=()
 new_packages=("$core")
 if [[ -n $previous ]]; then
     if [[ $kind = deb ]]; then
-        [[ $(dpkg-deb -f "$previous" Package) = isg && $(dpkg-deb -f "$previous" Version) = 0.2.0-* ]] || fail "expected the 0.2.0 core DEB"
+        [[ $(dpkg-deb -f "$previous" Package) = isg ]] || fail "expected the previous isg core DEB"
+        baseline_version=$(dpkg-deb -f "$previous" Version)
+        baseline_version=${baseline_version%-*}
     else
-        [[ $(rpm -qp --qf '%{NAME} %{VERSION}' "$previous") = 'isg 0.2.0' ]] || fail "expected the 0.2.0 core RPM"
+        [[ $(rpm -qp --qf '%{NAME}' "$previous") = isg ]] || fail "expected the previous isg core RPM"
+        baseline_version=$(rpm -qp --qf '%{VERSION}' "$previous")
     fi
+    [[ $baseline_version = 0.3.0 || $baseline_version = 0.2.0 ]] || fail "unsupported baseline $baseline_version"
     old_packages+=("$previous")
     if [[ -n $previous_gui ]]; then
         python3 -B scripts/check-package-split.py "$kind" "$previous" "$previous_gui"
@@ -351,7 +358,7 @@ if [[ -n $previous ]]; then
             readelf --wide --file-header "$work/old-gui"
         fi
     fi
-    if [[ $mode = --enforcing ]]; then
+    if [[ $mode = --enforcing && $baseline_version = 0.2.0 ]]; then
         for entry in usr/share/isg/v02-nss.sh usr/share/selinux/packages/isg_v02_nss.pp; do
             rpm2cpio "$core" | cpio -i --quiet --to-stdout "./$entry" > "$work/${entry##*/}"
             [[ -s $work/${entry##*/} ]] || fail "missing compatibility payload $entry"
@@ -360,6 +367,7 @@ if [[ -n $previous ]]; then
     fi
     policy_transaction baseline-install install_pkg "${old_packages[@]}"
     verify_installed isg "$previous"
+    if [[ $baseline_version = 0.3.0 ]]; then sha256sum -- "$provider_helper" > "$work/previous-provider.sha256"; fi
     if [[ ${#old_packages[@]} = 2 ]]; then verify_installed isg-gui "$previous_gui"; fi
     if [[ ! -d /etc/isg ]]; then mkdir -m0755 -- /etc/isg; created_config_dir=1; fi
     config_state=$(mktemp -d /etc/isg/upgrade.XXXXXXXX)
@@ -415,6 +423,10 @@ if [[ -n $previous ]]; then
     state_checksums > "$work/retained.sha256"
 fi
 getent group isg-admin >/dev/null
+compute_uid=$(id -u isg-compute)
+compute_gid=$(getent group isg-compute | cut -d: -f3)
+[[ $compute_uid -gt 0 && $compute_gid -gt 0 && $(id -g isg-compute) = "$compute_gid" ]] || fail "invalid compute service identity"
+getent group render >/dev/null
 admin_gid=${admin_gid:-$(getent group isg-admin | cut -d: -f3)}
 for dir in /var/lib/isg /var/lib/isg-sim; do
     [[ $(stat -c '%a %U %G' "$dir") = "700 root root" ]]
@@ -429,21 +441,25 @@ done <<< "$paths")
 marker=$(mktemp /var/lib/isg/.package-test.XXXXXXXX)
 printf '%s\n' "${marker##*/}" > "$marker"
 sha256sum "$marker" > "$work/marker.sha256"
-for name in isgd isgctl isg-sim; do
+for name in isgd isgctl isg-sim isg-compute-worker; do
     file="/usr/bin/$name"
     if [[ $name = isgd ]]; then file=/usr/sbin/isgd; fi
+    if [[ $name = isg-compute-worker ]]; then file=$worker; fi
     grep -Fxq -- "$file" <<< "$paths"
     cmp -- "$bindir/$name" "$file"
     env -i LC_ALL=C /lib64/ld-linux-x86-64.so.2 --list "$file"
 done
+[[ $(stat -c '%a %U %G' "$worker") = '755 root root' && ! -L $worker ]]
 unit=$(awk '/^\/(usr\/)?lib\/systemd\/system\/isgd\.service$/' <<< "$paths")
 rule=$(awk '/^\/(usr\/)?lib\/udev\/rules\.d\/70-isg\.rules$/' <<< "$paths")
 sim_template=/usr/share/isg/sim.conf
 sim_doc=/usr/share/doc/isg/sim.conf
 grep -Fxq -- "$sim_template" <<< "$paths"
 [[ -f $unit && -f ${unit%/*}/isg-sim.service && -f $rule && -f $sim_template ]]
-cmp -- packaging/systemd/isgd.service "$unit"
-cmp -- packaging/systemd/isg-sim.service "${unit%/*}/isg-sim.service"
+for fragment in isgd.service isg-sim.service isg-compute.socket isg-compute@.service; do
+    grep -Fxq -- "${unit%/*}/$fragment" <<< "$paths"
+    cmp -- "packaging/systemd/$fragment" "${unit%/*}/$fragment"
+done
 cmp -- packaging/udev/70-isg.rules "$rule"
 cmp -- packaging/systemd/sim.conf "$sim_template"
 if [[ -e $sim_doc || -L $sim_doc ]]; then cmp -- "$sim_template" "$sim_doc"; fi
@@ -505,7 +521,8 @@ gui_roundtrip() {
         grep -Fxq "$file" <<< "$gui_paths"
         cmp -- "$file" "${source_of[$file]}"
     done
-    for file in /usr/sbin/isgd /usr/bin/isgctl /usr/bin/isg-sim "$provider_helper" "$unit" "$rule" "$sim_template"; do
+    for file in /usr/sbin/isgd /usr/bin/isgctl /usr/bin/isg-sim "$provider_helper" "$worker" "$unit" "$rule" "$sim_template" \
+            "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service"; do
         if grep -Fxq "$file" <<< "$gui_paths"; then fail "desktop package owns core file $file"; fi
     done
     [[ $(stat -c '%a %U %G' /usr/bin/isg-gui) = '755 root root' ]]
@@ -527,14 +544,26 @@ gui_roundtrip() {
     echo "Verified same-version desktop add/remove and independently installed core."
 }
 ISG_BINDIR="$work" bash tests/run-e2e.sh
+# Minimal images may exclude optional docs. Exercise the installed example
+# when present, using the same source example on a nodocs installation.
+demo=docs/examples/sim-v04.sh
+installed_demo=/usr/share/doc/isg/examples/sim-v04.sh
+if [[ -e $installed_demo || -L $installed_demo ]]; then
+    [[ -f $installed_demo && ! -L $installed_demo && $(stat -c '%a %U %G' "$installed_demo") = '644 root root' ]]
+    cmp -- "$demo" "$installed_demo"
+    demo=$installed_demo
+fi
+env -u ISG_BINDIR TMPDIR="$work" bash "$demo"
 if [[ -n $mode ]]; then
-    if systemctl is-active --quiet isgd.service || systemctl is-active --quiet isg-sim.service; then
-        fail "package started a controller or simulator at install"
+    if systemctl is-active --quiet isgd.service isg-sim.service isg-compute.socket; then
+        fail "package started an ISG unit at install"
     fi
     if systemctl is-enabled --quiet isgd.service; then fail "package enabled the controller at install"; fi
-    systemd-analyze verify "$unit" "${unit%/*}/isg-sim.service"
+    systemd-analyze verify "$unit" "${unit%/*}/isg-sim.service" "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service"
     start_installed_sim
     verify_active_sim
+    python3 -B scripts/test-installed-compute.py
+    if [[ $mode = --enforcing ]]; then python3 -B packaging/selinux/check-compute-policy.py; fi
     isgctl --json probe-caps > "$work/caps.json"
     isg-sim inspect --socket /run/isg-sim/device.sock > "$work/observed.json"
     python3 - "$work/caps.json" "$work/observed.json" <<'PY'
@@ -630,12 +659,19 @@ process_start() {
     [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
     printf '%s\n' "${fields[19]}"
 }
+check_compute_stopped() {
+    local instances
+    if systemctl is-active --quiet isg-compute.socket; then fail "private compute listener is still active"; fi
+    instances=$(systemctl list-units --type=service --state=activating,active,reloading,deactivating \
+        --no-legend --no-pager 'isg-compute@*.service')
+    [[ -z $instances ]] || fail "worker instances survived the package transaction: $instances"
+}
 remove_running_core() {
     local service binary pid start current state rc file units
     local -A pids=() starts=()
     start_installed_sim
     verify_active_sim
-    [[ -S /run/isg/isgd.sock && -S /run/isg-sim/device.sock ]] || fail "both installed services must have live sockets"
+    [[ -S /run/isg/isgd.sock && -S /run/isg-sim/device.sock && -S $compute_socket ]] || fail "missing live ISG socket"
     for service in isgd isg-sim; do
         binary=/usr/bin/$service
         if [[ $service = isgd ]]; then binary=/usr/sbin/isgd; fi
@@ -659,32 +695,50 @@ remove_running_core() {
             fi
         fi
     done
-    for service in isgd.service isg-sim.service isg-plugin-labpsu.service; do
+    for service in isgd.service isg-sim.service isg-compute.socket isg-plugin-labpsu.service; do
         rc=0
         state=$(systemctl is-active "$service") || rc=$?
         [[ ( $rc = 3 || $rc = 4 ) && ( $state = inactive || $state = unknown ) ]] ||
             fail "$service remained in state $state (systemctl $rc)"
     done
+    check_compute_stopped
     for file in /run/isg/isgd.sock /run/isg/isgd.sock.lock /run/isg-sim/device.sock \
-            /run/isg/plugin-labpsu/provider.sock /run/isg /run/isg-sim \
+            /run/isg/plugin-labpsu/provider.sock /run/isg /run/isg-sim "$compute_socket" /run/isg-compute \
             /etc/systemd/system/isg-plugin-labpsu.service /run/systemd/system/isg-plugin-labpsu.service \
             "${unit%/*}/isg-plugin-labpsu.service"; do
         [[ ! -e $file && ! -L $file ]] || fail "$file survived active package removal"
     done
     cmp -- "$root/packaging/systemd/sim.conf" "$dropin"
     remove_test_dropin
-    units=$(systemctl list-unit-files --type=service --no-legend --no-pager)
-    if awk '$1 ~ /^(isgd|isg-sim|isg-plugin-labpsu)\.service$/ {print; found=1} END {exit !found}' <<< "$units"; then
+    units=$(systemctl list-unit-files --no-legend --no-pager)
+    if awk '$1 ~ /^(isgd|isg-sim|isg-plugin-labpsu|isg-compute@)\.service$|^isg-compute\.socket$/ {print; found=1} END {exit !found}' <<< "$units"; then
         fail "systemd still has an installed ISG unit"
     fi
-    echo "Active removal stopped both original processes and cleared both socket directories and unit registrations."
+    echo "Active removal stopped the original processes and cleared public and private sockets and unit registrations."
 }
 if [[ -n $previous ]]; then
     if [[ ${#new_packages[@]} = 2 ]]; then install_pkg "$gui"; fi
-    if [[ $mode = --enforcing ]]; then policy_transaction compat-before-rollback install_compat; fi
+    if [[ $mode = --enforcing && $baseline_version = 0.2.0 ]]; then policy_transaction compat-before-rollback install_compat; fi
+    if [[ -n $mode ]]; then
+        start_installed_sim
+        verify_active_sim
+        systemctl is-active --quiet isg-compute.socket
+    fi
     policy_transaction baseline-downgrade downgrade_pkg "${old_packages[@]}"
     verify_installed isg "$previous"
-    [[ ! -e $provider_helper && ! -L $provider_helper ]] || fail "0.3 provider helper survived downgrade"
+    if [[ $baseline_version = 0.3.0 ]]; then
+        sha256sum --quiet --check "$work/previous-provider.sha256"
+    else
+        [[ ! -e $provider_helper && ! -L $provider_helper ]] || fail "0.3 provider helper survived downgrade to 0.2"
+    fi
+    for file in "$worker" "$compute_socket" "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service"; do
+        [[ ! -e $file && ! -L $file ]] || fail "0.4 compute payload survived downgrade: $file"
+    done
+    if [[ -n $mode ]]; then
+        check_compute_stopped
+        verify_active_sim
+        clear_dropin
+    fi
     if [[ ${#old_packages[@]} = 2 ]]; then
         verify_installed isg-gui "$previous_gui"
         remove_pkg isg-gui
@@ -693,13 +747,13 @@ if [[ -n $previous ]]; then
     check_config_owner
     profile_probe verify
     state_checksums > "$work/retained.sha256"
-    if [[ $mode = --enforcing ]]; then start_installed_sim; verify_active_sim; clear_dropin; fi
     policy_transaction baseline-erase remove_pkg isg
     if [[ $compat_active = 1 ]]; then policy_transaction compat-after-rollback remove_compat; fi
     verify_removed
     # The main E2E used the upgraded installation. Exercise a fresh core install too.
     policy_transaction candidate-fresh-install install_pkg "$core"
     verify_installed isg "$core"
+    [[ $(id -u isg-compute) = "$compute_uid" && $(id -g isg-compute) = "$compute_gid" ]] || fail "compute UID/GID changed across reinstall"
     verify_policy
     [[ ! -e /usr/bin/isg-gui ]]
     sha256sum --quiet --check "$work/retained.sha256"
@@ -707,7 +761,7 @@ fi
 if [[ -n $mode ]]; then remove_running_core; else remove_pkg isg; fi
 verify_removed
 if [[ -n $previous ]]; then
-    printf 'Verified v0.2.0 upgrade and downgrade, retained profile, simulator and administrator state, and fresh core installation.\n'
+    printf 'Verified v%s upgrade and downgrade, retained profile, simulator and administrator state, and fresh core installation.\n' "$baseline_version"
 fi
 if [[ $mode = --enforcing ]]; then
     check_compat_absent

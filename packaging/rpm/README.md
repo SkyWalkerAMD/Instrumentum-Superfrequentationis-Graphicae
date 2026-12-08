@@ -1,6 +1,6 @@
 # Rocky Linux 与 RHEL 打包
 
-在 Rocky Linux 8 x86_64 上打包。构建脚本核对四个 ELF 的来源记录、SHA-256、CPU 与 glibc 要求，逐字节比较安装树中的程序，再核对桌面元数据和两个 RPM 的依赖。构建主机需要 rpm-build、redhat-rpm-config、bash、binutils、coreutils、diffutils、util-linux、python3、GNU tar，以及提供 `checkmodule` 和 `semodule_package` 的发行版软件包。
+在 Rocky Linux 8 x86_64 上打包。构建脚本核对五个 ELF 的源码摘要、SHA-256、CPU 与 glibc 要求。`rpmbuild` 用本机的 `checkmodule` 和 `semodule_package` 编译策略，逐字节比较安装树里的程序、四份 systemd unit、策略模块及模拟示例。生成 RPM 后，脚本检查核心包和桌面包的文件归属及依赖。构建主机还需要 rpm-build、redhat-rpm-config、bash、binutils、coreutils、diffutils、util-linux、python3 和 GNU tar。
 
 ```sh
 out=$(realpath -m ../.tmp-codex/isg-rpm)
@@ -8,8 +8,8 @@ mkdir -p "$out/tmp"
 export TMPDIR="$out/tmp"
 bash scripts/verify-reproducible.sh "$out/release"
 bash packaging/rpm/build.sh "$out/release" "$out/packages"
-core="$out/packages/isg-0.3.0-1.el8.x86_64.rpm"
-gui="$out/packages/isg-gui-0.3.0-1.el8.x86_64.rpm"
+core="$out/packages/isg-0.4.0-1.el8.x86_64.rpm"
+gui="$out/packages/isg-gui-0.4.0-1.el8.x86_64.rpm"
 rpm -K --nosignature "$core" "$gui"
 ```
 
@@ -20,15 +20,20 @@ rpm -K --nosignature "$core" "$gui"
 ```sh
 dnf install "$core"
 getent group isg-admin
+id isg-compute
 semodule -s targeted -lfull | awk '$1 == 200 && $2 == "isg"'
-matchpathcon /usr/sbin/isgd /usr/bin/isg-sim
+matchpathcon /usr/sbin/isgd /usr/bin/isg-sim /usr/libexec/isg/isg-compute-worker
 systemctl start isgd.service
 isgctl status
 ```
 
 初装后由管理员选择何时启动。发行版应已加载目标驱动，启动时 `/proc/devices` 中的 `nvidia-frontend` 用于建立该服务的设备白名单。先由驱动和 udev 建立正确标记的设备，再启动或重新启动服务。普通登录用户可通过 `/run/isg/isgd.sock` 查询。需要控制权的账号加入 `isg-admin` 后重新登录，使新进程取得补充组。包升级按原有活动状态重新启动服务。卸载保留该组和 `/var/lib/isg`、`/var/lib/isg-sim` 中的状态。
 
-从 0.2 升级无头安装时执行 `dnf upgrade "$core"`。已经安装桌面的主机执行 `dnf upgrade "$core" "$gui"`，图形包精确依赖相同架构、版本和发行号的核心包。核心包提供 `isgd`、`isgctl`、`isg-sim`、受限提供者入口、两份 systemd unit、模拟器配置示例、udev 规则及 SELinux 模块。两包各自将第三方许可说明安装在 `/usr/share/licenses/<包名>/`，省略可选文档时仍会安装许可。
+从 0.3 升级无头安装时执行 `dnf upgrade "$core"`。已经安装桌面的主机执行 `dnf upgrade "$core" "$gui"`，图形包精确依赖相同架构、版本和发行号的核心包。核心包提供 `isgd`、`isgctl`、`isg-sim`、受限提供者入口、私有计算 worker、四份 systemd unit、模拟示例、udev 规则及 SELinux 模块。两包各自将第三方许可说明安装在 `/usr/share/licenses/<包名>/`，省略可选文档时仍会安装许可。
+
+`isgd.service` 连带启动 `isg-compute.socket`。监听目录 `/run/isg-compute` 为 root 所有、模式 0700，套接字 `worker.sock` 为 root:root、模式 0600。每次连接由 `isg-compute@.service` 启动一个 `/usr/libexec/isg/isg-compute-worker`。物理计算由 worker 在运行时加载系统 Vulkan loader 和对应设备的 ICD。核心包的强依赖和弱依赖均不引入图形栈。可用的设备与运行时决定能否提交实际负载。
+
+安装时沿用已有的 `render` 组，缺失时创建系统组。计算账户 `isg-compute` 使用同名主组和禁止登录的 shell，unit 额外授予 `render` 组。已有账户必须使用独立的非零 UID。三个组 `isg-compute`、`render` 和 `isg-admin` 的 GID 均需非零且互异。账户已有的附加组仅允许 `render` 或自身主组。降级和卸载都保留这些身份，重装沿用原 UID/GID。卸载与降级只清理空的私有运行目录。
 
 ```sh
 dnf install "$core" "$gui"
@@ -39,9 +44,34 @@ rpm -q --requires isg-gui
 
 保留上述显式安装的核心包时执行 `dnf remove isg-gui`。桌面包的安装与卸载均不会触发控制服务的重启。卸载整套程序可执行 `dnf remove isg-gui isg`。
 
-硬件服务仅保留驱动执行管理调用所需的 `CAP_SYS_ADMIN`，限制设备 cgroup、系统调用和可写目录。策略沿用发行版为 NVIDIA 字符设备分配的 `xserver_misc_device_t`，并按 NVIDIA 的 `'F'` ioctl 类型授权。udev 规则只为 NVIDIA PCI 显示控制器增加库存属性 `ISG_GPU_CANDIDATE=1`。不同驱动、GPU 和外部传感器的实机控制与恢复需按硬件验收记录签收。[NVIDIA 内核权限检查](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-linux.h) · [NVIDIA ioctl 类型](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-ioctl-numbers.h) · [EL8 设备访问限制](https://redhat-plumbers.github.io/systemd-rhel8/systemd.resource-control.html) · [硬件验收](../../docs/HARDWARE-ACCEPTANCE.md)
+硬件控制服务保留驱动管理调用所需的 `CAP_SYS_ADMIN`，以及在期限内终止已核验 worker 所需的 `CAP_KILL`。计算 worker 使用空的 capability 集合，设备 cgroup 和私有设备视图只开放允许的 DRM render 节点。策略沿用发行版为 NVIDIA 字符设备分配的 `xserver_misc_device_t`，并按 NVIDIA 的 `'F'` ioctl 类型授权。udev 规则只为 NVIDIA PCI 显示控制器增加库存属性 `ISG_GPU_CANDIDATE=1`。不同驱动、GPU 和外部传感器的实机控制与恢复需按硬件验收记录签收。[NVIDIA 内核权限检查](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-linux.h) · [NVIDIA ioctl 类型](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-ioctl-numbers.h) · [EL8 设备访问限制](https://redhat-plumbers.github.io/systemd-rhel8/systemd.resource-control.html) · [硬件验收](../../docs/HARDWARE-ACCEPTANCE.md)
+
+### 从 0.4 降级至 0.3
+
+正常回退时，0.4 的 `%triggerprein` 先关闭私有套接字、停止计算实例并核对 systemd 状态。随后 0.3 的 `%post` 安装旧策略，替换事务按原有活动状态重启管理服务。停止或查询失败时，触发器最多尝试三次。Rocky 8 的 RPM 4.14.3 会记录已安装包的前置触发器错误，并继续运行旧包的 `%post`。在运行中的主机上，可以用下面的管理员命令把成功停机设为调用 `dnf` 的前提。示例沿用上文的 `out`，其中 `v0.3.0` 目录存放已核验的旧包。
+
+```sh
+(
+    set -eu
+    systemctl stop isg-compute.socket
+    systemctl stop 'isg-compute@*.service'
+    remaining=$(systemctl list-units --no-legend --no-pager --plain \
+        --state=activating,active,reloading,deactivating isg-compute.socket 'isg-compute@*.service')
+    if [ -n "$remaining" ]; then
+        printf '%s\n' "$remaining" >&2
+        exit 1
+    fi
+    set -- "$out/v0.3.0/isg-0.3.0-1.el8.x86_64.rpm"
+    if rpm -q isg-gui >/dev/null; then
+        set -- "$@" "$out/v0.3.0/isg-gui-0.3.0-1.el8.x86_64.rpm"
+    fi
+    dnf downgrade "$@"
+)
+```
 
 ## 用 systemd 运行模拟设备
+
+已安装文档的主机可以先用 `bash /usr/share/doc/isg/examples/sim-v04.sh` 运行独立示例。它需要 Python 3，以及 root 或持有 `isg-admin` 补充组的登录账户。示例在临时目录启动自己的模拟器和控制服务，展示两家 GPU 的遥测、已完成和已取消的负载，并校验模拟设备设置。脚本安装模式为 0644。
 
 变更后端前先停止当前的 `isgd.service`，让 `ExecStopPost` 用原有后端、状态目录和所有权记录完成恢复。模拟器报告就绪后 systemd 才启动控制服务。`/usr/share/isg/sim.conf` 在省略文档的最小安装中也可使用。安装文档时，原路径 `/usr/share/doc/isg/sim.conf` 仍提供同一份模板。
 
@@ -63,18 +93,19 @@ ps -eZ | grep -E 'isgd_t|isg_sim_t'
 ```sh
 sh packaging/selinux/build.sh "$out/policy"
 semodule -s targeted -X 200 -i "$out/policy/isg.pp"
-restorecon -v /usr/sbin/isgd /usr/bin/isg-sim
+restorecon -v /usr/sbin/isgd /usr/bin/isg-sim /usr/libexec/isg/isg-compute-worker
+restorecon -v /usr/lib/systemd/system/isg-compute@.service /usr/lib/systemd/system/isg-compute.socket
 restorecon -Rv /var/lib/isg /var/lib/isg-sim
 ```
 
 在已安装 `selinux-policy-targeted` 的测试 chroot 中，`semodule -n -s targeted -X 200 -i "$out/policy/isg.pp"` 只更新 chroot 的策略存储。Enforcing 验收在完整系统中检查运行中的 `isgd_t` 和 `isg_sim_t`。普通桌面客户端沿用登录域，连接时需要搜索 `/run/isg`、写入 `isgd_socket_t` 的套接字节点和连接 `isgd_t` 的 Unix 流套接字。服务端用此次连接的内核凭据区分监控与管理身份。`isg_connect(domain)` 接口可供独立受限客户端域接入同一 RPC。
 
-在可丢弃的 SELinux Enforcing 整机上，把已核验的 0.2 正式 RPM 放在下面指定的位置，使用管理员账户运行升级、降级及移除验收。
+在可丢弃的 SELinux Enforcing 整机上，把已核验的 0.3 RPM 放在下面指定的位置，使用管理员账户运行 0.3 → 0.4 → 0.3 和移除验收。
 
 ```sh
 bash scripts/test-package.sh rpm "$out/release" "$core" "$gui" \
-  --upgrade-from "$out/v0.2.0/isg-0.2.0-1.el8.x86_64.rpm" \
-  --upgrade-from-gui "$out/v0.2.0/isg-gui-0.2.0-1.el8.x86_64.rpm" --enforcing
+  --upgrade-from "$out/v0.3.0/isg-0.3.0-1.el8.x86_64.rpm" \
+  --upgrade-from-gui "$out/v0.3.0/isg-gui-0.3.0-1.el8.x86_64.rpm" --enforcing
 ```
 
 单独复核连接权限时，先安装两包并按上节启动模拟后端。运行 `bash packaging/selinux/check-client.sh MONITOR_ACCOUNT ADMIN_ACCOUNT`，两个参数分别为普通监控账户、已加入 `isg-admin` 的普通账户。脚本输出实际安全上下文，验证公共连接的两种身份，并检查两个账户直接访问私有模拟套接字时均收到权限错误。

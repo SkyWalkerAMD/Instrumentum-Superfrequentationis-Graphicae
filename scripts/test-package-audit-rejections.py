@@ -35,7 +35,8 @@ def receipt(plan=audit.FRESH, start_generation=4, decisions=False, cold=False):
         data += record("SYSCALL", first+1, 'arch=c000003e syscall=1 success=yes exit=123 uid=0 euid=0 '
                        'auid=1000 ses=6 comm="load_policy" exe="/usr/sbin/load_policy"')
         if op in audit.RPM_TRANSACTIONS:
-            action, version = audit.RPM_TRANSACTIONS[op]
+            action = audit.RPM_TRANSACTIONS[op]
+            version = audit.transaction_version(op, plan)
             data += record("SOFTWARE_UPDATE", first+2, "pid=8 uid=0 auid=1000 ses=6 msg='op={} "
                            "sw=\"isg-{}-1.el8.x86_64\" sw_type=rpm root_dir=\"/\" comm=\"dnf\" res=success'".format(action, version))
         data += mark(first+3, "{}-tx-{}-commit-{}".format(tag, op, post))
@@ -91,7 +92,8 @@ def cold_boot_and_missing_notices():
         else:
             raise AssertionError("accepted a missing native notice in the middle of the package lifecycle")
     failed = json.loads(output.getvalue().splitlines()[-1])
-    assert failed["kernel_load_count"] == 10 and failed["matched_notice_count"] == failed["raw_user_avc"] == 9
+    assert failed["kernel_load_count"] == len(audit.UPGRADE)
+    assert failed["matched_notice_count"] == failed["raw_user_avc"] == len(audit.UPGRADE) - 1
     assert failed["missing_notice_seqnos"] == [middle["seqno"]] and failed["policy_transactions"][4]["notice_serial"] is None
 
 
@@ -101,6 +103,9 @@ def main():
     assert accepted["raw_user_avc"] == 2 and [n["seqno"] for n in accepted["policyload_notices"]] == [5, 6]
     upgrade = receipt(audit.UPGRADE)
     assert [n["transaction"] for n in check(upgrade)["policyload_notices"]] == list(audit.UPGRADE)
+    legacy = receipt(audit.UPGRADE_V02)
+    assert [n["transaction"] for n in check(legacy)["policyload_notices"]] == list(audit.UPGRADE_V02)
+    reject(upgrade.replace('sw="isg-0.3.0-', 'sw="isg-0.2.0-', 1))
     cold_boot_and_missing_notices()
     # A second record sharing a valid notification's serial remains separately accountable.
     denial = record("USER_AVC", 6, "avc:  denied  { read }")
@@ -115,7 +120,7 @@ def main():
         else:
             raise AssertionError("accepted a real denial alongside native policyload notifications")
     result = json.loads(output.getvalue().splitlines()[-1])
-    assert len(result["policyload_notices"]) == 10 and result["raw_user_avc"] == 11
+    assert len(result["policyload_notices"]) == len(audit.UPGRADE) and result["raw_user_avc"] == len(audit.UPGRADE) + 1
     assert result["denied"] == result["other_avc_or_user_avc"] == 1 and result["unexpected_records"][0]["raw"] == denial.rstrip()
     strict = mark(1, tag+"-begin") + mark(25, tag+"-end")
     assert check(strict, legacy=False, steady=True)["raw_avc"] == 0

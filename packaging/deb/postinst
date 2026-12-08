@@ -1,10 +1,64 @@
 #!/bin/sh
 set -eu
 
-if [ "$1" = configure ]; then
-    if ! getent group isg-admin >/dev/null; then
-        addgroup --system isg-admin
+invalid_identity() {
+    echo "isg: $*" >&2
+    exit 1
+}
+
+group_id() {
+    gid=$(getent group "$1" | cut -d: -f3)
+    if [ -z "$gid" ] || [ "$gid" -eq 0 ] || [ "$(getent group "$gid" | cut -d: -f1)" != "$1" ]; then
+        invalid_identity "group $1 must have its own nonzero GID"
     fi
+    if ! awk -F: -v name="$1" -v gid="$gid" '$3 == gid && $1 != name { exit 1 }' /etc/group; then
+        invalid_identity "group $1 shares a local GID"
+    fi
+    printf '%s\n' "$gid"
+}
+
+configure_identity() {
+    for group in isg-admin isg-compute render; do
+        if ! getent group "$group" >/dev/null; then groupadd --system "$group"; fi
+    done
+    admin_gid=$(group_id isg-admin)
+    compute_gid=$(group_id isg-compute)
+    render_gid=$(group_id render)
+    if [ "$compute_gid" = "$admin_gid" ] || [ "$render_gid" = "$admin_gid" ] || [ "$compute_gid" = "$render_gid" ]; then
+        invalid_identity 'isg-admin, isg-compute and render must have distinct GIDs'
+    fi
+
+    if ! getent passwd isg-compute >/dev/null; then
+        useradd --system --gid isg-compute --home-dir /nonexistent --no-create-home \
+            --shell /usr/sbin/nologin --no-log-init isg-compute
+    fi
+    uid=$(id -u isg-compute)
+    if [ "$uid" -eq 0 ] || [ "$(id -g isg-compute)" != "$compute_gid" ] ||
+        [ "$(getent passwd "$uid" | cut -d: -f1)" != isg-compute ] ||
+        [ "$(getent passwd isg-compute)" != "$(getent -s files passwd isg-compute)" ]; then
+        invalid_identity 'isg-compute must own a local, non-root UID and its primary group'
+    fi
+    if ! awk -F: -v uid="$uid" '$3 == uid && $1 != "isg-compute" { exit 1 }' /etc/passwd; then
+        invalid_identity 'isg-compute shares a local UID'
+    fi
+    case "$(getent passwd isg-compute | cut -d: -f7)" in
+        /sbin/nologin|/usr/sbin/nologin|/bin/false|/usr/bin/false) ;;
+        *) invalid_identity 'isg-compute requires a non-login shell' ;;
+    esac
+    if ! LC_ALL=C passwd -S isg-compute | awk '$1 == "isg-compute" && $2 == "L" { locked=1 } END { exit !locked }'; then
+        invalid_identity 'isg-compute requires a locked password'
+    fi
+    # systemd also includes the account's configured NSS group memberships.
+    groups=$(id -G isg-compute)
+    for gid in $groups; do
+        case "$gid" in "$compute_gid"|"$render_gid") ;;
+            *) invalid_identity "isg-compute has unexpected supplementary GID $gid" ;;
+        esac
+    done
+}
+
+if [ "$1" = configure ]; then
+    configure_identity
     install -d -m 0700 -o root -g root /var/lib/isg /var/lib/isg-sim
     # Only isgd has an [Install] section. Track its links for later purge.
     deb-systemd-helper unmask isgd.service >/dev/null

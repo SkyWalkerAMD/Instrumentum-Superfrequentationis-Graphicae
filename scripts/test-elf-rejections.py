@@ -13,7 +13,7 @@ from pathlib import Path
 
 def checksums(directory):
     with (directory / "SHA256SUMS").open("w") as output:
-        for name in ("isgd", "isgctl", "isg-sim", "isg-gui", "BUILD-INFO"):
+        for name in ("isgd", "isgctl", "isg-sim", "isg-gui", "isg-compute-worker", "BUILD-INFO"):
             digest = hashlib.sha256((directory / name).read_bytes()).hexdigest()
             print("{}  {}".format(digest, name), file=output)
 
@@ -49,6 +49,10 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp) / "release"
         shutil.copytree(str(source), str(directory))
+        worker = directory / "isg-compute-worker"
+        worker.unlink()
+        must_reject(directory, "Missing executable release file: isg-compute-worker")
+        shutil.copy2(str(source / worker.name), str(worker))
         with (directory / "isgd").open("ab") as binary:
             binary.write(b"changed")
         must_reject(directory, "SHA256SUMS")

@@ -1,9 +1,10 @@
-"""Check runtime and weak dependency metadata without installing either package."""
+"""Check runtime dependencies and compute payload ownership before installation."""
 
 import os
 import re
 import subprocess
 import sys
+import tarfile
 
 
 def query(*args):
@@ -41,6 +42,37 @@ GRAPHICS = re.compile(
 )
 
 
+def payload_members(kind, filename):
+    if kind == "rpm":
+        listing = query("rpm", "-qp", "--queryformat", "[%{FILENAMES}\\t%{FILEMODES:perms}\\n]", filename)
+        items = (line.rsplit("\t", 1) for line in listing.splitlines())
+        return {name: mode.startswith("-") for name, mode in items}
+    with subprocess.Popen(["dpkg-deb", "--fsys-tarfile", filename], stdout=subprocess.PIPE) as reader:
+        members = {}
+        with tarfile.open(fileobj=reader.stdout, mode="r|") as archive:
+            for item in archive:
+                name = item.name[2:] if item.name.startswith("./") else item.name
+                members["/" + name] = item.isfile()
+        # Consume tar padding before waiting for dpkg-deb's decompressor.
+        while reader.stdout.read(65536):
+            pass
+        if reader.wait():
+            raise ValueError("cannot enumerate DEB payload: " + filename)
+    return members
+
+
+def verify_compute_files(kind, core_file, gui_file):
+    core_files, gui_files = (payload_members(kind, package) for package in (core_file, gui_file))
+    worker = "/usr/libexec/isg/isg-compute-worker"
+    if not core_files.get(worker) or worker in gui_files:
+        raise ValueError("the headless package must own the regular compute worker at " + worker)
+    for unit in ("isg-compute.socket", "isg-compute@.service"):
+        paths = {prefix + "/systemd/system/" + unit for prefix in ("/lib", "/usr/lib")}
+        installed = paths.intersection(core_files)
+        if len(installed) != 1 or not all(core_files[p] for p in installed) or paths.intersection(gui_files):
+            raise ValueError("the headless package must own exactly one vendor unit named " + unit)
+
+
 def verify(kind, core_file, gui_file):
     core, version, arch, dependencies, _ = metadata(kind, core_file)
     gui, gui_version, gui_arch, _, requires = metadata(kind, gui_file)
@@ -69,6 +101,11 @@ def verify(kind, core_file, gui_file):
     missing = expected - {line.split()[0] for line in direct if line}
     if missing:
         raise ValueError("missing desktop runtime dependencies: " + ", ".join(sorted(missing)))
+    release = re.match(r"^(?:[0-9]+:)?([0-9]+)\.([0-9]+)\.", version)
+    if not release:
+        raise ValueError("unrecognized upstream package version: " + version)
+    if tuple(map(int, release.groups())) >= (0, 4):
+        verify_compute_files(kind, core_file, gui_file)
     print("isg {} dependency metadata: {}".format(version, ", ".join(dependencies)))
     print("isg-gui dependency metadata: " + requires.replace("\n", ", "))
 
@@ -78,5 +115,5 @@ if __name__ == "__main__":
         sys.exit("usage: check-package-split.py deb|rpm CORE GUI")
     try:
         verify(*sys.argv[1:])
-    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as exc:
         sys.exit("Package split: {}".format(exc))
