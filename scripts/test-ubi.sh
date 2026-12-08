@@ -28,7 +28,7 @@ if [[ -z $selected ]]; then echo "Could not find the public UBI $major BaseOS/Ap
 printf 'UBI public repositories: %s-baseos-rpms %s-appstream-rpms\n' "$selected" "$selected"
 channels=(--disablerepo='*' --enablerepo="$selected-baseos-rpms" --enablerepo="$selected-appstream-rpms"
           '--setopt=*.skip_if_unavailable=False')
-dnf -y "${channels[@]}" install binutils diffutils python3 shadow-utils util-linux cpio glibc-common systemd systemd-udev \
+dnf -y "${channels[@]}" install binutils diffutils findutils python3 shadow-utils util-linux cpio glibc-common systemd systemd-udev \
     policycoreutils libselinux-utils selinux-policy-targeted
 crb="$selected-codeready-builder-rpms"
 if grep -Fxq "$crb" <<< "$ids"; then channels+=(--enablerepo="$crb"); fi

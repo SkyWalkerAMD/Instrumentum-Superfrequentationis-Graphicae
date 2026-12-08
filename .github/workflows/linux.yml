@@ -265,7 +265,7 @@ jobs:
                 --upgrade-from /baseline/isg-0.1.0-1.el8.x86_64.rpm)
               if [[ $KIND = rocky ]]; then
                 [[ $ID = rocky ]]
-                dnf -y install binutils diffutils python3 shadow-utils util-linux
+                dnf -y install binutils diffutils findutils python3 shadow-utils util-linux
                 bash scripts/test-package.sh rpm "${packages[@]}"
               else
                 [[ $KIND = ubi && $ID = rhel ]]
@@ -301,7 +301,7 @@ jobs:
           . /etc/os-release
           [[ $ID = rhel && ${VERSION_ID%%.*} = "$EXPECTED_VERSION" ]]
           [[ $(cat /proc/1/comm) = systemd && $(getenforce) = Enforcing ]]
-          sudo dnf -y install binutils diffutils python3 dbus-daemon python3-dbus python3-gobject-base util-linux audit mesa-dri-drivers
+          sudo dnf -y install binutils diffutils findutils python3 dbus-daemon python3-dbus python3-gobject-base util-linux audit mesa-dri-drivers
           if [[ $EXPECTED_VERSION == 10 ]]; then
             sudo dnf -y install mutter
             display=wayland
