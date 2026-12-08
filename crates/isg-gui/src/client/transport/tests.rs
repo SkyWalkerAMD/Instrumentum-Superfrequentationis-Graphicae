@@ -523,10 +523,16 @@ async fn real_unix_client_reconnects_refreshes_the_card_and_drops_queued_mutatio
     let listener = UnixListener::bind(&path).unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
+    let (finish, mut finished) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         for epoch in 1..=2 {
             let (mut stream, _) = listener.accept().await.unwrap();
-            while let Some(raw) = read_frame(&mut stream).await.unwrap() {
+            loop {
+                let frame = tokio::select! {
+                    _ = &mut finished => return,
+                    frame = read_frame(&mut stream) => frame.unwrap(),
+                };
+                let Some(raw) = frame else { break };
                 let req: Request = serde_json::from_slice(&raw).unwrap();
                 let result = match req.method.as_str() {
                     "whoami" => json!(role(epoch == 1, true)),
@@ -591,6 +597,7 @@ async fn real_unix_client_reconnects_refreshes_the_card_and_drops_queued_mutatio
     assert!(s.connected && !s.can_write());
     assert_eq!(s.telemetry.unwrap().bus_epoch, 2);
     assert_eq!(count.load(Ordering::Relaxed), 1);
-    drop(client);
+    // Stop the fixture before dropping a client which may be mid-poll.
+    finish.send(()).unwrap();
     server.await.unwrap();
 }
