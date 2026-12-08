@@ -365,7 +365,8 @@ def managed_provider(s):
     account = "isg-" + provider
     unit = "isg-plugin-" + provider + ".service"
     fragment = Path("/etc/systemd/system") / unit
-    with tempfile.TemporaryDirectory(prefix="isg-plugin-e2e-", dir="/opt") as temp, \
+    # Keep the fixture executable in a root-controlled path outside systemd's implicit mounts.
+    with tempfile.TemporaryDirectory(prefix="isg-plugin-e2e-", dir="/usr/lib") as temp, \
             contextlib.ExitStack() as cleanup:
         root = Path(temp)
         command(["groupadd", "--system", account])
