@@ -1,5 +1,6 @@
 """Inspect a real socket-activated worker on a booted, packaged Linux system."""
 
+import errno
 import grp
 import json
 import os
@@ -103,12 +104,36 @@ def unit_state(unit):
     return dict(line.split("=", 1) for line in response.splitlines())
 
 
+def check_ordinary_socket_access():
+    account = pwd.getpwnam("nobody")
+    check(account.pw_uid != 0 and account.pw_gid != 0, "expected an ordinary account")
+    child = os.fork()
+    if child == 0:
+        try:
+            os.setgroups([])
+            os.setgid(account.pw_gid)
+            os.setuid(account.pw_uid)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+                stream.settimeout(5)
+                outcome = stream.connect_ex(str(ENDPOINT))
+        except Exception:
+            os._exit(255)
+        os._exit(outcome if 0 <= outcome < 255 else 255)
+    _, status = os.waitpid(child, 0)
+    check(os.WIFEXITED(status) and os.WEXITSTATUS(status) == errno.EACCES,
+          "ordinary account did not receive EACCES on the private endpoint")
+    return {"uid": account.pw_uid, "gid": account.pw_gid, "connect_errno": errno.EACCES}
+
+
 def main():
     check(os.geteuid() == 0, "requires the root package-test account")
+    access = {}
     for path, kind, mode in ((ENDPOINT.parent, stat.S_ISDIR, 0o700), (ENDPOINT, stat.S_ISSOCK, 0o600)):
         observed = path.lstat()
         check(kind(observed.st_mode) and stat.S_IMODE(observed.st_mode) == mode and
               observed.st_uid == observed.st_gid == 0, "invalid ownership or mode on " + str(path))
+        access[str(path)] = {"mode": format(mode, "04o"), "uid": observed.st_uid, "gid": observed.st_gid}
+    ordinary = check_ordinary_socket_access()
     controller = unit_state("isgd.service")["MainPID"]
     check(controller.isdigit() and int(controller) > 1, "controller inactive before worker activation")
     # Finish NSS lookups before the worker starts its pre-job handshake timer.
@@ -121,6 +146,9 @@ def main():
         stream.sendall(b'{"type":"hello"}\n')
         check(hello(stream) == sender, "worker sender changed during acknowledgment")
         proc, birth, result = worker_snapshot(sender, identity)
+        running = unit_state(result["unit"])
+        check(running.get("ActiveState") == "active" and running.get("MainPID") == str(sender[0]),
+              "activated unit MainPID differs from the live kernel sender")
     # Disconnect before Start. This exercises the activation path on no-GPU hosts.
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
@@ -140,7 +168,8 @@ def main():
     loaded = (Path("/proc") / controller / "maps").read_text()
     check(not re.search(r"/libvulkan[^/\s]*\.so", loaded), "controller loaded a Vulkan library")
     result.update(disconnected_worker_exited=True, final_unit_state=scope["ActiveState"],
-                  controller_pid=int(controller))
+                  controller_pid=int(controller), active_main_pid=int(running["MainPID"]),
+                  private_endpoint_files=access, ordinary_peer=ordinary)
     print(json.dumps(result, sort_keys=True))
 
 
