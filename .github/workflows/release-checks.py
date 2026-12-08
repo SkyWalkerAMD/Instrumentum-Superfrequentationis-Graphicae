@@ -7,15 +7,20 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from urllib.parse import quote
 
 
-def api(path, paginate=False):
+def api(path, paginate=False, *, method="GET", body=None):
     args = ["gh", "api"]
     if paginate:
         args.extend(["--paginate", "--slurp"])
+    data = None
+    if body is not None:
+        args.extend(["--method", method, "--header", "Content-Type: application/json", "--input", "-"])
+        data = json.dumps(body).encode("utf-8")
     args.append(f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}")
-    return json.loads(subprocess.check_output(args))
+    return json.loads(subprocess.check_output(args, input=data))
 
 
 def check_suite(run, active_check=None):
@@ -93,50 +98,89 @@ def publish(directory, commit):
     if (directory / "SHA256SUMS").read_bytes() != manifest:
         raise SystemExit("The release manifest differs from the measured assets")
 
-    def release_command(*args):
-        subprocess.run(["gh", "release", *args, "--repo", os.environ["GITHUB_REPOSITORY"]], check=True)
+    accepted_targets = {commit}
 
-    def find_release():
-        pages = api("releases?per_page=100", paginate=True)
-        matches = [release for page in pages for release in page if release["tag_name"] == tag]
-        if len(matches) > 1:
-            raise SystemExit("Multiple releases refer to the same tag")
-        return matches[0] if matches else None
+    def validate_release(record, expected_id=None, expected_draft=None, check_target=True):
+        release_id = record.get("id")
+        if type(release_id) is not int or release_id <= 0 or (expected_id is not None and release_id != expected_id):
+            raise SystemExit("GitHub returned an unexpected release ID")
+        target = record.get("target_commitish")
+        if record.get("tag_name") != tag or not isinstance(target, str) or not target or (check_target and target not in accepted_targets):
+            raise SystemExit(f"Release {release_id} does not target {tag} at {commit}")
+        if (record.get("prerelease") is not False or type(record.get("draft")) is not bool
+                or (expected_draft is not None and record["draft"] != expected_draft)):
+            raise SystemExit(f"Release {release_id} has an unexpected draft or prerelease state")
+        return release_id
 
-    release = find_release()
-    if release is None:
-        release_command("create", tag, "--draft", "--verify-tag", "--target", commit,
-                        "--title", "ISG " + tag, "--generate-notes")
-        release = find_release()
-    if release is None or release["prerelease"]:
-        raise SystemExit("Could not resolve the stable release for the verified tag")
-    endpoint = f"releases/{release['id']}/assets?per_page=100"
+    pages = api("releases?per_page=100", paginate=True)
+    matches = [record for page in pages for record in page if record["tag_name"] == tag]
+    if len(matches) > 1:
+        raise SystemExit("Multiple releases refer to the same tag")
+    if matches:
+        release_id = validate_release(matches[0], check_target=False)
+        release = api(f"releases/{release_id}")
+        validate_release(release, release_id, check_target=False)
+    else:
+        release = api("releases", method="POST", body={
+            "tag_name": tag, "target_commitish": commit, "name": "ISG " + tag,
+            "draft": True, "prerelease": False, "generate_release_notes": True,
+        })
+        release_id = validate_release(release, expected_draft=True)
+    endpoint = f"releases/{release_id}"
+    upload_url = release["upload_url"].partition("{")[0]
+    if upload_url != f"https://uploads.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/{endpoint}/assets":
+        raise SystemExit(f"Unexpected upload URL for release {release_id}")
+
+    def verify_asset(asset, expected_name):
+        if (expected_name not in digests or asset.get("name") != expected_name or asset.get("state") != "uploaded"
+                or asset.get("digest") != "sha256:" + digests[expected_name]):
+            raise SystemExit("Unexpected or mismatching release asset: " + str(expected_name))
 
     def verified_names():
         found = set()
-        for page in api(endpoint, paginate=True):
+        for page in api(endpoint + "/assets?per_page=100", paginate=True):
             for asset in page:
                 name = asset["name"]
-                if (name not in digests or name in found or asset["state"] != "uploaded"
-                        or asset["digest"] != "sha256:" + digests[name]):
-                    raise SystemExit("Unexpected or mismatching release asset: " + name)
+                verify_asset(asset, name)
+                if name in found:
+                    raise SystemExit("Repeated release asset: " + name)
                 found.add(name)
         return found
 
-    missing = sorted(digests.keys() - verified_names())
+    present = verified_names()
+    hint = release["target_commitish"]
+    if hint != commit:
+        # For an existing Git tag this field is a creation hint. Only adopt an empty
+        # Actions draft or resume one already bound to this exact asset manifest.
+        author = release.get("author", {})
+        if (not matches or (author.get("login"), author.get("type")) != ("github-actions[bot]", "Bot")
+                or (present and "SHA256SUMS" not in present) or (not release["draft"] and present != digests.keys())
+                or tag_commit() != commit):
+            raise SystemExit(f"Cannot bind release {release_id} with target hint {hint} to {tag} at {commit}")
+        accepted_targets.add(hint)
+        print(f"Release {release_id} has target hint {hint}. Verified annotated tag {tag} at {commit} and {len(present)} matching assets.")
+    missing = sorted(digests.keys() - present)
     if missing:
         if not release["draft"]:
             raise SystemExit("Published release is missing verified assets")
-        release_command("upload", tag, *(str(directory / name) for name in missing))
-    if verified_names() != digests.keys():
+        for name in missing:
+            args = ["gh", "api", "--method", "POST", "--header", "Content-Type: application/octet-stream",
+                    "--input", str(directory / name), upload_url + "?name=" + quote(name, safe="")]
+            verify_asset(json.loads(subprocess.check_output(args)), name)
+    for delay in (0, 1, 2, 4, 8, 16):
+        if delay:
+            time.sleep(delay)
+        if verified_names() == digests.keys():
+            break
+    else:
         raise SystemExit("GitHub has not confirmed all ten release asset digests")
-    if release["draft"]:
-        if tag_commit() != commit:
-            raise SystemExit("The tag moved while staging release assets")
-        release_command("edit", tag, "--draft=false")
-    published = api(f"releases/{release['id']}")
-    if published["draft"] or published["prerelease"] or published["tag_name"] != tag:
-        raise SystemExit("GitHub has not confirmed publication of the verified release")
+    if tag_commit() != commit:
+        raise SystemExit("The tag moved while staging release assets")
+    published = api(endpoint)
+    validate_release(published, release_id)
+    if published["draft"]:
+        published = api(endpoint, method="PATCH", body={"draft": False})
+    validate_release(published, release_id, expected_draft=False)
     print("Verified published assets:", published["html_url"])
 
 
