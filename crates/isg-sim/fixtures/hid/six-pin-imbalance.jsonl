@@ -1,0 +1,5 @@
+{"kind":"input","version":1,"synthetic":true,"at_mono_ns":0,"connector":1,"input_kind":"currents","report":[1,1,63,56,24,106,24,212,23,56,24,156,24,6,24]}
+{"kind":"input","version":1,"synthetic":true,"at_mono_ns":0,"connector":1,"input_kind":"firmware_alarm","report":[2,1,0]}
+{"kind":"input","version":1,"synthetic":true,"at_mono_ns":0,"connector":2,"input_kind":"currents","report":[1,2,63,160,15,160,15,160,15,160,15,160,15,160,15]}
+{"kind":"input","version":1,"synthetic":true,"at_mono_ns":0,"connector":2,"input_kind":"firmware_alarm","report":[2,2,0]}
+{"kind":"input","version":1,"synthetic":true,"at_mono_ns":100000000,"connector":1,"input_kind":"currents","report":[1,1,63,160,15,24,21,156,24,132,28,108,32,29,37]}

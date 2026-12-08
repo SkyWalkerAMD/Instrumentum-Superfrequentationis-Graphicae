@@ -5,6 +5,7 @@ mod json;
 mod plugin;
 mod rpc;
 mod telemetry;
+mod v03;
 
 pub use desktop::*;
 pub use device::*;
@@ -13,3 +14,4 @@ pub use json::parse_json;
 pub use plugin::*;
 pub use rpc::*;
 pub use telemetry::*;
+pub use v03::*;

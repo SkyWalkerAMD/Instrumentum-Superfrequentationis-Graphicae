@@ -85,7 +85,8 @@ impl Service {
     }
 
     pub(crate) fn cleanup(&mut self) -> IsgResult<bool> {
-        let mut complete = self.reconcile()?;
+        let scan_complete = self.cleanup_scans()?;
+        let mut complete = self.reconcile()? && scan_complete;
         for owner in self.store.optional_caps()? {
             if self
                 .trial_for(&owner.identity.bdf)?
@@ -199,7 +200,7 @@ impl Service {
                             Some(false) => "Firmware alarm cleared.",
                             None => "Firmware alarm reading became unavailable.",
                         };
-                        self.guard_event(bdf, &name, now, message.into());
+                        self.guard_event(bdf, &name, now, None, message.into());
                     }
                 }
                 Err(e) => {
@@ -215,6 +216,7 @@ impl Service {
                                 bdf,
                                 &name,
                                 now,
+                                None,
                                 format!("Connector read failed: {e}"),
                             );
                         }
@@ -223,7 +225,7 @@ impl Service {
                 }
                 Ok(_) => {
                     if self.psu_frames.remove(&key).is_some() {
-                        self.guard_event(bdf, &name, now, "Connector binding lost.".into());
+                        self.guard_event(bdf, &name, now, None, "Connector binding lost.".into());
                     }
                 }
             }
@@ -243,6 +245,23 @@ impl Service {
                 g.engine.disconnect();
             }
         }
+    }
+
+    pub(crate) fn refresh_scan_safeguard(&mut self, bdf: &PciBdf) -> IsgResult<()> {
+        if self.paused() || !self.guards.keys().any(|(card, _)| card == bdf) {
+            return Ok(());
+        }
+        // A simulated load may advance the equipment clock before the next
+        // periodic poll. Evaluate the connector before dispatching another probe.
+        let now = self.bound_now()?;
+        if self.guards.iter().any(|((card, _), guard)| {
+            card == bdf && guard.engine.status().evaluated_at_ns != Some(now)
+        }) {
+            let cap = self.cap(bdf)?;
+            self.collect_psu(bdf, now)?;
+            self.protection(&cap)?;
+        }
+        Ok(())
     }
 
     fn protection(&mut self, cap: &DeviceCaps) -> IsgResult<()> {
@@ -275,23 +294,24 @@ impl Service {
             let before = guard.engine.status().state;
             let target = guard.engine.observe(&frame, evaluated, bounds, current)?;
             let after = guard.engine.status_at(evaluated).state;
-            if let Some(limit) = guard.engine.protected_limit_mw() {
-                self.store.tighten_protection(&cap.identity, limit)?;
-            }
+            let protected = guard.engine.protected_limit_mw();
+            let ceiling = protected.map(|limit| {
+                self.abort_scan(bdf, "safeguard");
+                self.latch_protection(cap, limit.min(current))
+            });
             if after != before {
-                self.guard_event(bdf, &key.1, evaluated, format!("Protection state changed from {before:?} to {after:?}. Configured power was {current} mW."));
+                let verified = ceiling.filter(|limit| target.is_none() && current <= *limit);
+                self.guard_event(bdf, &key.1, evaluated, verified, format!("Protection state changed from {before:?} to {after:?}. Configured power was {current} mW."));
             }
-            if let Some(mw) = target {
+            if let Some(request) = target {
+                let mw = request.min(ceiling.unwrap_or(request));
                 let action = (|| -> IsgResult<u32> {
-                    self.writable(bdf)?;
-                    self.store.tighten_protection(&cap.identity, mw)?;
+                    self.safety_writable(bdf)?;
                     // Preserve a stricter limit that appeared during this observation.
                     match self.gpu()?.read(bdf, &Field::PowerLimit)? {
-                        Setting::PowerLimit { mw: seen } if seen < mw => {
-                            self.store.tighten_protection(&cap.identity, seen)?;
-                            return Err(conflict(
-                                "a stricter configured limit is already in effect",
-                            ));
+                        Setting::PowerLimit { mw: seen } if seen <= mw => {
+                            self.latch_protection(cap, seen);
+                            return Ok(seen);
                         }
                         Setting::PowerLimit { .. } => (),
                         _ => return Err(IsgError::new(ErrorKind::Readback, "wrong power setting")),
@@ -321,16 +341,33 @@ impl Service {
                         IsgError::new(ErrorKind::Readback, "emergency cap readback failed")
                     }))
                 })();
-                let record = json!({"requested_mw":mw,"configured_mw":action.as_ref().ok(),"error":action.as_ref().err()});
+                let measured = action.as_ref().ok().copied();
+                if let Some(lower) = measured.filter(|seen| *seen < mw) {
+                    self.latch_protection(cap, lower);
+                }
+                let action = action.and_then(|seen| {
+                    if seen <= mw {
+                        Ok(seen)
+                    } else {
+                        Err(IsgError::new(
+                            ErrorKind::Readback,
+                            "emergency power readback exceeds the protected limit",
+                        ))
+                    }
+                });
+                if let Err(e) = &action {
+                    self.protection_fault(bdf, e.clone());
+                }
+                let record = json!({"requested_mw":mw,"configured_mw":measured,"error":action.as_ref().err()});
                 let observed = match &action {
                     Ok(readback) => format!("configured readback {readback} mW"),
                     Err(error) => format!("verification failed: {error}"),
                 };
                 let at = self.now().unwrap_or(evaluated);
-                self.guard_event(bdf, &key.1, at, format!("Emergency power limit: previous {current} mW, requested {mw} mW, {observed}."));
+                self.guard_event(bdf, &key.1, at, action.as_ref().ok().copied(), format!("Emergency power limit: previous {current} mW, requested {mw} mW, {observed}."));
                 let guard = self.guards.get_mut(&key).unwrap();
                 guard.last_action = Some(record);
-                if let Err(e) = guard.engine.complete_write(mw, action) {
+                if let Err(e) = guard.engine.complete_write(request, action) {
                     self.note(bdf, e);
                 }
             }
@@ -360,6 +397,7 @@ impl Service {
                     let _ = self.bus.ingest(r, failed_at);
                 }
                 if e.kind == ErrorKind::DeviceLost {
+                    self.abort_scan(bdf, "device_lost");
                     if let Some(t) = trial {
                         self.recover(t, "device lost during sampling")?;
                     }
@@ -448,6 +486,14 @@ impl Service {
                     abort = Some(format!("{reason:?}"));
                 }
             }
+            if r.key.metric == "xid"
+                && r.key.unit == "code"
+                && r.key.channel_id == "gpu"
+                && r.value
+                    .is_some_and(|v| self.opts.abort_xid.iter().any(|id| v == f64::from(*id)))
+            {
+                self.abort_scan(bdf, "driver_reset");
+            }
         }
         self.prior_readings.insert(bdf.clone(), readings);
         // The redirection of power must happen before withdrawing a candidate.
@@ -463,7 +509,9 @@ impl Service {
         if let (Some(t), Some(reason)) = (trial, abort) {
             self.recover(t, &reason)?;
         }
-        if let Some(source) = temp {
+        if let Some(source) = temp
+            .filter(|_| self.scan_tasks.contains_key(bdf) || !self.scan_journals.contains_key(bdf))
+        {
             let keys: Vec<_> = self
                 .fans
                 .keys()
@@ -496,6 +544,7 @@ impl Service {
                     }
                     if let Err(e) = result {
                         if e.kind == ErrorKind::Conflict {
+                            self.abort_scan(bdf, "external_fan_control");
                             self.fans.remove(&key);
                         }
                         self.note(bdf, e);
@@ -526,6 +575,7 @@ impl Service {
                 .iter()
                 .find(|t| t.identity.bdf == cap.identity.bdf && t.phase == TrialPhase::Pending);
             if let Err(e) = self.sample_device(&cap, now, trial) {
+                self.abort_scan(&cap.identity.bdf, "telemetry_unavailable");
                 self.note(&cap.identity.bdf, e);
             }
         }
@@ -633,6 +683,7 @@ impl Service {
             .store(preparing, std::sync::atomic::Ordering::Release);
         let first = self.caps.first().map(|c| c.identity.bdf.clone());
         if preparing {
+            self.finish_scans("sleep");
             self.sleeping = true;
             self.fans.clear();
             for guard in self.guards.values_mut() {
@@ -720,6 +771,7 @@ impl Service {
         if self.sleeping {
             return Err(conflict("reload deferred during sleep preparation"));
         }
+        self.finish_scans("reload");
         self.fans.clear();
         self.cleanup()?;
         self.new_epoch()?;
@@ -737,6 +789,11 @@ impl Service {
         }
         if self.sleeping && !matches!(p.fault, SimFault::Advance { .. }) {
             return Err(conflict("card is sleeping"));
+        }
+        // A simulated external writer takes ownership after restoration, just
+        // as an administrative transition does. Its target must survive cleanup.
+        if matches!(p.fault, SimFault::ExternalWrite { .. }) {
+            self.finish_scan(&p.device, "external_control");
         }
         self.gpu()?.inject(&p.device, &p.fault)?;
         match p.fault {

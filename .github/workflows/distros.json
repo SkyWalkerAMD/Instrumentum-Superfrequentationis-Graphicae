@@ -1,0 +1,14 @@
+[
+  {"id": "ubuntu-22", "label": "Ubuntu 22.04 VM / DEB / systemd", "kind": "deb", "version": "22.04", "runner": "ubuntu-22.04"},
+  {"id": "ubuntu-24", "label": "Ubuntu 24.04 VM / DEB / systemd", "kind": "deb", "version": "24.04", "runner": "ubuntu-24.04"},
+  {"id": "ubuntu-26", "label": "Ubuntu 26.04 VM / DEB / systemd", "kind": "deb", "version": "26.04", "runner": "ubuntu-26.04"},
+  {"id": "rocky-8", "label": "Rocky 8 userspace / RPM", "kind": "rocky", "version": "8", "runner": "ubuntu-24.04", "image": "docker.io/rockylinux/rockylinux:8"},
+  {"id": "rocky-9", "label": "Rocky 9 userspace / RPM", "kind": "rocky", "version": "9", "runner": "ubuntu-24.04", "image": "docker.io/rockylinux/rockylinux:9"},
+  {"id": "rocky-10", "label": "Rocky 10 userspace / RPM", "kind": "rocky", "version": "10", "runner": "ubuntu-24.04", "image": "docker.io/rockylinux/rockylinux:10"},
+  {"id": "ubi-8", "label": "RHEL 8 userspace / UBI 8 / core upgrade and GUI dependency check", "kind": "ubi", "version": "8", "runner": "ubuntu-24.04", "image": "registry.access.redhat.com/ubi8/ubi:latest"},
+  {"id": "ubi-9", "label": "RHEL 9 userspace / UBI 9 / core upgrade and GUI dependency check", "kind": "ubi", "version": "9", "runner": "ubuntu-24.04", "image": "registry.access.redhat.com/ubi9/ubi:latest"},
+  {"id": "ubi-10", "label": "RHEL 10 userspace / UBI 10 / core upgrade and GUI dependency check", "kind": "ubi", "version": "10", "runner": "ubuntu-24.04", "image": "registry.access.redhat.com/ubi10/ubi:latest"},
+  {"id": "rhel-8", "label": "Full RHEL 8 / RPM / SELinux Enforcing", "kind": "rhel", "version": "8", "runner": ["self-hosted", "linux", "x64", "rhel-8"]},
+  {"id": "rhel-9", "label": "Full RHEL 9 / RPM / SELinux Enforcing", "kind": "rhel", "version": "9", "runner": ["self-hosted", "linux", "x64", "rhel-9"]},
+  {"id": "rhel-10", "label": "Full RHEL 10 / RPM / SELinux Enforcing", "kind": "rhel", "version": "10", "runner": ["self-hosted", "linux", "x64", "rhel-10"]}
+]

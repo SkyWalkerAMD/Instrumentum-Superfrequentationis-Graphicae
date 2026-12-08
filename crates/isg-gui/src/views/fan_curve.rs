@@ -1208,7 +1208,9 @@ mod tests {
     }
 
     fn receive_status(editor: &mut FanEditor, store: &mut Store, reply: Value) -> DraftKey {
-        editor.remote.last_poll = None;
+        if editor.remote.read_sent.is_none() {
+            editor.remote.last_poll = None;
+        }
         let key = editor.synchronize(store).unwrap();
         let req = store.next_call(Instant::now()).unwrap();
         assert_eq!(req.call.params, json!({"op":"status","device":key.bdf}));
@@ -1412,48 +1414,47 @@ mod tests {
         let mut reply = status_reply(&mut s, [Some(77), None]);
         let p = starter(&fan(7));
         reply["saved"] = json!([[7, p]]);
-        let key = receive_status(&mut editor, &mut s, reply);
-        editor_frame(&ctx, 0.0, vec![], &mut editor, &mut s);
-        let rows = editor_frame(&ctx, 0.04, vec![], &mut editor, &mut s);
+        let key = s.draft_key().unwrap();
+        // A real daemon answers status reads while the user interacts with the editor.
+        // Supply that readback on each frame, including on slow software renderers.
+        let mut frame = |store: &mut Store, time, events| {
+            receive_status(&mut editor, store, reply.clone());
+            editor_frame(&ctx, time, events, &mut editor, store)
+        };
+        frame(&mut s, 0.0, vec![]);
+        let rows = frame(&mut s, 0.04, vec![]);
         assert!(rows.contains_key("External manual · 77%"));
         assert!(rows.contains_key("Tachometer unavailable"));
         let disabled = rows["Apply fan curve"];
-        editor_frame(
-            &ctx,
+        frame(
+            &mut s,
             0.1,
             vec![Event::PointerMoved(disabled), button(disabled, true)],
-            &mut editor,
-            &mut s,
         );
-        editor_frame(
-            &ctx,
-            0.2,
-            vec![button(disabled, false)],
-            &mut editor,
-            &mut s,
-        );
+        frame(&mut s, 0.2, vec![button(disabled, false)]);
         assert!(!s.pending(&write_key(3)));
         let channel = rows["Fan 7"];
-        editor_frame(
-            &ctx,
+        frame(
+            &mut s,
             0.3,
             vec![Event::PointerMoved(channel), button(channel, true)],
-            &mut editor,
-            &mut s,
         );
-        let rows = editor_frame(&ctx, 0.4, vec![button(channel, false)], &mut editor, &mut s);
+        let rows = frame(&mut s, 0.4, vec![button(channel, false)]);
         assert!(rows.contains_key("Firmware automatic"));
         assert!(rows.contains_key("Saved policy · inactive"));
         let apply = rows["Apply fan curve"];
-        editor_frame(
-            &ctx,
+        frame(
+            &mut s,
             0.5,
             vec![Event::PointerMoved(apply), button(apply, true)],
-            &mut editor,
-            &mut s,
         );
-        editor_frame(&ctx, 0.6, vec![button(apply, false)], &mut editor, &mut s);
-        let req = s.next_call(Instant::now()).unwrap();
+        frame(&mut s, 0.6, vec![button(apply, false)]);
+        let mut req = s.next_call(Instant::now()).unwrap();
+        if !req.call.write {
+            assert_eq!(req.call.params, json!({"op":"status","device":key.bdf}));
+            s.complete(req, Ok(reply), Instant::now());
+            req = s.next_call(Instant::now()).unwrap();
+        }
         assert_eq!(
             req.call.params,
             json!({"op":"configure","device":key.bdf,"index":7,"policy":p})

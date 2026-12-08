@@ -3,7 +3,7 @@ mod request;
 
 use isg_protocol::{
     BootGuardStatus, DeviceCaps, DeviceIdentity, DeviceStatus, EffectiveRole, GuardDetail, PciBdf,
-    RpcError, Sample, StreamKey, TelemetryFrame, WatchdogStatus, WhoAmI,
+    RpcError, Sample, ScanProgress, StreamKey, TelemetryFrame, WatchdogStatus, WhoAmI,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -58,6 +58,8 @@ pub struct Store {
     pub telemetry: Option<TelemetryFrame>,
     pub history: BTreeMap<StreamKey, VecDeque<Sample>>,
     pub watchdog: Option<WatchdogStatus>,
+    pub scan: Option<ScanProgress>,
+    pub scan_error: Option<RpcError>,
     pub guard: Option<GuardDetail>,
     pub bootguard: Option<BootGuardStatus>,
     pub readonly: bool,
@@ -145,6 +147,8 @@ impl Store {
         self.telemetry = None;
         self.telemetry_current = false;
         self.watchdog = None;
+        self.scan = None;
+        self.scan_error = None;
         self.guard = None;
         self.bootguard = None;
         self.clock = None;
@@ -332,6 +336,26 @@ impl Store {
                     self.bootguard = None;
                     self.polls.refresh();
                 }
+                let result = result.and_then(|value| {
+                    if matches!(work.call.method.as_str(), "scan-start" | "scan-cancel") {
+                        let progress: ScanProgress = serde_json::from_value(value.clone())
+                            .map_err(|e| {
+                                RpcError::new(-32603, format!("Invalid scanner reply: {e}"))
+                            })?;
+                        if progress.job_id.is_none()
+                            || (work.call.method == "scan-cancel"
+                                && work.call.params.get("job_id").and_then(Value::as_u64)
+                                    != progress.job_id)
+                        {
+                            return Err(RpcError::new(
+                                -32010,
+                                "Reply identifies a different scan job.",
+                            ));
+                        }
+                        self.adopt_scan(progress)?;
+                    }
+                    Ok(value)
+                });
                 let value = match result {
                     Ok(value) => value,
                     Err(e) => {

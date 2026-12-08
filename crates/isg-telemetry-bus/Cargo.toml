@@ -6,10 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+isg-plugin-sdk.workspace = true
 isg-protocol.workspace = true
-serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
 [dev-dependencies]

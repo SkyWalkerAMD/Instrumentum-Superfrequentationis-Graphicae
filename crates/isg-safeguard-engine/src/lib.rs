@@ -479,7 +479,7 @@ impl Safeguard {
 
 /// Returns the ceiling for this episode, including the current value when it is
 /// already lower. Compare the exact 75% fraction to both limits before rounding.
-fn emergency_limit(caps: &PowerCaps, current: u32) -> IsgResult<Option<u32>> {
+pub fn emergency_limit(caps: &PowerCaps, current: u32) -> IsgResult<Option<u32>> {
     if caps.min_mw > caps.max_mw || caps.default_mw == 0 || caps.step_mw == Some(0) {
         return Err(IsgError::invalid(
             "invalid device power bounds, default or step",

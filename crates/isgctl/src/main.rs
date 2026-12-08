@@ -1,10 +1,14 @@
+mod accept;
 mod args;
 mod client;
 mod input;
+#[cfg(unix)]
 mod live;
 mod offline;
 mod options;
 mod output;
+mod recording;
+mod v03;
 
 use args::{Action, Cli, CompletionShell, Task};
 use clap::{CommandFactory, Parser};
@@ -61,8 +65,16 @@ async fn main() -> ExitCode {
         Err(e) => return failure(Error::Input(e), cli.json, stream, 2),
     };
     let mut out = io::stdout().lock();
+    let socket = cli
+        .socket
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new(isg_protocol::DEFAULT_SOCKET));
     let result = match task {
-        Task::Rpc(call) => client::run(&cli.socket, &call, cli.json, &mut out).await,
+        Task::Rpc(call) => client::run(socket, &call, cli.json, &mut out).await,
+        Task::Accept(options) => accept::run(socket, options, cli.json, &mut out).await,
+        Task::Download(options) => recording::download(socket, options, cli.json, &mut out).await,
+        Task::Replay(options) => recording::replay(options, cli.json, &mut out),
+        Task::Serve(options) => v03::serve(cli.socket.as_deref(), options).await,
         Task::Local(local) => local.emit(cli.json, &mut out),
         Task::Completions(shell) => completions(shell, cli.json, &mut out).map_err(Error::Output),
     };

@@ -27,7 +27,7 @@ isg-sim program --socket /tmp/isg-test/device.sock --event '{"device":"gpu-a","d
 
 普通设备调用最多接收 1 MiB 的序列化响应，整次交换限时 15 秒。`inspect` 可接收 128 MiB，限时 120 秒，供测试读取较长的设备日志。每片须有有效内容。接收端同时限制分片的数量和实际传输字节，超限或超时会关闭该连接并报告具体原因。
 
-`isg-sim scanner --input FILE` 接受三种脚本。库模型的 `input` 使用第 14 章四锚点用例的数据，外层为 `{"mode":"library_model","device":"gpu-a","input":...}`。驱动回放接受具名事件，压力模型接受每轮布尔结果。
+`isg-sim scanner --input FILE` 也保留既有三种脚本。库模型的 `input` 使用第 14 章四锚点用例的数据，外层为 `{"mode":"library_model","device":"gpu-a","input":...}`。驱动回放接受具名事件，压力模型接受每轮布尔结果。
 
 ```json
 {"mode":"driver_blackbox","events":[{"event":"start","accepted":true},{"event":"callback","registered":false},{"event":"progress","percent":44},{"event":"cancel","accepted":true},{"event":"complete","status":"cancelled","summary":{}}]}
@@ -38,4 +38,35 @@ isg-sim program --socket /tmp/isg-test/device.sock --event '{"device":"gpu-a","d
 ```
 
 `cargo test -p isg-sim` 从[公开场景](../../docs/discovery/deep/14-virtual-hardware-simulator-spec.md)读取总线与 Scanner 的冻结输入和期望。Linux 进程测试额外检查设备所有者在客户端收到 SIGKILL 后仍保留手动风扇、功率设置和实际请求归属。涉及 isgd 与 systemd 的恢复验收使用工作区集成夹具。
+
+## 通过守护进程扫描虚拟 GPU
+
+在已有的模拟守护进程上使用 `isgctl scan start`。也可将 `{"mode":"device_model","device":"gpu-a"}` 存成 JSON，通过 `isg-sim scanner --input FILE` 离线运行相同的设备模型和扫描引擎。可选的 `model`、`limits` 分别设置硬件模型和用户中止阈值。输出中的 `progress` 为扫描结果，`equipment.load_history` 保存设备实际执行的合成负载轮次。
+
+每张虚拟卡有 256 个 750–1005 mV 的节点、独立的非线性基础频率曲线和可读回的节点锁。默认量化网格为 10 MHz，各锚点的稳定余量依次为 130、110、100、70 MHz。节点 2、76、150、225 之间的临界偏移按平滑三次曲线变化。单节点试探向下量化，整表写入和恢复使用逐节点整数 MHz。默认完整扫描得到 90、70、60、30 MHz，随后独立压力测试每轮检查全部 256 行。所有数值均为合成设备参数。
+
+可在扫描前通过设备观察端配置量子、四点临界偏移和额外薄弱节点。例如下面的设置会让第 35 行在全曲线压力测试中产生计算错误。恢复前的非均匀偏移和锁还可以通过 `scanner_baseline` 事件的 `offsets_mhz`（正好 256 个整数）与 `lock` 设置。
+
+```sh
+isg-sim program --socket /tmp/isg-test/device.sock --event '{"event":"scanner_config","model":{"quantum_mhz":7,"anchor_headroom_mhz":[105,84,98,70],"weak_nodes":[{"index":35,"headroom_mhz":0}]}}'
+```
+
+`faults` 中的 `round` 从最近一次配置后的第一次负载起计数，可以指定 `computation_error`、`xid`、`thermal_throttle`、`power_throttle`、`voltage_limit`、`stale_telemetry` 或 `disconnect`。比如 `{"event":"scanner_config","model":{"faults":[{"round":1,"effect":"xid"}]}}` 会记录一次 Xid 并结束负载。GPU 仍可接受独立的恢复写入。`disconnect` 会使原句柄失效。`restore_fault` 可取 `reject`、`mismatch` 或 `readback_failure`，`restore_fault_after_round` 可将该故障推迟到已有负载之后。`stuck_readback` 可使单节点试探始终读到原档位。
+
+每轮负载按传入预算推进设备时钟，最短为 5000 ms。检查 `inspect` 输出的 `devices[].scanner.load_history` 可见最近 128 轮的采集时间、实测模拟时钟、逐点或整表覆盖、温度、输入功率和故障。普通遥测的 `graphics.clock` 读到负载时钟。扫描恢复只写回保存的完整曲线和锁，随后独立读回原始设备。设备随后执行标准功率读回，可以核对扫描途中由 Safeguard+ 收紧的功率帽。
+
+## 被动 PSU 输入
+
+生成器提供 `normal`、`single-pin-overcurrent`、`six-pin-imbalance` 和 `disconnect` 四种 JSONL 输入流，使用 SDK 的合成报告编码和纳秒时钟。正常边界样本最高为 12,000 mA，六针最大差为 5500 mA。单针样本有一针达到 12,001 mA。针差样本为 5501 mA 且所有针都低于单针限值。两个接口与固件告警各自独立。断开在 125 ms 发出，保留上次真实采样时间。现成的四份输入存放于 [fixtures/hid](fixtures/hid)。
+
+```sh
+isg-sim hid-replay --scenario six-pin-imbalance --output psu-imbalance.jsonl
+isg-sim hid-replay --scenario disconnect
+```
+
+在线模拟设备可用 `program` 的 `passive_hid` 事件接收单条 SDK 输入记录。设备时钟必须已到达采集时刻。下面的固件输入在记录的纳秒时刻到达插口 1（设备视图 `c0`），软件六针电流仍由独立的 currents 报告提供。
+
+```sh
+isg-sim program --socket /tmp/isg-test/device.sock --event '{"event":"passive_hid","record":{"kind":"input","version":1,"synthetic":true,"at_mono_ns":0,"connector":1,"input_kind":"firmware_alarm","report":[2,1,1]}}'
+```
 

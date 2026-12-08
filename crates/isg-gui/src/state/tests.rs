@@ -510,7 +510,8 @@ fn poll_each_selected_card_with_cursor_and_never_duplicate_an_inflight_poll() {
             "watchdog-status",
             "status",
             "safeguard-detail",
-            "bootguard-status"
+            "bootguard-status",
+            "scan-status"
         ]
     );
     deliver(&mut s, Poll::Telemetry, delta(19, 100, true, vec![]), now);
@@ -536,4 +537,44 @@ fn poll_each_selected_card_with_cursor_and_never_duplicate_an_inflight_poll() {
         methods.iter().any(|s| s == "safeguard-detail")
             && methods.iter().any(|s| s == "bootguard-status")
     );
+}
+
+#[test]
+fn scanner_poll_and_global_recording_respect_identity_and_role() {
+    let now = Instant::now();
+    let mut monitor = store(false, false, true);
+    assert!(monitor.request("plugins", "plugin-list", json!({}), false));
+    assert!(!monitor.request("record", "record-start", json!({}), false));
+    assert!(!monitor.request(
+        "cancel",
+        "scan-cancel",
+        json!({"device": A, "job_id": 1}),
+        false
+    ));
+    let mut admin = store(false, true, true);
+    assert!(admin.request("record", "record-start", json!({}), false));
+    assert!(!admin.request("wrong-card", "scan-start", json!({"device": B}), false));
+    let mut observed = ScanProgress {
+        device: A.parse().unwrap(),
+        job_id: Some(1),
+        phase: isg_protocol::ScanPhase::Probe,
+        limits: Default::default(),
+        anchor: Some(0),
+        voltage_mv: None,
+        frequency_mhz: None,
+        quantum_mhz: Some(10),
+        anchors: vec![],
+        confidence_pct: None,
+        restored: false,
+        reason: None,
+        curve: None,
+    };
+    deliver(&mut monitor, Poll::Scanner, &observed, now);
+    assert_eq!(monitor.scan.as_ref(), Some(&observed));
+    observed.device = B.parse().unwrap();
+    deliver(&mut monitor, Poll::Scanner, &observed, now);
+    assert!(monitor.scan.is_none());
+    assert_eq!(monitor.scan_error.as_ref().unwrap().code, -32010);
+    monitor.select(&B.parse().unwrap());
+    assert!(monitor.scan_error.is_none());
 }

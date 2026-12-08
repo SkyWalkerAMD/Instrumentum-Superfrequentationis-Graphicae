@@ -1,26 +1,27 @@
-module isg 1.0;
+module isg 1.1;
 
 require {
-    attribute domain, file_type, exec_type, entry_type, userdomain;
+    attribute domain, file_type, exec_type, entry_type, userdomain, device_node;
     attribute non_security_file_type, non_auth_file_type, systemd_unit_file_type;
     role system_r;
     type init_t, kernel_t, init_var_run_t, root_t, var_t, var_lib_t, var_run_t;
     type device_t, urandom_device_t, xserver_misc_device_t, sysfs_t;
     type proc_t, sysctl_t, sysctl_kernel_t, etc_t, passwd_file_t;
     type system_dbusd_t, system_dbusd_var_run_t, systemd_logind_t;
-    type systemd_logind_inhibit_var_run_t, systemd_systemctl_exec_t;
-    type bin_t, lib_t, usr_t, null_device_t;
+    type systemd_logind_inhibit_var_run_t;
+    type bin_t, lib_t, usr_t, tmpfs_t;
     class process { transition fork getattr getcap getsched signal signull sigkill sigchld };
     class process2 { nnp_transition nosuid_transition };
     class capability sys_admin;
     class fd use;
+    class filesystem getattr;
     class service { start stop status };
     class system status;
     class dir { add_name create getattr lock open read remove_name rmdir search setattr write };
     class file { append create entrypoint execute execute_no_trans getattr lock map open read rename setattr unlink write };
     class lnk_file { getattr read };
     class chr_file { getattr ioctl map open read write };
-    class fifo_file { getattr ioctl read write };
+    class fifo_file { getattr write };
     class sock_file { create getattr setattr unlink write };
     class unix_stream_socket { accept bind connect connectto create getattr getopt ioctl listen read setopt shutdown write };
     class unix_dgram_socket { connect create getattr sendto write };
@@ -43,6 +44,12 @@ type isg_sim_runtime_t, file_type, non_security_file_type, non_auth_file_type, i
 type isgd_socket_t, file_type, non_security_file_type, non_auth_file_type;
 type isgd_lock_t, file_type, non_security_file_type, non_auth_file_type;
 type isg_plugin_runtime_t, file_type, non_security_file_type, non_auth_file_type, isg_service_runtime;
+type isg_plugin_socket_t, file_type, non_security_file_type, non_auth_file_type;
+type isg_plugin_mountpoint_t, file_type, non_security_file_type, non_auth_file_type;
+type isg_plugin_input_t, file_type, non_security_file_type, non_auth_file_type;
+# udev selects the device through an administrator's physical binding.
+type isg_plugin_hid_device_t, device_node;
+type isgd_unit_t, file_type, non_security_file_type, non_auth_file_type, systemd_unit_file_type;
 type isg_plugin_unit_t, file_type, non_security_file_type, non_auth_file_type, systemd_unit_file_type;
 type isgd_state_t, file_type, non_security_file_type, non_auth_file_type, isg_service_state;
 type isg_sim_state_t, file_type, non_security_file_type, non_auth_file_type, isg_service_state;
@@ -79,8 +86,11 @@ type_transition init_t var_run_t:dir isgd_runtime_t "isg";
 type_transition init_t var_run_t:dir isg_sim_runtime_t "isg-sim";
 allow init_t isg_service_state:dir { create getattr open read search setattr };
 allow init_t isg_service_runtime:dir { add_name create getattr open read remove_name rmdir search setattr write };
-allow init_t { isg_service_runtime isgd_socket_t }:sock_file { getattr unlink };
+allow init_t { isg_service_runtime isgd_socket_t isg_plugin_socket_t }:sock_file { getattr unlink };
 allow init_t isgd_lock_t:file { getattr unlink };
+# PID 1 uses mknodat(S_IFREG) before binding this socket into a private /run.
+type_transition init_t isgd_runtime_t:file isg_plugin_mountpoint_t "provider.sock";
+allow init_t isg_plugin_mountpoint_t:file create;
 
 allow isgd_t isgd_state_t:dir { add_name create getattr open read remove_name rmdir search setattr write };
 allow isgd_t isgd_state_t:file { append create getattr lock open read rename setattr unlink write };
@@ -121,33 +131,69 @@ allow isg_sim_t proc_t:lnk_file { getattr read };
 allow isg_sim_t { self isgd_t }:dir search;
 allow isg_sim_t { self isgd_t }:file { getattr open read };
 
-# Only isg-plugin-*.service unit fragments installed by the administrator are
-# labeled for start/stop. systemctl executes within the existing daemon domain.
-allow isgd_t systemd_systemctl_exec_t:file { execute execute_no_trans getattr map open read };
-allow isgd_t init_var_run_t:dir { getattr search };
-allow isgd_t init_var_run_t:sock_file write;
+# NSS may traverse /run/systemd to reach the distribution user database.
+allow isgd_t init_var_run_t:dir search;
+allow isgd_t init_t:dir search;
+# The daemon compares the device and inode of / with /proc/1/root.
+allow isgd_t init_t:lnk_file read;
 allow isgd_t init_t:system status;
+# PID 1 attests the daemon's own MainPID and sandbox using its vendor fragment.
+allow isgd_t isgd_unit_t:service status;
+# Only administrator-installed isg-plugin-*.service units carry the type
+# on which the daemon can request a start or stop through PID 1's system bus.
 allow isgd_t isg_plugin_unit_t:service { start stop status };
 allow isgd_t systemd_unit_file_type:dir { getattr search };
 allow isgd_t { bin_t lib_t usr_t etc_t }:dir { getattr search };
 # systemd 239 exposes ExecStart prefixes in the installed unit text.
 allow isgd_t isg_plugin_unit_t:file { getattr open read };
 allow isgd_t isg_plugin_exec_t:file { getattr open read };
-allow isgd_t self:fifo_file { getattr ioctl read write };
-allow isgd_t self:process sigkill;
-allow isgd_t null_device_t:chr_file { getattr open read write };
+# Linux labels the managed provider's /proc/PID and status with its process type.
+allow isgd_t isg_plugin_t:dir search;
+allow isgd_t isg_plugin_t:file { getattr open read };
 type_transition isgd_t isgd_runtime_t:dir isg_plugin_runtime_t;
 allow isgd_t isg_plugin_runtime_t:dir { add_name create getattr open read remove_name rmdir search setattr write };
-allow isgd_t isg_plugin_runtime_t:sock_file { create getattr setattr unlink write };
-allow isg_plugin_t { var_run_t isgd_runtime_t isg_plugin_runtime_t }:dir search;
-allow isg_plugin_t isg_plugin_runtime_t:sock_file { getattr write };
+type_transition isgd_t isg_plugin_runtime_t:sock_file isg_plugin_socket_t "provider.sock";
+allow isgd_t isg_plugin_socket_t:sock_file { create getattr setattr unlink write };
+allow isg_plugin_t { var_run_t isgd_runtime_t isg_plugin_runtime_t tmpfs_t }:dir { getattr search };
+# write is the kernel's connect permission on a Unix socket inode. The daemon
+# verifies the managed PID, UID and GID before accepting any provider data.
+allow isg_plugin_t isg_plugin_socket_t:sock_file { getattr write };
 allow isg_plugin_t self:unix_stream_socket { connect create getattr getopt read setopt shutdown write };
 allow isg_plugin_t isgd_t:unix_stream_socket connectto;
 
+# Only administrator-installed replay inputs and passive HID bindings get this
+# label. Each provider uses its own group and directory permissions.
+allow isg_plugin_t { root_t etc_t isgd_conf_t isg_plugin_input_t device_t }:dir { getattr search };
+allow isg_plugin_t isg_plugin_input_t:file { getattr open read };
+allow isg_plugin_t isg_plugin_hid_device_t:chr_file { getattr open read };
+# The unit exposes only the two validated, read-only sysfs file binds under
+# its private /run. The provider has no directory traversal grant on sysfs.
+allow isg_plugin_t sysfs_t:file { getattr open read };
+allow isg_plugin_t sysfs_t:filesystem getattr;
+
 # Kernel boot ID, NSS local group database and root-owned provider manifests.
 allow isgd_t { sysctl_t sysctl_kernel_t etc_t isgd_conf_t }:dir search;
+# The manifest loader verifies the owner and mode of every path component.
+allow isgd_t isgd_conf_t:dir getattr;
 allow isgd_t { sysctl_kernel_t etc_t passwd_file_t isgd_conf_t }:file { getattr open read };
 allow isgd_t etc_t:lnk_file { getattr read };
+
+# nss-systemd enumerates the distribution's local user database endpoints.
+optional {
+    require { type systemd_userdbd_runtime_t; }
+    allow isgd_t systemd_userdbd_runtime_t:dir { getattr open read search };
+    # EL10 publishes DropIn and NameServiceSwitch as aliases of the multiplexer.
+    allow isgd_t systemd_userdbd_runtime_t:lnk_file read;
+    allow isgd_t systemd_userdbd_runtime_t:sock_file write;
+    # PID 1 can inherit the io.systemd.DynamicUser listening socket with a
+    # kernel_t peer SID. Named connections also need the socket inode above.
+    allow isgd_t kernel_t:unix_stream_socket connectto;
+}
+optional {
+    require { type systemd_userdbd_runtime_t, systemd_userdbd_t; }
+    # EL10's public NSS multiplexer has a systemd_userdbd_t listening socket.
+    allow isgd_t systemd_userdbd_t:unix_stream_socket connectto;
+}
 
 # NVML probes driver and PCI topology, then talks to devices labeled by EL.
 # The unit also restricts device opens to the NVIDIA frontend character major.

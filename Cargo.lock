@@ -1266,7 +1266,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isg-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "isg-protocol",
  "libc",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "isg-fan-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "isg-protocol",
  "serde",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "isg-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "eframe",
@@ -1297,17 +1297,19 @@ dependencies = [
  "egui_plot",
  "isg-fan-engine",
  "isg-protocol",
+ "isg-telemetry-bus",
  "isg-vf-engine",
  "nix",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "zbus",
 ]
 
 [[package]]
 name = "isg-nvml-hal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "isg-nvml-loader",
  "isg-protocol",
@@ -1320,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "isg-nvml-loader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "isg-protocol",
  "libloading",
@@ -1328,44 +1330,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "isg-protocol"
-version = "0.2.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "isg-safeguard-engine"
-version = "0.2.0"
-dependencies = [
- "isg-protocol",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "isg-sim"
-version = "0.2.0"
-dependencies = [
- "clap",
- "isg-fan-engine",
- "isg-nvml-hal",
- "isg-protocol",
- "isg-safeguard-engine",
- "isg-telemetry-bus",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "isg-telemetry-bus"
-version = "0.2.0"
+name = "isg-plugin-sdk"
+version = "0.3.0"
 dependencies = [
  "isg-protocol",
  "nix",
@@ -1376,8 +1342,68 @@ dependencies = [
 ]
 
 [[package]]
+name = "isg-protocol"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "isg-safeguard-engine"
+version = "0.3.0"
+dependencies = [
+ "isg-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "isg-scanner-engine"
+version = "0.3.0"
+dependencies = [
+ "isg-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "isg-sim"
+version = "0.3.0"
+dependencies = [
+ "clap",
+ "isg-fan-engine",
+ "isg-nvml-hal",
+ "isg-plugin-sdk",
+ "isg-protocol",
+ "isg-safeguard-engine",
+ "isg-scanner-engine",
+ "isg-telemetry-bus",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "isg-telemetry-bus"
+version = "0.3.0"
+dependencies = [
+ "isg-plugin-sdk",
+ "isg-protocol",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "isg-vf-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "isg-protocol",
  "serde",
@@ -1387,13 +1413,15 @@ dependencies = [
 
 [[package]]
 name = "isgctl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",
  "crossterm",
  "isg-fan-engine",
+ "isg-plugin-sdk",
  "isg-protocol",
+ "isg-telemetry-bus",
  "isg-vf-engine",
  "serde",
  "serde_json",
@@ -1402,15 +1430,17 @@ dependencies = [
 
 [[package]]
 name = "isgd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "futures-util",
  "isg-config",
  "isg-fan-engine",
  "isg-nvml-hal",
+ "isg-plugin-sdk",
  "isg-protocol",
  "isg-safeguard-engine",
+ "isg-scanner-engine",
  "isg-sim",
  "isg-telemetry-bus",
  "isg-vf-engine",

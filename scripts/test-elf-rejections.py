@@ -94,3 +94,9 @@ if __name__ == "__main__":
         info.write_text(original.replace("rust_inputs_sha256=" + digest, "rust_inputs_sha256=" + changed))
         checksums(directory)
         must_reject(directory, "Rust input digest differs from source tree")
+
+        recipe = re.search(r"^release_recipe_sha256=([0-9a-f]{64})$", original, re.MULTILINE).group(1)
+        changed = ("0" if recipe[0] != "0" else "1") + recipe[1:]
+        info.write_text(original.replace("release_recipe_sha256=" + recipe, "release_recipe_sha256=" + changed))
+        checksums(directory)
+        must_reject(directory, "release recipe digest differs from source tree")

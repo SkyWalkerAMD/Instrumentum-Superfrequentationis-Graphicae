@@ -7,7 +7,7 @@ use clap::Args;
 use isg_fan_engine::{FanController, DEFAULT_INTERVAL_MS};
 use isg_protocol::{FanCaps, FanMode, FanPoint, FanPolicy, VfCurve, VfLock, VfPoint};
 use serde_json::{json, Value};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,8 +87,23 @@ impl LocalResult {
 
 // Stage beside the selected file so replacement is atomic, including an in-place edit.
 fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (path, permissions) = match fs::metadata(path) {
+    let (path, permissions) = destination(path)?;
+    let mut staged = StagedFile::create(path)?;
+    staged.file()?.write_all(bytes)?;
+    staged.file()?.write_all(b"\n")?;
+    if let Some(permissions) = permissions {
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::Permissions::from_mode(permissions.mode() & 0o777)
+        };
+        staged.file()?.set_permissions(permissions)?;
+    }
+    staged.commit()
+}
+
+fn destination(path: &Path) -> io::Result<(PathBuf, Option<fs::Permissions>)> {
+    Ok(match fs::metadata(path) {
         Ok(meta) if meta.is_file() => (fs::canonicalize(path)?, Some(meta.permissions())),
         Ok(_) => {
             return Err(io::Error::new(
@@ -106,51 +121,82 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
             (path.to_owned(), None)
         }
         Err(e) => return Err(e),
-    };
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("expected a file path"))?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    })
+}
+
+pub(crate) struct StagedFile {
+    target: PathBuf,
+    staging: PathBuf,
+    handle: Option<File>,
+    committed: bool,
+}
+
+impl StagedFile {
+    pub(crate) fn private(path: &Path) -> io::Result<Self> {
+        Self::create(destination(path)?.0)
     }
-    for _ in 0..32 {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let staging = parent.join(format!(".isgctl-{}-{id}.tmp", std::process::id()));
-        if staging == path {
-            continue;
+
+    fn create(path: PathBuf) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("expected a file path"))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        let mut file = match options.open(&staging) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            result => result?,
-        };
-        let wrote = (|| {
-            file.write_all(bytes)?;
-            file.write_all(b"\n")?;
-            if let Some(mut permissions) = permissions {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    permissions.set_mode(permissions.mode() & 0o777);
-                }
-                file.set_permissions(permissions)?;
+        for _ in 0..32 {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let staging = parent.join(format!(".isgctl-{}-{id}.tmp", std::process::id()));
+            if staging == path {
+                continue;
             }
-            file.sync_all()
-        })();
-        drop(file);
-        let result = wrote.and_then(|()| fs::rename(&staging, &path));
-        if result.is_err() {
-            let _ = fs::remove_file(&staging);
+            let file = match options.open(&staging) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            };
+            return Ok(Self {
+                target: path,
+                staging,
+                handle: Some(file),
+                committed: false,
+            });
         }
-        return result;
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "cannot reserve a temporary output file",
+        ))
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "cannot reserve a temporary output file",
-    ))
+
+    pub(crate) fn file(&mut self) -> io::Result<&mut File> {
+        self.handle
+            .as_mut()
+            .ok_or_else(|| io::Error::other("staged file already closed"))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.staging
+    }
+
+    pub(crate) fn commit(mut self) -> io::Result<()> {
+        self.file()?.sync_all()?;
+        drop(self.handle.take());
+        fs::rename(&self.staging, &self.target)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        drop(self.handle.take());
+        if !self.committed {
+            let _ = fs::remove_file(&self.staging);
+        }
+    }
 }
 
 fn preview_caps(index: u32, min_percent: u8, max_percent: u8) -> FanCaps {

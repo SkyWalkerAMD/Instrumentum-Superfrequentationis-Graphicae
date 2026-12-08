@@ -8,7 +8,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-fn open_connection(
+pub(super) fn open_connection(
     tx: &ipc::Control,
     frames: &watch::Receiver<Option<Arc<ipc::Publication>>>,
     group: Option<libc::gid_t>,
@@ -18,7 +18,7 @@ fn open_connection(
     client
 }
 
-async fn call(s: &mut UnixStream, method: &str, params: Value) -> Value {
+pub(super) async fn call(s: &mut UnixStream, method: &str, params: Value) -> Value {
     write_frame(
         s,
         &json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}),
@@ -37,7 +37,7 @@ async fn result_frame(s: &mut UnixStream) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn worker_poll(tx: &ipc::Control) {
+pub(super) async fn worker_poll(tx: &ipc::Control) {
     let (send, done) = oneshot::channel();
     tx.send(ipc::Work::Poll(send)).await.unwrap();
     done.await.unwrap();
@@ -489,8 +489,16 @@ fn desktop_deadlines_use_linux_boottime_and_refuse_a_foreign_virtual_clock() {
     let mut simulated = rig.open();
     let cap = simulated.cap(&a()).unwrap();
     let real = ConfigStore::open(&rig.dir.path().join("clock-state")).unwrap();
-    let mut clock_service =
-        service::Service::new(Options::try_parse_from(["isgd"]).unwrap(), real).unwrap();
+    let mut clock_service = service::Service::new(
+        Options::try_parse_from([
+            "isgd",
+            "--state-dir",
+            rig.dir.path().join("clock-state").to_str().unwrap(),
+        ])
+        .unwrap(),
+        real,
+    )
+    .unwrap();
     clock_service.caps.push(cap.clone());
     clock_service
         .store

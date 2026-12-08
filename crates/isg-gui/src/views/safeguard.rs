@@ -177,7 +177,7 @@ fn flag(ui: &mut Ui, name: &str, label: &str, color: Color32) {
     );
 }
 
-fn connector(ui: &mut Ui, connector: &ConnectorStatus, now: Option<u64>) {
+pub(super) fn connector(ui: &mut Ui, connector: &ConnectorStatus, now: Option<u64>) {
     let policy = connector
         .policy
         .as_ref()

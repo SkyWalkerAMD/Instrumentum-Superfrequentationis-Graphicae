@@ -39,7 +39,8 @@ def main():
                 data = source.read_bytes()
                 header = tarfile.TarInfo(name)
                 hook = name in {"packaging/deb/postinst", "packaging/deb/prerm", "packaging/deb/postrm"}
-                header.mode = 0o755 if name.endswith(".sh") or hook else 0o644
+                shebang = data.startswith(b"#!") and data[2:256].lstrip(b" \t").startswith(b"/")
+                header.mode = 0o755 if name.endswith(".sh") or hook or shebang else 0o644
                 header.size = len(data)
                 tar.addfile(header, io.BytesIO(data))
         os.replace(str(staged), str(output))

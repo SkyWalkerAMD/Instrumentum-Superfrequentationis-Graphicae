@@ -15,6 +15,10 @@ mod os;
 #[cfg(target_os = "linux")]
 mod plugins;
 #[cfg(target_os = "linux")]
+mod recording;
+#[cfg(target_os = "linux")]
+mod scanner;
+#[cfg(target_os = "linux")]
 mod scenario;
 #[cfg(target_os = "linux")]
 mod service;
@@ -108,6 +112,7 @@ async fn run(opts: Options) -> Result<(), Box<dyn std::error::Error + Send + Syn
         if store.trials()?.is_empty()
             && store.owned_fans()?.is_empty()
             && store.optional_caps()?.is_empty()
+            && scanner::journal::read(&opts.state_dir)?.is_empty()
         {
             return Ok(());
         }
@@ -125,7 +130,10 @@ async fn run(opts: Options) -> Result<(), Box<dyn std::error::Error + Send + Syn
     let plugin_root = socket.parent().unwrap_or(&opts.runtime_dir).to_path_buf();
     let manifest_paths = opts.plugin_manifest.clone();
     let (listener, _socket_guard) = os::SocketPath::bind(&socket, 0o666)?;
-    let service = service::Service::new(opts, store)?;
+    let mut service = service::Service::new(opts, store)?;
+    let registry = plugins::Registry::new(&manifests);
+    service.plugins = registry.clone();
+    let scan_activity = service.scan_activity.subscribe();
     let gate = service.suspend_gate.clone();
     let (control, rx) = mpsc::channel(40);
     let (frames, publications) = watch::channel(None);
@@ -142,9 +150,11 @@ async fn run(opts: Options) -> Result<(), Box<dyn std::error::Error + Send + Syn
     let mut int = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
     let poll = tokio::spawn(ipc::polling(control.clone()));
+    let scan_poll = tokio::spawn(ipc::scan_polling(control.clone(), scan_activity));
     let dbus = tokio::spawn(logind::run(control.clone(), gate.clone()));
     let mut providers = plugins::supervise(
         manifests,
+        registry,
         plugin_root.clone(),
         control.clone(),
         transitions.clone(),
@@ -162,11 +172,12 @@ async fn run(opts: Options) -> Result<(), Box<dyn std::error::Error + Send + Syn
                         clients.abort_all();
                         while clients.join_next().await.is_some() {}
                         let(a,b)=oneshot::channel();
-                        if control.send(Work::Reload(a)).await.is_err(){break;}
+                        let registry = plugins::Registry::new(&m);
+                        if control.send(Work::Reload(registry.clone(),a)).await.is_err(){break;}
                         match b.await?{
                             Ok(())=>{
                                 plugins::stop(providers).await;
-                                providers=plugins::supervise(m,plugin_root.clone(),control.clone(),transitions.clone(),publications.clone());
+                                providers=plugins::supervise(m,registry,plugin_root.clone(),control.clone(),transitions.clone(),publications.clone());
                                 gid=g;
                             }
                             Err(e)=>tracing::warn!(error=%e,"reload failed"),
@@ -188,6 +199,7 @@ async fn run(opts: Options) -> Result<(), Box<dyn std::error::Error + Send + Syn
     gate.store(true, std::sync::atomic::Ordering::Release);
     clients.abort_all();
     poll.abort();
+    scan_poll.abort();
     dbus.abort();
     let (a, b) = oneshot::channel();
     control

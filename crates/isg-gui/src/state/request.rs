@@ -1,6 +1,6 @@
 use super::{DraftKey, Poll};
 use isg_protocol::{
-    Command, DesktopCommand, PciBdf, ProfileRequest, Request, RpcError, TelemetryCursor,
+    Command, DesktopCommand, PciBdf, ProfileRequest, Request, RpcError, TelemetryCursor, V03Command,
 };
 use serde_json::Value;
 use std::io::{self, Write};
@@ -85,7 +85,15 @@ pub(crate) fn classify(call: &RpcCall, device: Option<&DraftKey>) -> Result<Poli
         .map(str::parse::<PciBdf>)
         .transpose()
         .map_err(|e| RpcError::new(-32602, e))?;
-    let (write, sim_only) = if let Some(cmd) = DesktopCommand::decode(&request) {
+    let mut global_write = false;
+    let (write, sim_only) = if let Some(cmd) = V03Command::decode(&request) {
+        let cmd = cmd?;
+        global_write = matches!(
+            cmd,
+            V03Command::PluginRegister(_) | V03Command::RecordStart(_) | V03Command::RecordStop(_)
+        );
+        (cmd.requires_write(), false)
+    } else if let Some(cmd) = DesktopCommand::decode(&request) {
         let cmd = cmd?;
         (
             cmd.requires_write(),
@@ -113,7 +121,7 @@ pub(crate) fn classify(call: &RpcCall, device: Option<&DraftKey>) -> Result<Poli
         }
         (cmd.requires_write(), matches!(cmd, Command::SimInject(_)))
     };
-    if (write && target.is_none())
+    if (write && !global_write && target.is_none())
         || target
             .as_ref()
             .is_some_and(|bdf| device.is_none_or(|d| &d.bdf != bdf))

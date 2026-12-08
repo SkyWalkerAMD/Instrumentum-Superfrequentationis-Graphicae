@@ -1,3 +1,7 @@
 # Mark NVIDIA PCI display controllers for inventory. Permissions and driver
 # binding follow the host's existing rules. The control endpoint is isgd.sock.
 SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03*", ENV{ISG_GPU_CANDIDATE}="1"
+
+# A site rule selects a verified passive device and its dedicated plugin group.
+SUBSYSTEM=="hidraw", ENV{ISG_PASSIVE_HID}=="1", TAG-="uaccess", OWNER="root", MODE="0440"
+SUBSYSTEM=="hidraw", ENV{ISG_PASSIVE_HID}=="1", TEST=="/usr/share/selinux/packages/isg.pp", SECLABEL{selinux}="system_u:object_r:isg_plugin_hid_device_t:s0"

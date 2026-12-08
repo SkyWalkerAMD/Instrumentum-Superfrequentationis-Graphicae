@@ -113,6 +113,7 @@ pub fn gpu_sources(d: &Gpu) -> Vec<Source> {
         "nvmlDeviceGetTemperature",
         if b { 48.0 } else { 45.0 },
     );
+    push("gpu", "voltage", "mV", "", 750.0);
     if !b {
         push(
             "memory",
@@ -260,7 +261,9 @@ pub fn gpu_readings(
             if supported {
                 s.first_read(now)
             }
-            let provider = if s.metric == "mechanical_rpm" {
+            let provider = if s.metric == "voltage" {
+                "sim.scanner"
+            } else if s.metric == "mechanical_rpm" {
                 "sim.tachometer"
             } else {
                 "sim.nvml"
@@ -274,6 +277,108 @@ pub fn gpu_readings(
             )
         })
         .collect()
+}
+
+fn voltage_input(sources: &mut Vec<Source>, initial_mv: u32) -> &mut Source {
+    let index = sources
+        .iter()
+        .position(|s| s.metric == "voltage")
+        .unwrap_or_else(|| {
+            // Snapshots written before the simulated V/F model had no voltage sensor.
+            sources.push(Source::new(
+                "gpu",
+                "voltage",
+                "mV",
+                "",
+                Some(f64::from(initial_mv)),
+            ));
+            sources.len() - 1
+        });
+    &mut sources[index]
+}
+
+pub(crate) fn select_voltage(sources: &mut Vec<Source>, mv: u32, now: u64) {
+    let source = voltage_input(sources, mv);
+    if !source.scripted
+        && matches!(source.status, SampleStatus::Pending | SampleStatus::Ok)
+        && (source.raw != Some(f64::from(mv)) || source.at.is_none())
+    {
+        source.capture(Some(f64::from(mv)), now);
+    }
+}
+
+pub(crate) fn scan_inputs(
+    sources: &mut Vec<Source>,
+    symbols: &BTreeSet<String>,
+    now: u64,
+    mv: u32,
+) -> IsgResult<isg_scanner_engine::ScanObservation> {
+    voltage_input(sources, mv);
+    let mut measure = |key: &str, scale: f64| -> IsgResult<u32> {
+        let source = sources
+            .iter_mut()
+            .find(|s| s.metric == key)
+            .ok_or_else(|| IsgError::unsupported("scan sensor missing"))?;
+        if !source.symbol.is_empty() && !symbols.contains(&source.symbol) {
+            return Err(IsgError::unsupported(format!(
+                "scan sensor {key} unavailable"
+            )));
+        }
+        if !source.scripted
+            && matches!(source.status, SampleStatus::Pending | SampleStatus::Ok)
+            && source.at != Some(now)
+        {
+            // A direct acquisition of the virtual register. Scripted acquisitions retain
+            // their supplied source timestamp, including timeouts and missing samples.
+            source.capture(source.raw, now);
+        }
+        if source.stale(now) {
+            return Err(IsgError::new(
+                ErrorKind::Stale,
+                format!("stale scan sensor {key}"),
+            ));
+        }
+        let value = source
+            .value
+            .ok_or_else(|| IsgError::new(ErrorKind::Unavailable, "scan sensor missing value"))?
+            * scale;
+        if !value.is_finite() || !(0.0..=f64::from(u32::MAX)).contains(&value) {
+            return Err(IsgError::new(
+                ErrorKind::Readback,
+                "invalid scan sensor value",
+            ));
+        }
+        Ok(value.round() as u32)
+    };
+    Ok(isg_scanner_engine::ScanObservation {
+        temp_mc: measure("gpu_temperature", 1000.0)?,
+        power_mw: measure("power_usage", 1.0)?,
+        voltage_mv: measure("voltage", 1.0)?,
+    })
+}
+
+pub(crate) fn update_scan_inputs(
+    sources: &mut Vec<Source>,
+    now: u64,
+    observed: isg_scanner_engine::ScanObservation,
+    actual_mhz: i32,
+    thermal: bool,
+) {
+    voltage_input(sources, observed.voltage_mv);
+    for (key, value) in [
+        ("gpu_temperature", f64::from(observed.temp_mc) / 1000.0),
+        ("power_usage", f64::from(observed.power_mw)),
+        ("voltage", f64::from(observed.voltage_mv)),
+        ("graphics.clock", f64::from(actual_mhz)),
+        ("thermal_limit_active", f64::from(u8::from(thermal))),
+    ] {
+        let Some(source) = sources.iter_mut().find(|s| s.matches(key)) else {
+            continue;
+        };
+        if !source.scripted && matches!(source.status, SampleStatus::Pending | SampleStatus::Ok) {
+            source.capture(Some(value), now);
+        }
+    }
 }
 pub fn capture_gpu(sources: &mut Vec<Source>, key: &str, value: f64, now: u64) -> IsgResult<()> {
     if !value.is_finite() {
@@ -364,6 +469,8 @@ pub struct Connector {
     pub scripted: bool,
     #[serde(default)]
     pub report_sequences: [u64; 2],
+    #[serde(default)]
+    pub last_passive_input: [Option<isg_plugin_sdk::HidRecord>; 2],
     pub streams: Vec<Source>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -371,6 +478,10 @@ pub struct Psu {
     pub serial: String,
     pub epoch: u64,
     pub online: bool,
+    #[serde(default)]
+    pub passive_at: Option<u64>,
+    #[serde(default)]
+    pub passive_disconnected: bool,
     pub connectors: BTreeMap<String, Connector>,
 }
 impl Psu {
@@ -401,6 +512,7 @@ impl Psu {
                     binding: (c == "c0").then(|| (a.identity.bdf.clone(), a.identity.uuid.clone())),
                     scripted: false,
                     report_sequences: [0; 2],
+                    last_passive_input: [None, None],
                     streams,
                 },
             );
@@ -409,6 +521,8 @@ impl Psu {
             serial: PSU_ID.into(),
             epoch: 1,
             online: true,
+            passive_at: None,
+            passive_disconnected: false,
             connectors,
         }
     }
@@ -417,6 +531,9 @@ impl Psu {
             .collected_at_ms
             .checked_mul(1_000_000)
             .ok_or_else(|| IsgError::invalid("HID time overflow"))?;
+        self.report_at(packet, at, now)
+    }
+    pub(crate) fn report_at(&mut self, packet: &HidPacket, at: u64, now: u64) -> IsgResult<()> {
         let seq = packet.seq;
         let report = &packet.report;
         let serial = packet.serial.as_str();
@@ -559,8 +676,11 @@ impl Psu {
     }
     pub fn reset(&mut self) {
         self.epoch += 1;
+        self.passive_at = None;
+        self.passive_disconnected = false;
         for c in self.connectors.values_mut() {
             c.report_sequences = [0; 2];
+            c.last_passive_input = [None, None];
             for s in &mut c.streams {
                 s.reset()
             }

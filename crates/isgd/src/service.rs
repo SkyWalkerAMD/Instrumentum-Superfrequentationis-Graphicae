@@ -1,10 +1,15 @@
 use crate::{os, Options};
+use crate::{
+    plugins::Registry,
+    recording::Recording,
+    scanner::{self, Task},
+};
 use isg_config::ConfigStore;
 use isg_fan_engine::FanController;
 use isg_nvml_hal::{GpuBackend, RealGpu};
 use isg_protocol::*;
 use isg_safeguard_engine::Safeguard;
-use isg_sim::VirtualClient;
+use isg_sim::{SimScanSession, VirtualClient};
 use isg_telemetry_bus::{boottime_ns, TelemetryBus};
 use serde::Serialize;
 use serde_json::Value;
@@ -57,12 +62,25 @@ pub(crate) struct Service {
     pub(crate) last_xid: BTreeMap<PciBdf, (String, u64)>,
     pub(crate) prior_readings: BTreeMap<PciBdf, Vec<Reading>>,
     pub(crate) providers: BTreeMap<(String, String), (String, BTreeSet<String>)>,
+    pub(crate) plugins: Registry,
+    pub(crate) recording: Recording,
+    pub(crate) scanner: Option<SimScanSession>,
+    pub(crate) scan_tasks: BTreeMap<PciBdf, Task>,
+    pub(crate) scan_reports: BTreeMap<PciBdf, scanner::Report>,
+    pub(crate) scan_journals: BTreeMap<PciBdf, scanner::journal::Recovery>,
+    pub(crate) scan_activity: tokio::sync::watch::Sender<bool>,
 }
 
 impl Service {
     pub(crate) fn new(opts: Options, store: ConfigStore) -> IsgResult<Self> {
         let epoch = os::instance_id().map_err(os::os_error)?;
         let boot = os::boot_id().map_err(os::os_error)?;
+        let scan_journals = scanner::journal::read(&opts.state_dir)?;
+        let recording = if opts.recover_fans {
+            Recording::default()
+        } else {
+            Recording::new(opts.state_dir.join("recordings"))
+        };
         Ok(Self {
             opts,
             store,
@@ -85,13 +103,24 @@ impl Service {
             last_xid: BTreeMap::new(),
             prior_readings: BTreeMap::new(),
             providers: BTreeMap::new(),
+            plugins: Registry::default(),
+            recording,
+            scanner: None,
+            scan_tasks: BTreeMap::new(),
+            scan_reports: BTreeMap::new(),
+            scan_journals,
+            scan_activity: tokio::sync::watch::channel(false).0,
         })
     }
 
     pub(crate) fn connect(&mut self) -> IsgResult<()> {
         self.backend = None;
+        self.scanner = None;
         let opened: IsgResult<Box<dyn GpuBackend>> = if self.opts.sim {
-            VirtualClient::connect(&self.opts.sim_socket).map(|b| Box::new(b) as _)
+            VirtualClient::connect(&self.opts.sim_socket).map(|b| {
+                self.scanner = Some(b.scanner_session());
+                Box::new(b) as _
+            })
         } else {
             RealGpu::open().and_then(|b| {
                 let running = self
@@ -175,7 +204,7 @@ impl Service {
     }
 
     pub(crate) fn enumerate(&mut self) -> IsgResult<()> {
-        let devices = match self.gpu()?.devices() {
+        let mut devices = match self.gpu()?.devices() {
             Ok(devices) => devices,
             Err(e) => {
                 self.caps.clear();
@@ -183,6 +212,7 @@ impl Service {
                 return Err(e);
             }
         };
+        self.scan_capabilities(&mut devices);
         let mut counts = BTreeMap::new();
         let mut positions = BTreeSet::new();
         let mut duplicates = BTreeSet::new();
@@ -223,6 +253,15 @@ impl Service {
     }
 
     pub(crate) fn writable(&mut self, bdf: &PciBdf) -> IsgResult<DeviceCaps> {
+        if self.scan_journals.contains_key(bdf) {
+            return Err(conflict(
+                "scanner has reserved this GPU pending verified recovery",
+            ));
+        }
+        self.safety_writable(bdf)
+    }
+
+    pub(crate) fn safety_writable(&mut self, bdf: &PciBdf) -> IsgResult<DeviceCaps> {
         if self.paused() {
             return Err(conflict("sleep preparation is active"));
         }

@@ -2,8 +2,14 @@
 # Resolve prerequisites from public Red Hat repositories, then test the RPMs offline.
 set -euo pipefail
 export LC_ALL=C
-if [[ $# -ne 3 && $# -ne 5 ]]; then echo "Usage (in UBI): bash scripts/test-ubi.sh RELEASE_DIRECTORY CORE GUI [--upgrade-from OLD_CORE]" >&2; exit 2; fi
-if [[ $# -eq 5 && $4 != --upgrade-from ]]; then echo "Expected --upgrade-from OLD_CORE" >&2; exit 2; fi
+if [[ $# -ne 3 && $# -ne 5 && $# -ne 7 ]]; then
+    echo "Usage (in UBI): bash scripts/test-ubi.sh RELEASE_DIRECTORY CORE GUI [--upgrade-from OLD_CORE [--upgrade-from-gui OLD_GUI]]" >&2
+    exit 2
+fi
+if [[ $# -ge 5 && $4 != --upgrade-from || $# -eq 7 && $6 != --upgrade-from-gui ]]; then
+    echo "Expected --upgrade-from OLD_CORE [--upgrade-from-gui OLD_GUI]" >&2
+    exit 2
+fi
 root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 . /etc/os-release
 major=${VERSION_ID%%.*}

@@ -415,6 +415,15 @@ async fn real_unix_client_reconnects_refreshes_the_card_and_drops_queued_mutatio
                         json!({"device":GPU,"startup_profile":null,"maintenance":false,
                         "pending_transaction":null,"inhibited":false})
                     }
+                    "scan-status" => {
+                        write_frame(
+                            &mut stream,
+                            &Response::error(Some(req.id), RpcError::new(-32601, "unknown method")),
+                        )
+                        .await
+                        .unwrap();
+                        continue;
+                    }
                     "status" => {
                         json!({"mode":"sim","sleeping":false,"devices":[{"identity":identity(1),
                         "settings":[],"pending_transaction":null,"maintenance":false,"diagnostics":[]}],

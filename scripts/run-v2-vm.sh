@@ -94,7 +94,7 @@ until timeout 8 "${ssh_cmd[@]}" true >/dev/null 2>&1; do
 done
 remote() { timeout --kill-after=10s 15m "${ssh_cmd[@]}" "$@"; }
 remote 'sudo cloud-init status --wait && sudo install -dm0755 /opt/isg-v2/{src,release,rpms}'
-tar -C "$root" -cf - scripts tests docs packaging licenses crates Cargo.toml Cargo.lock README.md LICENSE |
+tar -C "$root" -cf - .cargo scripts tests docs packaging licenses crates Cargo.toml Cargo.lock README.md LICENSE |
     remote 'sudo tar --no-same-owner -xf - -C /opt/isg-v2/src'
 tar -C "$bindir" -cf - isgd isgctl isg-sim isg-gui BUILD-INFO SHA256SUMS |
     remote 'sudo tar --no-same-owner -xf - -C /opt/isg-v2/release'

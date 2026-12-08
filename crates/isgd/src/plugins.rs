@@ -1,12 +1,15 @@
 use crate::ipc::{Control, Publication, State, Work};
 use crate::os;
-use isg_protocol::{parse_json, DisplayLine, StreamKey};
-use isg_telemetry_bus::{run_plugin_endpoint_with_display_gid, PluginBinding};
+use isg_protocol::{
+    parse_json, DisplayLine, ErrorKind, IsgError, IsgResult, PluginRole, ProviderHealth, StreamKey,
+};
+use isg_telemetry_bus::{run_plugin_endpoint_versioned_gid, PluginBinding};
 mod identity;
+mod manager;
 mod unit;
 use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -15,7 +18,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    process::Command,
     sync::{mpsc, watch},
     task::JoinHandle,
     time::{sleep, timeout},
@@ -27,8 +29,103 @@ pub(crate) struct Manifest {
     executable: PathBuf,
     gid: u32,
     binding: PluginBinding,
+    #[serde(default = "legacy_version")]
+    protocol_version: u32,
+    #[serde(default = "enabled")]
+    auto_start: bool,
+    #[serde(default)]
+    hidraw_index: Option<u16>,
     #[serde(default)]
     display: Vec<DisplayItem>,
+}
+fn legacy_version() -> u32 {
+    1
+}
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Registry {
+    providers: BTreeMap<String, (u32, watch::Sender<bool>)>,
+}
+
+impl Registry {
+    pub(crate) fn new(manifests: &[Manifest]) -> Self {
+        Self {
+            providers: manifests
+                .iter()
+                .map(|m| {
+                    (
+                        m.binding.provider.clone(),
+                        (m.protocol_version, watch::channel(m.auto_start).0),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn select(&self, provider: &str) -> IsgResult<&watch::Sender<bool>> {
+        self.providers
+            .get(provider)
+            .map(|(_, on)| on)
+            .ok_or_else(|| {
+                IsgError::new(
+                    ErrorKind::Permission,
+                    "provider ID has no approved manifest",
+                )
+            })
+    }
+}
+
+impl crate::service::Service {
+    pub(crate) fn plugin_health(&self) -> IsgResult<Vec<ProviderHealth>> {
+        let live: BTreeMap<_, _> = self
+            .bus
+            .plugin_health(self.now().or_else(|_| isg_telemetry_bus::boottime_ns())?)
+            .into_iter()
+            .map(|h| (h.provider.clone(), h))
+            .collect();
+        Ok(self
+            .plugins
+            .providers
+            .iter()
+            .map(|(provider, (version, _))| {
+                if let Some(row) = live.get(provider) {
+                    let mut row = row.clone();
+                    if self.paused() {
+                        row.online = false;
+                        row.stale = true;
+                    }
+                    return row;
+                }
+                ProviderHealth {
+                    provider: provider.clone(),
+                    protocol_version: *version,
+                    online: false,
+                    stale: true,
+                    source_count: 0,
+                    last_poll_mono_ns: None,
+                    latency_ms: None,
+                }
+            })
+            .collect())
+    }
+    pub(crate) fn plugin_status(&self, provider: &str) -> IsgResult<ProviderHealth> {
+        self.plugins.select(provider)?;
+        self.plugin_health()?
+            .into_iter()
+            .find(|h| h.provider == provider)
+            .ok_or_else(|| IsgError::new(ErrorKind::Unavailable, "plugin health unavailable"))
+    }
+    pub(crate) fn plugin_register(&self, provider: &str) -> IsgResult<ProviderHealth> {
+        self.plugins.select(provider)?.send_if_modified(|on| {
+            let changed = !*on;
+            *on = true;
+            changed
+        });
+        self.plugin_status(provider)
+    }
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,6 +232,16 @@ pub(crate) fn read_all(paths: &[PathBuf]) -> io::Result<Vec<Manifest>> {
         let mut m: Manifest =
             serde_json::from_value(parse_json(&fs::read(p)?, 16)?).map_err(io::Error::other)?;
         m.binding.validate().map_err(io::Error::other)?;
+        if !matches!(m.protocol_version, 1 | 2)
+            || (m.protocol_version == 2
+                && (m.binding.roles != [PluginRole::Telemetry] || !m.display.is_empty()))
+            || m.hidraw_index
+                .is_some_and(|n| m.protocol_version != 2 || n > 255)
+        {
+            return Err(io::Error::other(
+                "invalid provider version, roles or passive HID grant",
+            ));
+        }
         if !users.insert(m.binding.uid)
             || !groups.insert(m.gid)
             || !seen.insert(m.binding.provider.clone())
@@ -156,24 +263,6 @@ pub(crate) fn read_all(paths: &[PathBuf]) -> io::Result<Vec<Manifest>> {
         specs.push(m);
     }
     Ok(specs)
-}
-
-async fn system(program: &str, args: &[String]) -> io::Result<String> {
-    let mut c = Command::new(program);
-    c.args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C")
-        .kill_on_drop(true);
-    let output = timeout(Duration::from_secs(4), c.output())
-        .await
-        .map_err(|_| io::Error::other("systemd command timed out"))??;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn grant_socket_uid(path: &Path, uid: u32, owner_perm: u16, user_perm: u16) -> io::Result<()> {
@@ -210,185 +299,6 @@ fn grant_socket_uid(path: &Path, uid: u32, owner_perm: u16, user_perm: u16) -> i
     }
 }
 
-async fn properties(unit: &str) -> io::Result<std::collections::BTreeMap<String, String>> {
-    const KEYS: &str = concat!(
-        "Id,FragmentPath,DropInPaths,LoadState,ActiveState,MainPID,InvocationID,NeedDaemonReload,",
-        "User,Group,DynamicUser,Type,NoNewPrivileges,PrivateDevices,PrivateNetwork,ProtectSystem,",
-        "ProtectHome,CapabilityBoundingSet,AmbientCapabilities,TasksMax,",
-        "MemoryMax,CPUQuotaPerSecUSec,ExecCondition,ExecStartPre,ExecStartPost,ExecReload,ExecReloadPost,",
-        "ExecStop,ExecStopPre,ExecStopPost,RootImage,MountImages,ExtensionImages,ExtensionDirectories,",
-        "ReadWritePaths,RuntimeDirectory,StateDirectory,CacheDirectory,LogsDirectory,ConfigurationDirectory,",
-        "PAMName,TriggeredBy,OpenFile,ExtraFileDescriptorNames,FileDescriptorStoreMax,",
-        "StandardInput,StandardOutput,StandardError"
-    );
-    let data = system(
-        "/usr/bin/systemctl",
-        &[
-            "show".into(),
-            "--all".into(),
-            format!("--property={KEYS}"),
-            unit.into(),
-        ],
-    )
-    .await?;
-    Ok(data
-        .lines()
-        .filter_map(|line| {
-            line.split_once('=')
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        })
-        .collect())
-}
-
-async fn validate_unit(
-    unit: &str,
-    m: &Manifest,
-    socket: &Path,
-    props: &std::collections::BTreeMap<String, String>,
-) -> io::Result<()> {
-    let get = |k: &str| props.get(k).map(String::as_str).unwrap_or("");
-    if get("Id") != unit
-        || get("LoadState") != "loaded"
-        || get("FragmentPath").is_empty()
-        || get("NeedDaemonReload") != "no"
-    {
-        return Err(io::Error::other(
-            "administrator-installed provider unit unavailable",
-        ));
-    }
-    let mut files = Vec::new();
-    for f in std::iter::once(get("FragmentPath")).chain(get("DropInPaths").split_ascii_whitespace())
-    {
-        let p = trusted_file(Path::new(f))?;
-        if ![
-            "/etc/systemd/system",
-            "/usr/lib/systemd/system",
-            "/lib/systemd/system",
-        ]
-        .iter()
-        .any(|base| p.starts_with(base))
-        {
-            return Err(io::Error::other(
-                "provider unit is not installed in a system unit directory",
-            ));
-        }
-        files.push(p);
-    }
-    if get("DynamicUser") != "no"
-        || !matches!(get("Type"), "exec" | "simple")
-        || !["NoNewPrivileges", "PrivateDevices", "PrivateNetwork"]
-            .iter()
-            .all(|k| get(k) == "yes")
-        || get("ProtectSystem") != "strict"
-        || !matches!(get("ProtectHome"), "yes" | "tmpfs")
-        || !props.contains_key("CapabilityBoundingSet")
-        || !matches!(get("CapabilityBoundingSet"), "" | "0")
-        || !props.contains_key("AmbientCapabilities")
-        || !matches!(get("AmbientCapabilities"), "" | "0")
-        || get("TasksMax") != "1"
-        || get("MemoryMax")
-            .parse::<u64>()
-            .ok()
-            .is_none_or(|n| n == 0 || n == u64::MAX)
-        || matches!(get("CPUQuotaPerSecUSec"), "" | "infinity" | "0")
-        || get("FileDescriptorStoreMax") != "0"
-        || get("StandardInput") != "null"
-        || !["StandardOutput", "StandardError"]
-            .iter()
-            .all(|k| matches!(get(k), "null" | "journal" | "inherit"))
-    {
-        return Err(io::Error::other("provider unit lacks the required filesystem, device, identity or resource restrictions"));
-    }
-    for key in [
-        "ExecCondition",
-        "ExecStartPre",
-        "ExecStartPost",
-        "ExecReload",
-        "ExecReloadPost",
-        "ExecStop",
-        "ExecStopPre",
-        "ExecStopPost",
-        "RootImage",
-        "MountImages",
-        "ExtensionImages",
-        "ExtensionDirectories",
-        "ReadWritePaths",
-        "RuntimeDirectory",
-        "StateDirectory",
-        "CacheDirectory",
-        "LogsDirectory",
-        "ConfigurationDirectory",
-        "PAMName",
-        "TriggeredBy",
-        "OpenFile",
-        "ExtraFileDescriptorNames",
-    ] {
-        if !get(key).is_empty() {
-            return Err(io::Error::other(format!(
-                "provider unit has an unapproved {key} setting"
-            )));
-        }
-    }
-    let view = timeout(Duration::from_secs(4), unit::View::read(unit))
-        .await
-        .map_err(io::Error::other)??;
-    identity::validate(
-        m.binding.uid,
-        m.gid,
-        get("User"),
-        get("Group"),
-        &view.groups,
-    )?;
-    view.validate(&m.executable, socket)?;
-    if view.legacy_command {
-        unit::legacy_start(&files, &view.executable)?;
-    }
-    Ok(())
-}
-
-async fn launch(unit: &str, m: &Manifest, socket: &Path) -> io::Result<(u32, String)> {
-    let prior = properties(unit).await?;
-    validate_unit(unit, m, socket, &prior).await?;
-    if prior
-        .get("ActiveState")
-        .is_none_or(|s| s != "inactive" && s != "failed")
-    {
-        return Err(io::Error::other("provider unit is already in use"));
-    }
-    system("/usr/bin/systemctl", &["start".into(), unit.into()]).await?;
-    let running = properties(unit).await?;
-    let pid = running
-        .get("MainPID")
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|p| *p > 0);
-    let invocation = running
-        .get("InvocationID")
-        .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()));
-    let verified = validate_unit(unit, m, socket, &running)
-        .await
-        .and_then(|_| {
-            let pid = pid.ok_or_else(|| io::Error::other("provider has no main PID"))?;
-            let invocation = invocation
-                .ok_or_else(|| io::Error::other("provider has no invocation identity"))?;
-            Ok((pid, invocation.clone()))
-        });
-    if verified.is_err() {
-        if let Some(id) = invocation {
-            stop_invocation(unit, id).await;
-        }
-    }
-    verified
-}
-
-async fn stop_invocation(unit: &str, id: &str) {
-    if properties(unit)
-        .await
-        .is_ok_and(|p| p.get("InvocationID").is_some_and(|v| v == id))
-    {
-        let _ = system("/usr/bin/systemctl", &["stop".into(), unit.into()]).await;
-    }
-}
-
 async fn session(
     m: &Manifest,
     root: &Path,
@@ -405,12 +315,14 @@ async fn session(
     grant_socket_uid(&sock_path, m.binding.uid, 6, 6)?;
     let unit = format!("isg-plugin-{}.service", m.binding.provider);
     let epoch = state.borrow_and_update().0;
-    let (pid, invocation) = launch(&unit, m, &sock_path).await?;
+    let managed = manager::ManagedUnit::open(&unit).await?;
+    let running = managed.launch(m, &sock_path).await?;
+    let pid = running.pid;
     let result=async {
         let (events,mut input)=mpsc::channel(16);
         let (stop_signal,stop)=watch::channel(false);
         let (display,lines)=watch::channel(Vec::new());
-        let mut endpoint=Box::pin(run_plugin_endpoint_with_display_gid(listener,m.binding.clone(),pid,m.gid,epoch,events,stop,lines));
+        let mut endpoint=Box::pin(run_plugin_endpoint_versioned_gid(listener,m.binding.clone(),pid,m.gid,epoch,events,stop,lines,m.protocol_version));
         loop {
             tokio::select! {
                 biased;
@@ -452,12 +364,13 @@ async fn session(
         while let Ok(e)=input.try_recv() {let _=control.send(Work::Plugin(e)).await;}
         Ok(())
     }.await;
-    stop_invocation(&unit, &invocation).await;
-    result
+    let stopped = managed.stop(&running).await;
+    result.and(stopped)
 }
 
 pub(crate) fn supervise(
     specs: Vec<Manifest>,
+    registry: Registry,
     root: PathBuf,
     tx: Control,
     state: State,
@@ -466,6 +379,7 @@ pub(crate) fn supervise(
     let (stop, shutdown) = watch::channel(false);
     let mut jobs = Vec::new();
     for m in specs {
+        let mut active = registry.providers[&m.binding.provider].1.subscribe();
         let (mut stop, mut state, tx, root, publications) = (
             shutdown.clone(),
             state.clone(),
@@ -477,6 +391,10 @@ pub(crate) fn supervise(
             let mut delay=1;
             loop {
                 if *stop.borrow_and_update() {break;}
+                if !*active.borrow_and_update() {
+                    tokio::select! { _=stop.changed()=>break, changed=active.changed()=>if changed.is_err(){break;} }
+                    continue;
+                }
                 if state.borrow_and_update().1 {
                     tokio::select!{_=stop.changed()=>break,_=state.changed()=>continue}
                 }

@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 use isg_protocol::{parse_json, ErrorKind, IsgError, IsgResult, PciBdf, DEFAULT_SIM_SOCKET};
+use isg_sim::passive_hid::{write_capture, HidScenario};
 use serde_json::Value;
+use std::io::BufWriter;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -36,10 +38,17 @@ enum Command {
         #[arg(long)]
         event: String,
     },
-    /// Run a library_model, driver_blackbox or stress script from JSON.
+    /// Run a device_model, library_model, driver_blackbox or stress script from JSON.
     Scanner {
         #[arg(long)]
         input: PathBuf,
+    },
+    /// Emit a synthetic passive PSU input capture as JSON Lines.
+    HidReplay {
+        #[arg(long, value_enum, default_value = "normal")]
+        scenario: HidScenario,
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
 }
 fn driver(v: &str) -> Result<u32, String> {
@@ -53,6 +62,16 @@ fn driver(v: &str) -> Result<u32, String> {
 }
 fn run() -> IsgResult<Option<Value>> {
     match Args::parse().command {
+        Command::HidReplay { scenario, output } => {
+            let result = match output {
+                Some(path) => std::fs::File::create(path)
+                    .and_then(|file| write_capture(scenario, BufWriter::new(file))),
+                None => write_capture(scenario, std::io::stdout().lock()),
+            };
+            result
+                .map(|()| None)
+                .map_err(|e| IsgError::new(ErrorKind::Io, e.to_string()))
+        }
         Command::Scanner { input } => {
             let bytes =
                 std::fs::read(input).map_err(|e| IsgError::new(ErrorKind::Io, e.to_string()))?;

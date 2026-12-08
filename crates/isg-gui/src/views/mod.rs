@@ -1,6 +1,9 @@
 pub mod dashboard;
 pub mod fan_curve;
+pub mod plugins;
 pub mod profiles;
+pub mod replay;
 pub mod safeguard;
+pub mod scanner;
 pub mod sim_panel;
 pub mod vf_curve;

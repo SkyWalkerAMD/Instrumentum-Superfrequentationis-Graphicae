@@ -8,6 +8,8 @@ members = [
     "crates/isg-vf-engine",
     "crates/isg-fan-engine",
     "crates/isg-safeguard-engine",
+    "crates/isg-scanner-engine",
+    "crates/isg-plugin-sdk",
     "crates/isg-telemetry-bus",
     "crates/isg-config",
     "crates/isgd",
@@ -16,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -29,6 +31,8 @@ isg-sim = { path = "crates/isg-sim" }
 isg-vf-engine = { path = "crates/isg-vf-engine" }
 isg-fan-engine = { path = "crates/isg-fan-engine" }
 isg-safeguard-engine = { path = "crates/isg-safeguard-engine" }
+isg-scanner-engine = { path = "crates/isg-scanner-engine" }
+isg-plugin-sdk = { path = "crates/isg-plugin-sdk" }
 isg-telemetry-bus = { path = "crates/isg-telemetry-bus" }
 isg-config = { path = "crates/isg-config" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }

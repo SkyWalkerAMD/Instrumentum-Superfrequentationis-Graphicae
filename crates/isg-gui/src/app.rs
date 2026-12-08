@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "desktop-notifications"))]
+use crate::notify::Notifications;
 use crate::{
     theme::{self, Appearance, Palette},
     Options,
@@ -11,8 +13,9 @@ use isg_gui::{
     client::Client,
     state::Store,
     views::{
-        dashboard::Dashboard, fan_curve::FanEditor, profiles::Profiles, safeguard::Safeguard,
-        sim_panel::SimPanel, vf_curve::VfEditor,
+        dashboard::Dashboard, fan_curve::FanEditor, plugins::Plugins, profiles::Profiles,
+        replay::Replay, safeguard::Safeguard, scanner::ScannerView, sim_panel::SimPanel,
+        vf_curve::VfEditor,
     },
     widgets,
 };
@@ -29,32 +32,42 @@ enum View {
     #[default]
     Dashboard,
     Vf,
+    Scanner,
     Fans,
     Safeguard,
     Profiles,
+    Plugins,
+    Replay,
     Simulator,
 }
 
 impl View {
-    fn destinations(sim_mode: bool) -> impl Iterator<Item = Self> {
+    fn destinations(sim_mode: bool, offline_replay: bool) -> impl Iterator<Item = Self> {
         [
             Self::Dashboard,
             Self::Vf,
+            Self::Scanner,
             Self::Fans,
             Self::Safeguard,
             Self::Profiles,
+            Self::Plugins,
+            Self::Replay,
         ]
         .into_iter()
         .chain(sim_mode.then_some(Self::Simulator))
+        .filter(move |view| !offline_replay || *view == Self::Replay)
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Dashboard => "Dashboard",
             Self::Vf => "V/F curve",
+            Self::Scanner => "OC Scanner",
             Self::Fans => "Fan curves",
             Self::Safeguard => "Safeguard",
             Self::Profiles => "Profiles",
+            Self::Plugins => "Plugins",
+            Self::Replay => "Replay",
             Self::Simulator => "Simulator",
         }
     }
@@ -70,7 +83,9 @@ impl View {
 }
 
 pub(crate) struct Desktop {
-    client: Client,
+    client: Option<Client>,
+    #[cfg(any(test, feature = "desktop-notifications"))]
+    notifications: Option<Notifications>,
     store: Store,
     socket: PathBuf,
     appearance: Appearance,
@@ -79,9 +94,12 @@ pub(crate) struct Desktop {
     displayed_epoch: Option<u64>,
     dashboard: Dashboard,
     vf: VfEditor,
+    scanner: ScannerView,
     fans: FanEditor,
     safeguard: Safeguard,
     profiles: Profiles,
+    plugins: Plugins,
+    replay: Replay,
     simulator: SimPanel,
     smoke: Option<Smoke>,
 }
@@ -94,19 +112,35 @@ impl Desktop {
         smoke: Option<Smoke>,
     ) -> Self {
         theme::install(ctx, options.theme);
+        let mut replay = Replay::default();
+        let offline_replay = options.replay.is_some();
+        if let Some(path) = options.replay {
+            replay.open_file(path, ctx);
+        }
         Self {
-            client: Client::new(options.socket.clone(), ctx.clone()),
-            store: Store::new(options.readonly),
+            client: (!offline_replay).then(|| Client::new(options.socket.clone(), ctx.clone())),
+            #[cfg(any(test, feature = "desktop-notifications"))]
+            notifications: (!offline_replay && !options.no_notifications)
+                .then(Notifications::desktop)
+                .flatten(),
+            store: Store::new(options.readonly || offline_replay),
             socket: options.socket,
             appearance: options.theme,
             brand: ctx.load_texture("ISG window mark", brand, egui::TextureOptions::LINEAR),
-            view: View::default(),
+            view: if offline_replay {
+                View::Replay
+            } else {
+                View::Dashboard
+            },
             displayed_epoch: None,
             dashboard: Dashboard::default(),
             vf: VfEditor::default(),
+            scanner: ScannerView::default(),
             fans: FanEditor::default(),
             safeguard: Safeguard::default(),
             profiles: Profiles::default(),
+            plugins: Plugins::default(),
+            replay,
             simulator: SimPanel::default(),
             smoke,
         }
@@ -114,7 +148,13 @@ impl Desktop {
 
     fn render(&mut self, ctx: &Context) {
         let actions = if ctx.current_pass_index() == 0 {
-            self.client.pump(&mut self.store);
+            if let Some(client) = &mut self.client {
+                client.pump(&mut self.store);
+            }
+            #[cfg(any(test, feature = "desktop-notifications"))]
+            if let Some(notifications) = &mut self.notifications {
+                notifications.observe(&self.store);
+            }
             if self.view == View::Simulator && !self.store.sim_mode() {
                 self.view = View::Dashboard;
             }
@@ -125,19 +165,21 @@ impl Desktop {
         let input_view = self.view;
         let input_epoch = self.store.selection_epoch();
         let p = Palette::for_theme(ctx.theme());
-        TopBottomPanel::top("isg-status")
-            .frame(
-                Frame::NONE
-                    .fill(p.surface)
-                    .inner_margin(Margin::symmetric(16, 8)),
-            )
-            .show_separator_line(true)
-            .show(ctx, |ui| {
-                widgets::status_bar(ui, &mut self.store);
-                if self.view != View::Dashboard {
-                    self.confirm_button(ui);
-                }
-            });
+        if self.view != View::Replay {
+            TopBottomPanel::top("isg-status")
+                .frame(
+                    Frame::NONE
+                        .fill(p.surface)
+                        .inner_margin(Margin::symmetric(16, 8)),
+                )
+                .show_separator_line(true)
+                .show(ctx, |ui| {
+                    widgets::status_bar(ui, &mut self.store);
+                    if self.view != View::Dashboard {
+                        self.confirm_button(ui);
+                    }
+                });
+        }
         if ctx.content_rect().width() >= 920.0 {
             self.sidebar(ctx, &p);
         } else {
@@ -146,7 +188,8 @@ impl Desktop {
         CentralPanel::default()
             .frame(Frame::NONE.fill(p.canvas).inner_margin(Margin::symmetric(16, 12)))
             .show(ctx, |ui| {
-                if !self.store.connected {
+                let live_view = self.view != View::Replay;
+                if live_view && !self.store.connected {
                     Frame::NONE.fill(p.surface).corner_radius(6).inner_margin(10).show(ui, |ui| {
                         ui.label(RichText::new("Waiting for isgd").strong().color(p.warning));
                         if self.store.notice.is_empty() {
@@ -157,17 +200,24 @@ impl Desktop {
                         ui.weak("Check that isgd is running and that your account can open this socket. The desktop retries automatically.");
                     });
                     ui.add_space(4.0);
-                } else if !self.store.notice.is_empty() {
+                } else if live_view && !self.store.notice.is_empty() {
                     ui.colored_label(p.warning, &self.store.notice);
                 }
                 // An input field or drag from the previous GPU must not carry into the new view.
-                let epoch = self.store.selection_epoch();
+                let epoch = if live_view { self.store.selection_epoch() } else { 0 };
                 ui.push_id((self.view.label(), epoch), |ui| match self.view {
                     View::Dashboard => self.dashboard.show(ui, &mut self.store),
                     View::Vf => self.vf.show(ui, &mut self.store),
+                    View::Scanner => {
+                        if self.scanner.show(ui, &mut self.store, &mut self.vf) {
+                            self.view = View::Vf;
+                        }
+                    }
                     View::Fans => self.fans.show(ui, &mut self.store),
                     View::Safeguard => self.safeguard.show(ui, &mut self.store),
                     View::Profiles => self.profiles.show(ui, &mut self.store),
+                    View::Plugins => self.plugins.show(ui, &mut self.store),
+                    View::Replay => self.replay.show(ui),
                     View::Simulator => self.simulator.show(ui, &mut self.store),
                 });
             });
@@ -183,7 +233,9 @@ impl Desktop {
         if let Some(smoke) = &mut self.smoke {
             smoke.frame(ctx, &self.store);
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        if self.client.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     fn confirm_button(&mut self, ui: &mut Ui) {
@@ -223,7 +275,7 @@ impl Desktop {
                     ui.label(RichText::new("ISG").size(21.0).strong());
                 });
                 ui.add_space(10.0);
-                for view in View::destinations(self.store.sim_mode()) {
+                for view in View::destinations(self.store.sim_mode(), self.client.is_none()) {
                     if navigation_row(ui, p, view, view == self.view, view.dirty(&self.store)) {
                         self.view = view;
                     }
@@ -251,7 +303,9 @@ impl Desktop {
                     ComboBox::from_id_salt("view")
                         .selected_text(self.view.label())
                         .show_ui(ui, |ui| {
-                            for view in View::destinations(self.store.sim_mode()) {
+                            for view in
+                                View::destinations(self.store.sim_mode(), self.client.is_none())
+                            {
                                 ui.selectable_value(&mut self.view, view, view.label());
                             }
                         })
@@ -373,6 +427,12 @@ fn nav_symbol(painter: &Painter, view: View, center: Pos2, color: Color32) {
             line(&[(-7., 6.), (-3., 2.), (0., 3.), (4., -4.), (8., -4.)]);
             painter.circle_filled(point(4., -4.), 2.0, color);
         }
+        View::Scanner => {
+            line(&[(-8., 5.), (-4., 3.), (1., -2.), (7., -5.)]);
+            for (x, y) in [(-8., 5.), (-4., 3.), (1., -2.), (7., -5.)] {
+                painter.circle_filled(point(x, y), 1.8, color);
+            }
+        }
         View::Fans => {
             painter.circle_stroke(center, 2.0, pen);
             for angle in [0.0_f32, 2.0944, 4.1888] {
@@ -407,6 +467,24 @@ fn nav_symbol(painter: &Painter, view: View, center: Pos2, color: Color32) {
                 painter.circle_filled(point(knob, y), 2., color);
             }
         }
+        View::Plugins => {
+            line(&[(-3., -7.), (-3., -3.)]);
+            line(&[(3., -7.), (3., -3.)]);
+            line(&[
+                (-5., -3.),
+                (5., -3.),
+                (5., 1.),
+                (2., 4.),
+                (-2., 4.),
+                (-5., 1.),
+                (-5., -3.),
+            ]);
+            line(&[(0., 4.), (0., 8.)]);
+        }
+        View::Replay => {
+            painter.circle_stroke(center, 7.0, pen);
+            line(&[(-2., -3.), (3., 0.), (-2., 3.), (-2., -3.)]);
+        }
         View::Simulator => {
             painter.rect_stroke(
                 Rect::from_center_size(center, vec2(16., 12.)),
@@ -435,7 +513,7 @@ fn editing_or_menu(ctx: &Context) -> bool {
 }
 
 fn take_shortcuts(ctx: &Context, view: View) -> Vec<Shortcut> {
-    if editing_or_menu(ctx) {
+    if view == View::Replay || editing_or_menu(ctx) {
         return Vec::new();
     }
     ctx.input_mut(|input| {
@@ -454,7 +532,12 @@ fn take_shortcuts(ctx: &Context, view: View) -> Vec<Shortcut> {
             let action = match key {
                 Key::F if modifiers.matches_exact(Modifiers::CTRL) => Shortcut::Vf,
                 Key::Enter if modifiers.matches_exact(Modifiers::CTRL) => Shortcut::Apply,
-                Key::R if modifiers.matches_exact(Modifiers::CTRL) => Shortcut::Reset,
+                Key::R
+                    if modifiers.matches_exact(Modifiers::CTRL)
+                        && !matches!(view, View::Scanner | View::Plugins) =>
+                {
+                    Shortcut::Reset
+                }
                 Key::L if !modifiers.any() && view == View::Vf => Shortcut::Lock,
                 _ => return true,
             };
@@ -641,12 +724,140 @@ mod tests {
         assert_eq!(text, "l");
     }
 
+    fn window(ctx: &Context, desktop: &mut Desktop, events: Vec<Event>) -> egui::FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 820.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| desktop.render(ctx),
+        )
+    }
+
+    fn label_position(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + 0.5 * text.galley.size())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn sidebar_opens_scanner_plugins_and_local_replay_while_disconnected() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            socket: dir.path().join("absent.sock"),
+            readonly: true,
+            replay: None,
+            no_notifications: true,
+            theme: Appearance::System,
+            smoke_frames: None,
+        };
+        let mut desktop = Desktop::new(&ctx, options, theme::window_icon().into(), None);
+        let mut output = window(&ctx, &mut desktop, vec![]);
+        for (view, marker) in [
+            (
+                View::Scanner,
+                "Connect to the daemon and select a GPU to view scan status.",
+            ),
+            (View::Plugins, "Plugins and HID power supplies"),
+            (View::Replay, "Offline replay"),
+        ] {
+            let pos = label_position(&output, view.label()).unwrap();
+            for pressed in [true, false] {
+                output = window(
+                    &ctx,
+                    &mut desktop,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(desktop.view, view);
+            assert!(label_position(&output, marker).is_some(), "{marker}");
+        }
+        assert!(label_position(&output, "Waiting for isgd").is_none());
+    }
+
+    #[test]
+    fn replay_file_renders_recorded_protection_without_live_workers_or_shortcuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("safeguard.jsonl");
+        let event = isg_protocol::RecordingLine {
+            version: 1,
+            at_mono_ns: 42,
+            event: isg_protocol::RecordingEvent::Safeguard {
+                device: "0000:20:00.0".parse().unwrap(),
+                connector: "fixture".into(),
+                ceiling_mw: Some(150_000),
+            },
+        };
+        let mut line = serde_json::to_vec(&event).unwrap();
+        line.push(b'\n');
+        std::fs::write(&path, line).unwrap();
+        let ctx = Context::default();
+        let options = Options {
+            socket: dir.path().join("absent.sock"),
+            readonly: false,
+            replay: Some(path),
+            no_notifications: false,
+            theme: Appearance::System,
+            smoke_frames: None,
+        };
+        let mut desktop = Desktop::new(&ctx, options, theme::window_icon().into(), None);
+        assert!(desktop.client.is_none());
+        assert!(desktop.notifications.is_none());
+        assert!(desktop.store.readonly);
+        assert_eq!(
+            View::destinations(true, true).collect::<Vec<_>>(),
+            [View::Replay]
+        );
+        let start = Instant::now();
+        loop {
+            let output = window(
+                &ctx,
+                &mut desktop,
+                vec![
+                    press(Key::F, Modifiers::CTRL),
+                    press(Key::R, Modifiers::CTRL),
+                ],
+            );
+            assert_eq!(desktop.view, View::Replay);
+            assert!(label_position(&output, "Waiting for isgd").is_none());
+            assert!(label_position(&output, "Confirm trial").is_none());
+            if label_position(
+                &output,
+                "Safeguard+ · 0000:20:00.0 / fixture · ceiling 150000 mW",
+            )
+            .is_some()
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "recorded event did not reach the desktop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn shell_renders_both_layouts_and_follows_system_appearance() {
         let ctx = Context::default();
         let options = Options {
             socket: PathBuf::from("/dev/null/isgd.sock"),
             readonly: true,
+            replay: None,
+            no_notifications: true,
             theme: Appearance::System,
             smoke_frames: None,
         };

@@ -11,6 +11,7 @@ use std::{
 use tempfile::TempDir;
 
 mod desktop;
+mod v03;
 
 const DEVICE: &str = "0000:21:00.0";
 
@@ -76,6 +77,8 @@ impl Rig {
         let opts = Options::try_parse_from([
             "isgd",
             "--sim",
+            "--state-dir",
+            self.dir.path().join("state").to_str().unwrap(),
             "--sim-socket",
             self.socket().to_str().unwrap(),
         ])

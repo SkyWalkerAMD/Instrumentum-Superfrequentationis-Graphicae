@@ -2,6 +2,8 @@
 
 ISG 是 Linux 上的 GPU 监控与控制工具。普通用户可以从桌面或终端查看多张卡的温度、频率、功率、风扇和供电告警。管理员可通过同一守护进程试用设置、确认结果或回滚。可用的调节范围取决于当前 GPU 与驱动实际提供的接口。
 
+0.3.0 支持四锚点 OC Scanner、外部遥测插件、被动 HID 输入和 JSONL 录制回放。没有 NVIDIA 显卡或数字电源也可以使用随包模拟器跑完整扫描、验机和告警回放。当前公共 NVML 后端的扫描能力为 `unsupported`。实体 HID 接入需要绑定具体设备，由 systemd 限定设备权限和系统调用。实体 GPU 的可逆调参和具体电源型号的被动输入需分别现场验收。[无卡演示](#无卡体验) · [实体 HID 接入条件](docs/PLUGINS.md#实体-hid-的接入条件) · [实机验收](docs/HARDWARE-ACCEPTANCE.md)
+
 | 安装选择 | 内容 | 适用场景 |
 |---|---|---|
 | `isg` | `isgd`、`isgctl`、独立的 `isg-sim`、systemd 服务和 udev 规则。RPM 另含 SELinux 策略。 | 无头服务器、SSH、自动采集、无卡模拟 |
@@ -9,30 +11,60 @@ ISG 是 Linux 上的 GPU 监控与控制工具。普通用户可以从桌面或�
 
 ## 安装与升级
 
-在同一发布页下载 `SHA256SUMS` 和所选包，逐个核对 `sha256sum`。Ubuntu 22.04、24.04、26.04 各用对应的 amd64 DEB。EL 8、9、10 共用在 Rocky 8 构建的 x86_64 RPM。发布程序以 x86-64-v2 和 glibc 2.28 为基线。发行版自身的 CPU 要求仍适用。[发布下载](https://github.com/SkyWalkerAMD/Instrumentum-Superfrequentationis-Graphicae/releases)
+在同一发布页下载 `SHA256SUMS` 和所选包，确认校验输出中每个待安装文件均为 `OK`。Ubuntu 22.04、24.04、26.04 各用对应的 amd64 DEB。EL 8、9、10 共用在 Rocky 8 构建的 x86_64 RPM。发行程序以 x86-64-v2 和 glibc 2.28 为基线。发行版自身的 CPU 要求仍适用。[发布下载](https://github.com/SkyWalkerAMD/Instrumentum-Superfrequentationis-Graphicae/releases)
 
 Ubuntu 在下载目录执行，按需选择无头或桌面安装命令。
 
 ```sh
 . /etc/os-release
-core="./isg_0.2.0-1_ubuntu${VERSION_ID}_amd64.deb"
-gui="./isg-gui_0.2.0-1_ubuntu${VERSION_ID}_amd64.deb"
+core="./isg_0.3.0-1_ubuntu${VERSION_ID}_amd64.deb"
+gui="./isg-gui_0.3.0-1_ubuntu${VERSION_ID}_amd64.deb"
 
+sha256sum --check --ignore-missing SHA256SUMS
 sudo apt install "$core"          # 无头
 sudo apt install "$core" "$gui"   # 桌面
 ```
 
-Rocky Linux 或已配置发行版依赖仓的 RHEL 可使用 DNF。
+Rocky Linux 或已配置发行版依赖仓的 RHEL 可使用 DNF。如果升级前仍要运行旧版 0.2 读取基线，或准备回退到 0.2，请先核对主机的 NSS 配置和旧版兼容策略。[EL 的 NSS 兼容策略](docs/USER-GUIDE.md#el-的-nss-兼容策略)
 
 ```sh
-core=./isg-0.2.0-1.el8.x86_64.rpm
-gui=./isg-gui-0.2.0-1.el8.x86_64.rpm
+core=./isg-0.3.0-1.el8.x86_64.rpm
+gui=./isg-gui-0.3.0-1.el8.x86_64.rpm
 
+sha256sum --check --ignore-missing SHA256SUMS
 sudo dnf install "$core"          # 无头
 sudo dnf install "$core" "$gui"   # 桌面
 ```
 
-从 0.1.0 升级时先结束未确认的试用，再直接安装 0.2.0 核心包。包管理器会保留状态目录和 `isg-admin` 组，可随后安装同版桌面包。单独移除桌面使用 `sudo apt purge isg-gui` 或 `sudo dnf remove isg-gui`。卸载核心后，设备与模拟器的持久数据分别保存在 `/var/lib/isg` 和 `/var/lib/isg-sim`。
+**从 0.2.0 升级**时，先用 `isgctl --json status` 核对各卡，结束未确认的试用，记录服务使用的套接字、后端及 `whoami` 返回的权限。然后执行上面的安装命令。已安装 `isg-gui` 的主机应在同一包管理器事务中升级两个包，桌面包精确依赖同版核心。安装完成后，可用以下命令核对版本、连接身份、设备与服务恢复情况。
+
+```sh
+isgctl --version
+systemctl is-active isgd.service
+isgctl --json whoami
+isgctl --json probe-caps
+isgctl --json status
+```
+
+核对 `sim_mode`、设备身份、已有配置槽位和设置回读与升级前一致。0.1／0.2 客户端可继续连接 0.3 守护进程。扫描、v2 插件和录制命令需要 0.3 客户端。升级保留 `isg-admin` 组、设备数据 `/var/lib/isg` 和模拟设备数据 `/var/lib/isg-sim`。单独移除桌面使用 `sudo apt purge isg-gui` 或 `sudo dnf remove isg-gui`。[打包及状态目录说明](scripts/README.md)
+
+## 无卡体验
+
+在 Linux 安装核心包和 Python 3，使用已经重新登录的 `isg-admin` 账户。在 **0.3.0 源码目录**运行下面一行，可在私有套接字启动模拟设备和 `isgd --sim`，扫描四个电压锚点、保存录制文件、验机并验证合成 HID 帧。脚本完成后会退出两个进程，打印输出目录，供离线复查。
+
+```sh
+bash docs/examples/sim-v03.sh
+```
+
+使用已运行的隔离模拟服务时，在同一终端设置 `ISG_SOCKET="$run/control.sock"` 并导出，随后可直接运行以下两条。验机报告的 `passed` 和每一步的 `outcome` 给出本次结果。HID 管道可单独运行，只需核心包。
+
+```sh
+export ISG_SOCKET="$run/control.sock"   # $run 来自隔离模拟器示例
+isgctl --json accept --sim
+isg-sim hid-replay --scenario six-pin-imbalance | isgctl --json plugin verify-hid-replay -
+```
+
+[手动启动隔离模拟器](docs/USER-GUIDE.md#启动隔离模拟器) · [四锚点扫描与结果导入](docs/OC-SCANNER.md) · [插件开发与被动 HID](docs/PLUGINS.md) · [录制、离线回放与桌面告警](docs/USER-GUIDE.md#录制与离线回放)
 
 ## 首次连接
 
@@ -40,6 +72,7 @@ sudo dnf install "$core" "$gui"   # 桌面
 
 ```sh
 sudo systemctl start isgd.service
+export ISG_SOCKET=/run/isg/isgd.sock
 isgctl --json whoami
 isgctl probe-caps
 isgctl watch --live
@@ -58,6 +91,6 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
-[CLI、桌面与六种模拟演示](docs/USER-GUIDE.md) · [版本变更](CHANGELOG.md) · [控制协议](docs/SPEC.md) · [0.2 桌面协议](docs/V02-CLI-GUI-SPEC.md) · [RPM、DEB 与离线构建](scripts/README.md) · [硬件验收](docs/HARDWARE-ACCEPTANCE.md) · [黄金用例](docs/discovery/deep/13-golden-test-vectors.md)
+[CLI、桌面与模拟演示](docs/USER-GUIDE.md) · [版本变更](CHANGELOG.md) · [控制协议](docs/SPEC.md) · [0.2 桌面协议](docs/V02-CLI-GUI-SPEC.md) · [0.3 扫描、插件和验机协议](docs/V03-SCANNER-PLUGINS-SPEC.md) · [RPM、DEB 与离线构建](scripts/README.md) · [黄金用例](docs/discovery/deep/13-golden-test-vectors.md)
 
 ISG 原创代码、桌面设计和图标使用 MIT 许可证。发行包保留第三方代码、协议数据和内置字体各自的许可与版权声明。[项目许可证](LICENSE) · [核心包第三方声明](licenses/CORE-NOTICES.txt) · [桌面包第三方声明](licenses/GUI-NOTICES.txt) · [Rust 标准库声明](licenses/RUST-LIBRARY-NOTICES.txt)

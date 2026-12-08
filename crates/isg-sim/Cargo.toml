@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+isg-plugin-sdk.workspace = true
+isg-scanner-engine.workspace = true
 isg-protocol.workspace = true
 isg-nvml-hal.workspace = true
 clap.workspace = true

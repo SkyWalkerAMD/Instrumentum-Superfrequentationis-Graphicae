@@ -136,9 +136,38 @@ isg-sim inspect --socket "$run/device.sock" > "$run/device-after.json"
 
 确认告警只记录操作者已看过当前事件。生效的安全功率上限继续执行，新的告警需要再次确认。重复演示可使用新的 `mktemp` 目录重新初始化设备。若复用同一设备状态目录，模拟器会载入上次的设置、故障和操作记录。
 
+## 录制与离线回放
+
+在新启动的隔离模拟服务中，从同一终端运行下列命令。先开始录制，再触发一次插口电流不均，最后停止并把完整 JSONL 导出至客户端文件。录制前一节演示后已保留功率钳位的设备时，请先重新建立模拟状态，以便时间线捕捉到一次新的触发。
+
+```sh
+democtl --json record start --max-duration-secs 60 --max-bytes 8388608
+democtl --json sim-scenario --device "$gpu" pin-imbalance
+democtl --json record status
+democtl --json record stop --output "$run/session.jsonl"
+```
+
+服务端返回 `recording_id`、`active`、`bytes` 和 `dropped`。默认上限是 300 秒与 8 MiB，可设时长 1–86,400 秒、容量 1,024 字节–64 MiB。满额时按完整行移除旧记录。生产者队列拥塞或记录被淘汰会累计丢失数，时间线中的 `gap` 标出缺口。录制、停止需要写权限，已停止录制的按页读取只需监控权限。服务自己管理文件与数字 ID，保留最近两份。需长期留存的录制请立即导出。`record stop --output` 在客户端分批下载，收齐并校验后才提交目标文件。也可用停止回执中的 ID 稍后下载，例如 `democtl --json record download --recording-id "$id" --output "$run/session-copy.jsonl"`。
+
+一行 `RecordingLine` 对应一个带 `at_mono_ns` 的事件。`frame` 含总线代次、帧号和逐源样本。`safeguard` 含设备、插口和功率上限。`scanner` 含任务状态。`gap` 含丢失数。录制文件可含设备与通道标识。对外分享验机结论可使用 `accept --json` 的脱敏报告。HID 验证器接收的是另一种 JSONL，含字节报告和输入类型。[HID 输入示例](PLUGINS.md#用核心包验证四种合成输入)
+
+一旦得到文件，下列命令可在没有运行守护进程的电脑上执行。相对时间从第一条保留事件开始。`--seek-ms` 与 `--position-ns` 二选一。`--json` 不指定游标时列出全时间线。指定游标则返回此前最近的事件及当时可用的帧。超过末尾取最后时刻，同一时刻取最后事件。`gap` 与下一帧之间的读数为空。
+
+```sh
+isgctl --json record replay "$run/session.jsonl" --seek-ms 5000
+isgctl --json record replay "$run/session.jsonl" --position-ns 0
+isgctl record replay "$run/session.jsonl" --export json > "$run/metrics.json"
+isgctl record replay "$run/session.jsonl" --export prometheus > "$run/metrics.prom"
+isg-gui --replay "$run/session.jsonl"
+```
+
+导出选择游标所在的遥测快照，缺省使用录制末尾。该时刻没有可用帧时，命令会提示缺少帧。可先列出事件并定位到一条 `frame`。历史读数保留实际采集时间和原有 `stale`，回放还按游标重新判断 TTL。年龄恰好到期也显示过期。
+
+`isg-gui --replay FILE` 可从普通 X11 或 Wayland 桌面直接打开文件。也可在正在运行的桌面打开 **Replay**，输入 **Recording file** 并点击 **Open**，或把本地 JSONL 拖入该页。用 **Play**、**Pause** 或 **Position** 移动游标。点击 **Events** 中的事件时间，或用 **Previous Safeguard+**、**Next Safeguard+** 跳到保护动作。在 **Readings at cursor** 查看来源、采集时刻、TTL 与当时读数。独立回放只读取本地文件。它支持最大 64 MiB 的常规文件、每行最多 1 MiB，最多 131,072 行。[录制协议](V03-SCANNER-PLUGINS-SPEC.md#验机与录制)
+
 ## 桌面操作
 
-启动选项为 `isg-gui [--socket PATH] [--readonly] [--theme system|dark|light]`。切卡时以 BDF、UUID 和设备代次核对草稿。断线重连会重新获取身份、设备和样本，未确认的写入结果可从当前状态与设备回读中查证。
+实时桌面可用 `isg-gui [--socket PATH] [--readonly] [--theme system|dark|light] [--no-notifications]` 启动。切卡时以 BDF、UUID 和设备代次核对草稿。断线重连会重新获取身份、设备和样本，未确认的写入结果可从当前状态与设备回读中查证。
 
 1. **主控台**。核对顶部选卡、连接角色和模拟标志。频偏以 MHz 显示，功率和温度以对应控件的单位显示。仅对当前设备可用的字段建立草稿。联动功率／温度及其优先级属于编辑规则。试用后观察配置回读和倒计时，确认只对当前待决事务生效。到期由服务端执行回退，关闭窗口不影响看门狗。
 2. **V/F 编辑器**。横轴为电压 mV，纵轴为频率 MHz。点击或拖动节点，Shift 点击选区间，Shift 拖动框选。拖动选中的节点可相对移动整个选区，`Flatten` 把选区拉平到活动节点的目标频率。滚轮缩放、右键拖动平移、`Fit` 恢复全图。按 L 切换活动点的锁帽，先比较实线目标、虚线规划线、最大误差与 RMS，再决定是否试用。对于缺少精确回读的锁帽，本次试用需要操作者明确接受驱动回执和默认复位方式。
@@ -146,6 +175,10 @@ isg-sim inspect --socket "$run/device.sock" > "$run/device-after.json"
 4. **供电保护**。按接头区分六路电流、固件告警和软件阈值。分别核对接头绑定、当前数据时效、默认功率、设备下限、已配置功率及保护上限。`Acknowledge events` 登记已读状态。
 5. **配置槽位**。选择当前设备的槽位，在指定路径导入或导出 JSON。先检查 BDF、UUID、设置字段，再保存，随后试用并确认。开机槽位、启动抑制与维护模式由服务返回。配置导入文件与 V/F 草稿文件使用不同结构。
 6. **模拟面板**。连接到 `isgd --sim` 时可见。管理员可选上表中的场景，监控用户可观察其结果。
+7. **OC Scanner**。观察锚点、量子、测试置信度及取消后的恢复。候选可与当前 V/F 草稿对比，确认导入后仍要单独试用。[扫描操作](OC-SCANNER.md)
+8. **Plugins**。选择提供者可查看版本、轮询延迟、连接状态及各测点的时效。只读 PSU 输入区按所选 GPU 和插口展示。[提供者和 HID 读数](PLUGINS.md)
+
+实时桌面在会话 D-Bus 有 `org.freedesktop.Notifications` 服务时，向所选 GPU 的 Safeguard+ 应急动作、待确认试用和扫描终态发出通知。看门狗在剩余时间进入 10 秒及 3 秒区间时分别提醒，同一事务在同一区间只提醒一次。扫描完成、取消、中止或恢复失败按任务去重。用 `--no-notifications` 关闭。通知服务缺席时仍可从窗口读取同一状态，独立离线回放期间只在时间轴显示历史事件。自行构建时可用 `cargo build --locked -p isg-gui --no-default-features` 关闭 `desktop-notifications` 特性。
 
 | 快捷键 | 用途 |
 |---|---|
@@ -159,10 +192,72 @@ isg-sim inspect --socket "$run/device.sock" > "$run/device-after.json"
 | 看到的状态 | 核对方法 |
 |---|---|
 | 套接字连接失败 | 确认客户端和守护进程使用相同的 `--socket`。系统服务可用 `systemctl status isgd.service` 和 `journalctl -u isgd.service -b` 检查本次启动。隔离演示的日志在 `$run/daemon.log` 和 `$run/sim.log`。 |
+| 私有模拟服务报告套接字目录不受信 | 检查路径各级所有者及组写权限。使用当前账户的私有运行时目录，或从源码根目录运行 `XDG_RUNTIME_DIR=/tmp bash docs/examples/sim-v03.sh`，让演示在带 sticky 位的系统 `/tmp` 下创建专用的 0700 子目录。 |
 | 已连接但写控件不可用 | 在同一桌面用户会话执行 `isgctl --json whoami`，自定义套接字需加相同的 `--socket`。核对组是否已随新登录生效、GUI 是否设置 `--readonly`，再查看选卡能力、维护状态和未决事务。 |
 | 读数缺失或变为 stale | 在 `status` 或逐帧 `watch --json` 中核对同一流键的提供者、采集时间与 TTL。连接中断时先恢复服务，再等待该源产生新样本。 |
 | 窗口未能打开 | 从普通用户已登录的桌面终端启动 `isg-gui`，查看错误输出，核对 X11 或 Wayland 会话和 GL 驱动。SSH 无头会话仍可用 `isgctl`。 |
 | 断线后不确定试用是否成功 | 重新连接并核对同一 BDF、UUID、事务号、剩余时间及配置回读，确认当前状态后再决定是否提交新操作。 |
+
+## EL 的 NSS 兼容策略
+
+Rocky 9 的默认 `passwd` 和 `group` 查找顺序可为 `sss files systemd`。在 SELinux Enforcing 主机的实包升级中，即使 SSSD 已停止，原版 0.2 的 `isgd_t` 在查询身份时仍尝试遍历标记为 `sssd_var_lib_t` 的目录，产生了 `dir { search }` 拒绝。0.3 的主策略随核心 RPM 在优先级 200 安装，可独立处理该默认 NSS 配置。只有在安装 0.3 前仍需运行旧服务，或有意回退至 0.2 时，才需要评估附带的 0.2 兼容模块。这个模块只授予 `isgd_t` 对 `sssd_var_lib_t`、`sssd_public_t` 两类目录的 `search` 权限。[兼容规则](../packaging/selinux/v02-nss.inc)
+
+先用 `getenforce` 和 `grep -E '^(passwd|group):' /etc/nsswitch.conf` 核对现场配置。需要运行 0.2 时，在启动旧 `isgd` 或回退软件包**之前**加载兼容模块。以下命令在 Bash 和 0.3.0 发布下载目录执行。准备核心 RPM 和同一发布页的 `SHA256SUMS`。精简 EL 主机在升级核心包前就需要助手的 `flock`（util-linux 工具，Rocky 9 由 `util-linux-core` 提供）和 `cmp`（`diffutils`），缺少时先执行 `sudo dnf install util-linux diffutils`。示例核对必需命令和核心 RPM 的摘要，再把包中的两个文件提取到 root 专用目录，以便旧包运行期间仍可使用。
+
+```bash
+rpm03=isg-0.3.0-1.el8.x86_64.rpm
+keep=$(sudo mktemp -d /root/isg-v02-nss.XXXXXXXX)
+helper="$keep/usr/share/isg/v02-nss.sh"
+module="$keep/usr/share/selinux/packages/isg_v02_nss.pp"
+(
+    set -euo pipefail
+    sudo sh -c '
+        for tool in rpm2cpio cpio semodule flock cmp sha256sum; do
+            command -v "$tool" >/dev/null || { printf "缺少命令 %s\n" "$tool" >&2; exit 1; }
+        done
+    '
+    core_line=$(sha256sum -- "$rpm03")
+    grep -Fx -- "$core_line" SHA256SUMS
+    sudo bash -e -o pipefail -c '
+        cd -- "$1"
+        rpm2cpio "$2" | cpio -id --quiet --no-absolute-filenames \
+            ./usr/share/isg/v02-nss.sh ./usr/share/selinux/packages/isg_v02_nss.pp
+    ' sh "$keep" "$(realpath -- "$rpm03")"
+    sudo test -s "$helper"
+    sudo test -s "$module"
+    sudo sh "$helper" install "$module"
+    printf '保留的管理脚本为 %s\n' "$helper"
+)
+```
+
+RPM 中的助手先用构建时写入的 SHA-256 核对 `.pp`，再以优先级 210 安装 `isg_v02_nss`。若策略存储的任何优先级已有同名模块，助手会中止，请与原策略管理员核对。助手把本次启用的模块原件保存在 root 专用的 `/var/lib/isg-v02-nss`。可以用下面的命令查看各层。[管理脚本源码模板](../packaging/selinux/v02-nss.sh)
+
+```sh
+sudo semodule -s targeted -lfull | awk '$2 == "isg" || $2 == "isg_v02_nss"'
+```
+
+**升级到 0.3。** 完成旧版基线读取后，用 DNF 在同一事务中升级核心包和已安装的桌面包。0.3 主策略已装入后，用保留的助手撤下这次兼容模块。若已换终端，把 `helper` 设为安装时打印的完整路径。只有同名模块仅在优先级 210，且导出的当前模块与保存的原件逐字节相同，助手才会移除它。有其他优先级或内容变化时，保留现场策略并核对归属。重新启动原先活动的服务，在正常运行的服务上重新查询身份与设备。以实际升级和服务重启时间区分审计窗口，已发生的 AVC 保留其原始时间。[核心与桌面升级命令](../README.md#安装与升级)
+
+```sh
+(
+    set -e
+    rpm -q --qf '%{NAME} %{VERSION}\n' isg | grep -Fx 'isg 0.3.0'
+    sudo sh "$helper" remove
+    sudo systemctl try-restart isg-sim.service isgd.service
+    isgctl --socket /run/isg/isgd.sock --json whoami
+    isgctl --socket /run/isg/isgd.sock --json probe-caps
+)
+```
+
+**有意回退到 0.2。** 先按上面的步骤用已校验的 0.3 核心 RPM 启用兼容模块，再到已核对 `SHA256SUMS` 的 0.2.0 发布包目录运行下列命令。旧服务仍需运行期间，保留兼容模块及提取的管理脚本。以后重新升级至 0.3 或移除 0.2 后，用该脚本的 `remove` 命令结束这次兼容窗口。
+
+```bash
+packages=(./isg-0.2.0-1.el8.x86_64.rpm)
+if rpm -q isg-gui >/dev/null 2>&1; then
+    packages+=(./isg-gui-0.2.0-1.el8.x86_64.rpm)
+fi
+sudo dnf downgrade "${packages[@]}"
+```
 
 ## 维护与验收
 
@@ -175,9 +270,9 @@ isg-sim inspect --socket "$run/device.sock" > "$run/device-after.json"
 | 验收环境 | 覆盖范围 |
 |---|---|
 | Rocky 8 原生用户态、Nehalem-v1 完整客体 | 预取锁定依赖后断网编译，检查四个 ELF 的加载器、GLIBC 符号上限和 CPU 基线，在真实 v2 指令集条件下执行程序。 |
-| Ubuntu 22.04、24.04、26.04 完整 VM | 每版构建核心／桌面 DEB，安装对应的原版 0.1.0 核心包，再升级、安装桌面、验收 systemd 及卸载。 |
-| Rocky 8、9、10 官方容器 | 对同一套 EL8 RPM 做软件包安装、0.1.0 升级和卸载检查。 |
+| Ubuntu 22.04、24.04、26.04 完整 VM | 每版构建核心／桌面 DEB，检查已安装包升级、systemd 及卸载。0.3 的直接升级路径从同发行版 0.2.0 包开始。 |
+| Rocky 8、9、10 官方容器 | 对同一套 EL8 RPM 做软件包安装、旧版升级和卸载检查。SELinux 执行效果需在启用 Enforcing 的完整客体测量。 |
 | UBI 8、9、10 公开容器 | 核心升级、已安装程序和策略注册必须通过。桌面 RPM 核对元数据及内容，查询当前公开仓能否解析所需能力。遇到缺少 `libxkbcommon-x11.so.0()(64bit)` 等依赖时记录受限项。完整桌面另在具备依赖的发行版验收。 |
 | 已注册的完整 RHEL 8、9、10 | 手动工作流选择 `full_rhel`，在启用 SELinux Enforcing 的可丢弃主机检查安装、服务域、模拟服务及卸载。 |
 
-工作流在 main 上也汇总两份 RPM、六份 DEB、一份源码和 `SHA256SUMS`，供检查测试过的文件。推送与工作区版本相符的版本标签后，只有测试与资产校验均通过才创建 GitHub Release。上述软件测试和实际硬件分别记录。[CI 工作流](../.github/workflows/linux.yml) · [硬件验收表](HARDWARE-ACCEPTANCE.md)
+main 工作流汇总两份 RPM、六份 DEB、一份源码和 `SHA256SUMS`。版本标签发布流程核对提交、检查结果和 main／tag 的四个 ELF 摘要后创建 GitHub Release。可以在源码目录用 `bash scripts/verify-reproducible.sh OUTPUT_DIRECTORY` 运行独立双构建校验，输出目录选在检出目录外。[CI 工作流](../.github/workflows/linux.yml) · [标签发布工作流](../.github/workflows/release.yml) · [硬件验收表](HARDWARE-ACCEPTANCE.md)

@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "linux", test))]
 mod app;
+#[cfg(any(test, all(target_os = "linux", feature = "desktop-notifications")))]
+mod notify;
 #[cfg(any(target_os = "linux", test))]
 mod theme;
 
@@ -23,6 +25,12 @@ struct Options {
     /// Disable writes in this desktop session.
     #[arg(long)]
     readonly: bool,
+    /// Open a local JSONL recording offline, without connecting to isgd.
+    #[arg(long, value_name = "FILE")]
+    replay: Option<PathBuf>,
+    /// Disable desktop notifications for this session.
+    #[arg(long)]
+    no_notifications: bool,
     /// Choose the appearance of the workspace.
     #[arg(long, value_enum, default_value = "system")]
     theme: theme::Appearance,
@@ -152,5 +160,19 @@ mod tests {
         assert!(args.readonly);
         assert!(Options::try_parse_from(["isg-gui", "--smoke-frames", "0"]).is_err());
         assert!(Options::try_parse_from(["isg-gui", "--theme", "sepia"]).is_err());
+    }
+
+    #[test]
+    fn accepts_offline_replay_and_optional_notifications() {
+        let args = Options::try_parse_from([
+            "isg-gui",
+            "--replay",
+            "my session.jsonl",
+            "--no-notifications",
+        ])
+        .unwrap();
+        assert_eq!(args.replay, Some(PathBuf::from("my session.jsonl")));
+        assert!(args.no_notifications);
+        assert!(Options::try_parse_from(["isg-gui", "--replay"]).is_err());
     }
 }

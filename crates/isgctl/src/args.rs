@@ -6,7 +6,7 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use isg_protocol::{
     trial_seconds, ApplyParams, ConfirmParams, DeviceParams, EmptyParams, FanRequest, InjectParams,
     PciBdf, ProfileRequest, Query, Request, SafeguardRequest, ScenarioParams, SimScenario,
-    VfPreviewParams, VfRequest, WatchParams, DEFAULT_SOCKET, MAX_FRAME,
+    VfPreviewParams, VfRequest, WatchParams, MAX_FRAME,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -18,9 +18,9 @@ use std::path::PathBuf;
     about = "Observe and control GPUs through the isgd Unix socket"
 )]
 pub struct Cli {
-    /// Unix socket of the control daemon.
-    #[arg(long, global = true, value_name = "PATH", default_value = DEFAULT_SOCKET)]
-    pub socket: PathBuf,
+    /// Control daemon socket (default /run/isg/isgd.sock), or provider host socket for plugin serve.
+    #[arg(long, global = true, value_name = "PATH", env = "ISG_SOCKET")]
+    pub socket: Option<PathBuf>,
     /// Emit the result as JSON. Watch emits one telemetry frame per line.
     #[arg(long, global = true)]
     pub json: bool,
@@ -30,6 +30,17 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Verify a connected GPU and produce a sanitized, reversible acceptance report.
+    Accept(crate::v03::AcceptArgs),
+    /// Start, observe or cancel a scan, or try its validated curve.
+    #[command(subcommand)]
+    Scan(crate::v03::Scan),
+    /// Inspect configured telemetry providers and verify passive HID captures.
+    #[command(subcommand)]
+    Plugin(crate::v03::Plugin),
+    /// Record and download telemetry, or replay a local JSONL file offline.
+    #[command(subcommand)]
+    Record(crate::v03::Record),
     /// Show this connection's effective role, write permission and simulator mode.
     Whoami,
     /// Enumerate physical GPUs and driver capabilities.
@@ -350,10 +361,14 @@ pub enum Task {
     Rpc(Call),
     Local(LocalResult),
     Completions(CompletionShell),
+    Accept(crate::accept::Options),
+    Download(crate::recording::Download),
+    Replay(crate::recording::ReplayOptions),
+    Serve(crate::v03::Serve),
 }
 
 impl Call {
-    fn rpc(method: &str, params: impl Serialize, view: View) -> Result<Task, String> {
+    pub(crate) fn rpc(method: &str, params: impl Serialize, view: View) -> Result<Task, String> {
         let params = serde_json::to_value(params).map_err(|e| e.to_string())?;
         let request = Request {
             jsonrpc: "2.0".into(),
@@ -375,6 +390,10 @@ impl Call {
 impl Action {
     pub fn prepare(self) -> Result<Task, String> {
         match self {
+            Self::Accept(options) => Ok(Task::Accept(options.into())),
+            Self::Scan(scan) => scan.prepare(),
+            Self::Plugin(plugin) => plugin.prepare(),
+            Self::Record(record) => record.prepare(),
             Self::Whoami => Call::rpc("whoami", EmptyParams {}, View::Whoami),
             Self::ProbeCaps { device } => Call::rpc("probe-caps", Query { device }, View::Probe),
             Self::Status { device } => Call::rpc("status", Query { device }, View::Status),

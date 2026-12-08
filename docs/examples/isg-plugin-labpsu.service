@@ -1,0 +1,28 @@
+[Unit]
+Description=ISG synthetic PSU replay provider
+
+[Service]
+Type=simple
+User=isg-labpsu
+Group=isg-labpsu
+ExecStart=/usr/libexec/isg/plugins/isgctl --socket /run/isg/plugin-labpsu/provider.sock plugin serve --provider labpsu --device lab-psu --replay /etc/isg/plugin-input/labpsu/normal.jsonl
+SELinuxContext=system_u:system_r:isg_plugin_t:s0
+NoNewPrivileges=yes
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+TemporaryFileSystem=/run:ro
+TemporaryFileSystem=/sys:ro
+BindReadOnlyPaths=/run/isg/plugin-labpsu/provider.sock
+BindReadOnlyPaths=/usr/libexec/isg/plugins/isgctl
+TasksMax=1
+MemoryMax=64M
+CPUQuota=20%
+StandardInput=null
+StandardOutput=journal
+StandardError=journal

@@ -52,6 +52,7 @@ install -dm0755 -- "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/sbin" \
     "$stage${unit%/*}" "$stage${rule%/*}" "$stage/usr/share/doc/isg"
 install -m0755 -- "$bindir/isgd" "$stage/usr/sbin/"
 install -m0755 -- "$bindir/isgctl" "$bindir/isg-sim" "$stage/usr/bin/"
+install -Dm0755 -- "$bindir/isgctl" "$stage/usr/libexec/isg/plugins/isgctl"
 install -m0644 -- "$root/packaging/systemd/isgd.service" "$root/packaging/systemd/isg-sim.service" "$stage${unit%/*}/"
 install -m0644 -- "$root/packaging/udev/70-isg.rules" "$stage${rule%/*}/"
 install -Dm0644 -- "$root/packaging/systemd/sim.conf" "$stage/usr/share/isg/sim.conf"
@@ -84,7 +85,8 @@ Maintainer: $maintainer
 Depends: libc6 (>= 2.28), libgcc-s1, adduser, init-system-helpers (>= 1.56), systemd, udev
 Installed-Size: $installed_size
 Description: ISG headless GPU control and telemetry
- Includes the ISG daemon, command-line client and independent simulator.
+ Includes the ISG daemon, command-line client, independent simulator and
+ confined read-only provider entrypoint for telemetry and passive HID input.
 EOF
 # winit/glutin also load X11, Wayland, XKB and GL libraries with dlopen.
 installed_size=$(du -sk --exclude=DEBIAN -- "$gui" | cut -f1)

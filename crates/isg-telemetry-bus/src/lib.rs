@@ -4,6 +4,14 @@ use isg_protocol::{
 };
 use std::collections::BTreeMap;
 
+mod export;
+mod recording;
+mod replay;
+pub use export::{export_json, export_prometheus};
+pub use isg_plugin_sdk::PLUGIN_PROTOCOL_VERSION;
+pub use recording::{Recorder, MAX_RECORD_BYTES, MAX_RECORD_PAGE};
+pub use replay::Replay;
+
 #[cfg(target_os = "linux")]
 mod plugin;
 #[cfg(target_os = "linux")]
@@ -79,6 +87,7 @@ struct Stream {
     failed_at_ns: Option<u64>,
     future_seq: Option<u64>,
     trusted: bool,
+    source_stale: bool,
 }
 
 impl Stream {
@@ -107,6 +116,7 @@ impl Stream {
             failed_at_ns: None,
             future_seq: None,
             trusted,
+            source_stale: false,
         }
     }
 
@@ -118,10 +128,19 @@ impl Stream {
         } else if self.failed_at_ns.is_none() {
             self.sample.last_status = SampleStatus::Pending;
         }
-        self.sample.stale = !within_ttl(&self.sample, now_ns);
+        self.sample.stale = self.source_stale || !within_ttl(&self.sample, now_ns);
     }
 
     fn ingest(&mut self, reading: &Reading, now_ns: u64) -> IsgResult<()> {
+        self.ingest_with_stale(reading, now_ns, false)
+    }
+
+    fn ingest_with_stale(
+        &mut self,
+        reading: &Reading,
+        now_ns: u64,
+        source_stale: bool,
+    ) -> IsgResult<()> {
         if self.sample.last_attempt_mono_ns.is_some_and(|t| now_ns < t) {
             return Err(stale("attempt predates the last result"));
         }
@@ -138,6 +157,7 @@ impl Stream {
             } else {
                 reading.status
             };
+            self.source_stale |= source_stale;
             self.mark(status, now_ns);
             return Ok(());
         }
@@ -155,12 +175,22 @@ impl Stream {
             self.mark(SampleStatus::Unavailable, now_ns);
             return Err(IsgError::invalid("invalid sample sequence or value"));
         }
+        let source_stale = source_stale
+            || (self.source_stale
+                && self
+                    .sample
+                    .collected_at_mono_ns
+                    .is_some_and(|old| collected <= old));
         if let Some(previous) = self.sample.sample_seq {
             if seq == previous {
                 if self.sample.value == Some(value)
                     && self.sample.collected_at_mono_ns == Some(collected)
                     && self.sample.time_basis == reading.time_basis
                 {
+                    if source_stale {
+                        self.source_stale = true;
+                        self.sample.stale = true;
+                    }
                     return Ok(());
                 }
                 return Err(IsgError::invalid(
@@ -188,6 +218,7 @@ impl Stream {
         }
         self.failed_at_ns = None;
         self.future_seq = None;
+        self.source_stale = source_stale;
         self.sample.ttl_ns = reading.ttl_ns;
         self.sample.sample_seq = Some(seq);
         self.sample.value = Some(value);
@@ -195,7 +226,7 @@ impl Stream {
         self.sample.time_basis = reading.time_basis;
         self.sample.last_attempt_mono_ns = Some(now_ns);
         self.sample.last_status = SampleStatus::Ok;
-        self.sample.stale = !within_ttl(&self.sample, now_ns);
+        self.sample.stale = source_stale || !within_ttl(&self.sample, now_ns);
         if !self.sample.stale {
             self.stats.observe(value);
         }
@@ -328,7 +359,7 @@ impl TelemetryBus {
             .values()
             .map(|stream| {
                 let mut sample = stream.sample.clone();
-                sample.stale = !within_ttl(&sample, now_ns);
+                sample.stale = stream.source_stale || !within_ttl(&sample, now_ns);
                 sample
             })
             .collect();

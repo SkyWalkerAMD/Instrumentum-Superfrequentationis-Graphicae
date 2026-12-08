@@ -32,7 +32,8 @@ def check_build(directory):
         "os": "rocky",
         "glibc": "glibc 2.28",
         "target": "x86_64-unknown-linux-gnu",
-        "rustflags": "-Ctarget-cpu=x86-64-v2 -Clinker=/usr/bin/gcc",
+        "source_date_epoch": "1796601600",
+        "rustflags": "-Ctarget-cpu=x86-64-v2 -Clinker=/usr/bin/gcc -Clink-arg=-Wl,--build-id=sha1",
         "cflags": "-march=x86-64 -mtune=generic",
         "cxxflags": "-march=x86-64 -mtune=generic",
     }
@@ -45,18 +46,22 @@ def check_build(directory):
         raise ValueError("invalid Cargo.lock digest")
     if not re.fullmatch(r"[a-f0-9]{64}", record.get("rust_inputs_sha256", "")):
         raise ValueError("invalid Rust input digest")
+    if not re.fullmatch(r"[a-f0-9]{64}", record.get("release_recipe_sha256", "")):
+        raise ValueError("invalid release recipe digest")
     for key in ("rustc", "cargo", "gcc"):
         if not record.get(key):
             raise ValueError("missing toolchain field " + key)
     root = Path(__file__).resolve().parent.parent
     if any(os.path.lexists(str(root / item)) for item in ("Cargo.toml", "Cargo.lock", "crates")):
         # The binary-only RPM %prep staging directory has no workspace markers.
-        from rust_inputs import workspace_hashes
+        from rust_inputs import release_recipe, workspace_hashes
         source, lock = workspace_hashes(root)
         if record["rust_inputs_sha256"] != source:
             raise ValueError("Rust input digest differs from source tree")
         if record["cargo_lock_sha256"] != lock:
             raise ValueError("Cargo.lock digest differs from source tree")
+        if record["release_recipe_sha256"] != release_recipe(root):
+            raise ValueError("release recipe digest differs from source tree")
         print("Verified Rust input digest " + source)
     else:
         print("Binary staging: Rust input digest recorded " + record["rust_inputs_sha256"])

@@ -6,12 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+isg-plugin-sdk.workspace = true
+isg-telemetry-bus.workspace = true
 isg-protocol.workspace = true
 isg-vf-engine.workspace = true
 isg-fan-engine.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
-crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+crossterm.workspace = true

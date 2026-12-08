@@ -149,6 +149,16 @@ pub enum Program {
         value: f64,
     },
     GpuReset,
+    ScannerConfig {
+        model: crate::ScanModel,
+    },
+    ScannerBaseline {
+        offsets_mhz: Vec<i32>,
+        lock: VfLock,
+    },
+    PassiveHid {
+        record: isg_plugin_sdk::HidRecord,
+    },
     MoveGpu {
         bdf: PciBdf,
     },
@@ -666,7 +676,7 @@ impl Machine {
             .contains("nvmlDeviceGetEnforcedPowerLimit")
             .then(|| d.power_mw().min(d.external_limit_mw.unwrap_or(u32::MAX))))
     }
-    fn deliver_due_replies(&mut self) {
+    pub(crate) fn deliver_due_replies(&mut self) {
         for reply in self
             .late_replies
             .iter_mut()
@@ -790,12 +800,15 @@ impl Machine {
                     self.now_ns,
                 )?
             }
-            SimFault::Xid { code } => capture_gpu(
-                self.sensors.get_mut(&label).unwrap(),
-                "xid",
-                f64::from(*code),
-                self.now_ns,
-            )?,
+            SimFault::Xid { code } => {
+                capture_gpu(
+                    self.sensors.get_mut(&label).unwrap(),
+                    "xid",
+                    f64::from(*code),
+                    self.now_ns,
+                )?;
+                self.devices[i].scan_xid();
+            }
             SimFault::Psu { frame } => self.psu.inject(frame, self.now_ns)?,
             SimFault::Stale { metric } => {
                 let mut found = false;
@@ -1014,9 +1027,16 @@ impl Machine {
                 let defaults = Gpu::new(d.b(), self.driver);
                 d.settings = defaults.settings;
                 d.mem_lock = None;
+                d.scanner = None;
                 self.sensors.insert(label, gpu_sources(d));
                 self.rebind(i);
             }
+            Program::ScannerConfig { model } => self.devices[i].scan_configure(model)?,
+            Program::ScannerBaseline { offsets_mhz, lock } => {
+                let mv = self.devices[i].seed_scan_curve(offsets_mhz, lock)?;
+                select_voltage(self.sensors.get_mut(&label).unwrap(), mv, self.now_ns);
+            }
+            Program::PassiveHid { record } => self.psu.passive_input(record, self.now_ns)?,
             Program::MoveGpu { bdf } => {
                 self.devices[i].identity.bdf = bdf.clone();
                 self.rebind(i);
@@ -1056,6 +1076,7 @@ impl Machine {
                     self.psu.reset()
                 }
                 self.psu.online = *online;
+                self.psu.passive_disconnected = false;
             }
             Program::PsuIdentity { serial } => {
                 self.psu.serial = serial.clone();
@@ -1180,7 +1201,8 @@ impl Machine {
                 Some(json!({"index":index,"mode":if percent.is_some(){"manual"}else{"auto"},"percent":percent,"target_percent":d.fan_target(*index)}))
             }else{None}).collect();
             json!({"id":d.label,"bdf":d.identity.bdf,"uuid":d.identity.uuid,"identity":d.identity,"device_epoch":d.identity.generation,"online":d.online,
-                "memory_type":d.vram,"power_limit_mw":d.power_mw(),"fans":fans,"settings":d.settings,"memory_lock":d.mem_lock,"exact_lock_readback":d.exact_lock})
+                "memory_type":d.vram,"power_limit_mw":d.power_mw(),"fans":fans,"settings":d.settings,"memory_lock":d.mem_lock,"exact_lock_readback":d.exact_lock,
+                "scanner":d.scan_snapshot()})
         }).collect();
         // Derive the readback association from actual later read operations, preserving the write log.
         let mut writes = Vec::new();

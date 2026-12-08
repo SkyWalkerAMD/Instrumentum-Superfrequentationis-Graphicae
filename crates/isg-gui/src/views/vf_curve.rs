@@ -24,6 +24,7 @@ fn target(p: &VfPoint) -> f64 {
 
 struct Draft {
     curve: VfCurve,
+    scanner_job: Option<u64>,
     selected: BTreeSet<usize>,
     active: Option<usize>,
     view: PlotBounds,
@@ -45,6 +46,7 @@ impl Default for Draft {
                 points,
                 lock: VfLock::None,
             },
+            scanner_job: None,
             selected: BTreeSet::from([127]),
             active: Some(127),
             view: PlotBounds::from_min_max([578.0, 600.0], [1132.0, 2690.0]),
@@ -787,7 +789,8 @@ impl Session {
                     Some(_) => "device-reported NVML capabilities",
                     None => "daemon capabilities, mode unverified",
                 };
-                ui.label(format!("isgd vf-preview · {source} · synthetic baseline"));
+                let baseline = if draft.scanner_job.is_some() { "scanner candidate" } else { "synthetic baseline" };
+                ui.label(format!("isgd vf-preview · {source} · {baseline}"));
                 let offset = store.selected_caps().and_then(|caps| {
                     caps.offsets.iter().find(|offset| {
                         offset.domain == ClockDomain::Graphics
@@ -857,6 +860,44 @@ pub struct VfEditor {
 }
 
 impl VfEditor {
+    pub fn scanner_draft(&mut self, store: &mut Store) -> Option<&VfCurve> {
+        let key = self.sync(store)?;
+        self.drafts.get(&key).map(|draft| &draft.curve)
+    }
+
+    pub fn import_scanner_curve(
+        &mut self,
+        store: &mut Store,
+        key: &DraftKey,
+        curve: VfCurve,
+    ) -> bool {
+        if self.sync(store).as_ref() != Some(key)
+            || self.session.trial.is_some()
+            || store.pending(TRIAL)
+        {
+            return false;
+        }
+        let Some(job) = store
+            .scan
+            .as_ref()
+            .filter(|p| p.device == key.bdf && super::scanner::candidate(p).ok() == Some(&curve))
+            .and_then(|p| p.job_id)
+        else {
+            return false;
+        };
+        let draft = self
+            .drafts
+            .get_mut(key)
+            .expect("selected draft was initialized");
+        draft.curve = curve;
+        draft.scanner_job = Some(job);
+        draft.revision += 1;
+        draft.fit(None);
+        self.session = Session::default();
+        store.set_dirty("vf", true);
+        true
+    }
+
     fn sync(&mut self, store: &mut Store) -> Option<DraftKey> {
         let key = store.draft_key().filter(|_| store.connected);
         let scope = (key.clone(), store.selection_epoch());
@@ -929,9 +970,13 @@ impl VfEditor {
         egui::ScrollArea::vertical().id_salt("vf-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.heading("Voltage / frequency");
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Synthetic template · 256 points");
-                ui.separator();
-                ui.label("Measured V/F table unavailable");
+                if let Some(job) = draft.scanner_job {
+                    ui.strong(format!("Scanner job {job} · 256 points"));
+                } else {
+                    ui.strong("Synthetic template · 256 points");
+                    ui.separator();
+                    ui.label("Measured V/F table unavailable");
+                }
                 if key.is_none() { ui.weak("Detached draft"); }
             });
             ui.add_space(4.0);

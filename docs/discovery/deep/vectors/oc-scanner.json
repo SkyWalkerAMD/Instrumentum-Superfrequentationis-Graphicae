@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "case_counts": {"scan": 46, "stress": 7},
+  "defaults": {
+    "voltage_mv": [700, 710, 720, 730, 740, 750, 760, 770, 780, 790, 800, 810, 820],
+    "base_index": 0,
+    "upper_lock_index": 12,
+    "readback_quantum_mhz": 10,
+    "last_stable_offset_mhz": [90, 110, 130, 150],
+    "initial_lock": {"kind": "node", "index": 1}
+  },
+  "cases": [
+    {
+      "id": "four-anchors-measured-quantum",
+      "kind": "scan",
+      "voltage_mv": [700, 710, 720, 730, 740, 750, 760, 770, 780, 790, 800, 810, 820],
+      "base_index": 0,
+      "upper_lock_index": 12,
+      "readback_quantum_mhz": 10,
+      "last_stable_offset_mhz": [90, 110, 130, 150],
+      "expect": {
+        "phase": "completed", "restored": true, "candidate": true,
+        "first_two_jumps_mhz": [10, 20], "quantum_mhz": 10,
+        "indices": [2, 4, 6, 9], "anchor_offsets_mhz": [50, 70, 90, 110],
+        "first_anchor_loads_mhz": [70, 80, 90, 100],
+        "curve_offsets_mhz": [50, 50, 50, 60, 70, 80, 90, 96, 103, 110, 110, 110, 110],
+        "stress_rounds": 10, "confidence_pct": 90, "writes": 268
+      }
+    },
+    {
+      "id": "actual-crossing-instead-of-nominal-quantum", "kind": "scan",
+      "first_anchor_jumps_mhz": [70, 74, 89, 101], "last_stable_offset_mhz": [89, 110, 130, 150],
+      "expect": {"phase": "completed", "restored": true, "candidate": true, "first_anchor_loads_mhz": [70, 74, 89, 101], "anchor_offsets_mhz": [49, 70, 90, 110], "curve_offsets_mhz": [49, 49, 49, 59, 70, 80, 90, 96, 103, 110, 110, 110, 110]}
+    },
+    {
+      "id": "shifted-quantizer-and-zero-retry", "kind": "scan",
+      "readback_quantum_mhz": 8, "quantizer_bias_mhz": 5, "last_stable_offset_mhz": [67, 75, 54, 83],
+      "expect": {"phase": "completed", "restored": true, "candidate": true, "first_two_jumps_mhz": [3, 11], "quantum_mhz": 8, "first_anchor_loads_mhz": [56, 59, 67, 75], "anchor_offsets_mhz": [35, 43, 0, 51], "curve_offsets_mhz": [35, 35, 35, 39, 43, 21, 0, 17, 34, 51, 51, 51, 51]}
+    },
+    {
+      "id": "fractional-voltage-nonlinear-curve", "kind": "scan",
+      "voltage_mv": [700, 708, 719, 730, 740, 747.5, 760, 780, 790, 803, 812, 820, 835, 850],
+      "upper_lock_index": 13, "last_stable_offset_mhz": [130, 110, 160, 70],
+      "initial_lock": {"kind": "frequency", "mhz": 1234},
+      "expect": {"phase": "completed", "restored": true, "candidate": true, "indices": [2, 5, 8, 11], "anchor_offsets_mhz": [90, 70, 120, 30], "curve_offsets_mhz": [90, 90, 90, 82, 75, 70, 84, 108, 120, 81, 54, 30, 30, 30]}
+    },
+    {
+      "id": "measured-microvolts-preserve-an-integer-mhz-boundary", "kind": "scan",
+      "voltage_mv": [680, 690, 700.1, 700.2, 700.3, 730.2, 760.1, 770, 780, 790, 800, 810, 820],
+      "last_stable_offset_mhz": [130, 90, 130, 150],
+      "expect": {"phase": "completed", "restored": true, "candidate": true, "indices": [2, 4, 6, 9], "anchor_offsets_mhz": [90, 50, 90, 110], "curve_offsets_mhz": [90, 90, 90, 70, 50, 70, 90, 96, 103, 110, 110, 110, 110]}
+    },
+    {
+      "id": "first-seven-quanta-fail-zero-runs", "kind": "scan", "last_stable_offset_mhz": [60, 100, 125, 140],
+      "expect": {"phase": "completed", "restored": true, "candidate": true, "first_anchor_loads_mhz": [70, 0], "anchor_offsets_mhz": [0, 60, 80, 100]}
+    },
+    {
+      "id": "first-anchor-zero-fails", "kind": "scan", "last_stable_offset_mhz": [-1, 100, 125, 140],
+      "expect": {"phase": "aborted", "reason": "load_unavailable", "restored": true, "candidate": false, "first_anchor_loads_mhz": [70, 0], "indices": [], "stress_rounds": 0}
+    },
+    {
+      "id": "later-anchor-zero-fails", "kind": "scan", "last_stable_offset_mhz": [90, -1, 130, 150],
+      "expect": {"phase": "aborted", "reason": "zero_offset_failed", "restored": true, "candidate": false, "anchor_offsets_mhz": [50]}
+    },
+    {
+      "id": "independent-stress-counts-computation-errors", "kind": "scan",
+      "stress_results": [true, false, true, true, true, true, false, true, true, true],
+      "expect": {"phase": "completed", "restored": true, "candidate": true, "stress_rounds": 10, "confidence_pct": 80, "anchor_offsets_mhz": [50, 70, 90, 110]}
+    },
+    {
+      "id": "whole-curve-stress-finds-interior-instability", "kind": "scan",
+      "unstable_interior_index": 7, "interior_max_offset_mhz": 95,
+      "expect": {"phase": "completed", "restored": true, "candidate": true, "stress_rounds": 10, "confidence_pct": 0}
+    },
+    {"id": "quantum-readback-never-changes", "kind": "scan", "fault": "quantum_stuck", "expect": {"phase": "aborted", "reason": "quantum_unknown", "restored": true, "candidate": false, "quantum_mhz": null, "quantum_requests": 20000}},
+    {"id": "anchor-readback-never-advances", "kind": "scan", "fault": "anchor_stuck", "expect": {"phase": "aborted", "reason": "probe_limit", "restored": true, "candidate": false, "first_anchor_loads_mhz": [70]}},
+    {"id": "quantized-bin-goes-backwards", "kind": "scan", "fault": "decreasing_quantum_readback", "expect": {"phase": "aborted", "reason": "nonmonotonic_readback", "restored": true, "candidate": false}},
+    {"id": "failed-write-can-change-the-device", "kind": "scan", "fault": "partial_offset_write", "expect": {"phase": "aborted", "reason": "offset_readback_failed", "restored": true, "candidate": false}},
+    {"id": "zero-write-does-not-clear-offsets", "kind": "scan", "fault": "zero_ignored", "expect": {"phase": "aborted", "reason": "zero_readback_mismatch", "restored": true, "candidate": false, "quantum_requests": 0}},
+    {"id": "intermediate-restore-refused", "kind": "scan", "fault": "measurement_restore_rejected", "expect": {"phase": "aborted", "reason": "measurement_restore_failed", "restored": true, "candidate": false, "stress_rounds": 0}},
+    {"id": "candidate-was-not-applied-exactly", "kind": "scan", "fault": "candidate_mismatch", "expect": {"phase": "aborted", "reason": "candidate_mismatch", "restored": true, "candidate": false, "stress_rounds": 0}},
+    {"id": "driver-reset-during-probe", "kind": "scan", "fault": "driver_reset", "expect": {"phase": "aborted", "reason": "driver_reset", "restored": true, "candidate": false}},
+    {"id": "lost-workload-restoration-rechecked", "kind": "scan", "fault": "disconnected_load", "expect": {"phase": "aborted", "reason": "device_lost", "restored": true, "candidate": false}},
+    {"id": "throttle-is-hard-abort", "kind": "scan", "fault": "throttled", "expect": {"phase": "aborted", "reason": "throttled", "restored": true, "candidate": false}},
+    {"id": "driver-reset-during-independent-stress", "kind": "scan", "fault": "stress_driver_reset", "expect": {"phase": "aborted", "reason": "driver_reset", "restored": true, "candidate": false, "quantum_mhz": 10, "confidence_pct": null}},
+    {"id": "cancel-after-quantum-write", "kind": "scan", "interrupt": "quantum_cancel", "expect": {"phase": "cancelled", "reason": "cancelled", "restored": true, "candidate": false, "quantum_requests": 1}},
+    {"id": "cancel-during-anchor-probe", "kind": "scan", "interrupt": "probe_cancel", "expect": {"phase": "cancelled", "reason": "cancelled", "restored": true, "candidate": false}},
+    {"id": "cancel-during-independent-stress", "kind": "scan", "interrupt": "stress_cancel", "expect": {"phase": "cancelled", "reason": "cancelled", "restored": true, "candidate": false, "stress_rounds": 1, "confidence_pct": 90}},
+    {"id": "cancel-between-restore-and-readback", "kind": "scan", "interrupt": "restore_cancel", "expect": {"phase": "cancelled", "reason": "cancelled", "restored": true, "candidate": false, "final_restore_requests": 1}},
+    {"id": "safeguard-wins-over-pending-cancel", "kind": "scan", "interrupt": "safeguard_probe", "expect": {"phase": "aborted", "reason": "safeguard_clamped", "restored": true, "candidate": false, "cap_mw": 135000}},
+    {"id": "safeguard-before-publication", "kind": "scan", "interrupt": "safeguard_restoring", "expect": {"phase": "aborted", "reason": "safeguard_clamped", "restored": true, "candidate": false, "final_restore_requests": 1, "cap_mw": 135000}},
+    {"id": "restore-write-refused", "kind": "scan", "fault": "restore_rejected", "expect": {"phase": "restore_failed", "reason": "restore_rejected", "restored": false, "candidate": false, "final_restore_reads": 1}},
+    {"id": "restore-committed-but-ack-lost", "kind": "scan", "fault": "restore_ack_lost", "expect": {"phase": "restore_failed", "reason": "restore_rejected", "restored": false, "candidate": false, "final_restore_reads": 1}},
+    {"id": "cannot-observe-terminal-restore", "kind": "scan", "fault": "restore_read_error", "expect": {"phase": "restore_failed", "reason": "restore_readback_failed", "restored": false, "candidate": false}},
+    {"id": "restore-lock-differs", "kind": "scan", "fault": "restore_lock_mismatch", "expect": {"phase": "restore_failed", "reason": "restore_mismatch", "restored": false, "candidate": false}},
+    {"id": "restore-row-differs", "kind": "scan", "fault": "restore_row_mismatch", "expect": {"phase": "restore_failed", "reason": "restore_mismatch", "restored": false, "candidate": false}},
+    {"id": "persistent-loss-blocks-restoration", "kind": "scan", "fault": "persistent_loss", "expect": {"phase": "restore_failed", "reason": "restore_rejected", "restored": false, "candidate": false, "final_restore_reads": 1}},
+    {"id": "required-observation-stale", "kind": "scan", "sample_after": "quantum_write", "sample_status": "stale", "expect": {"phase": "aborted", "reason": "stale_input", "restored": true, "candidate": false, "quantum_requests": 1}},
+    {"id": "required-observation-missing", "kind": "scan", "sample_after": "first_load", "sample_status": "missing", "expect": {"phase": "aborted", "reason": "telemetry_unavailable", "restored": true, "candidate": false, "first_anchor_loads_mhz": [70]}},
+    {"id": "temperature-equality-aborts", "kind": "scan", "sample_after": "quantum_write", "sample": {"temp_mc": 80000, "power_mw": 180000, "voltage_mv": 850}, "expect": {"phase": "aborted", "reason": "temperature_limit", "restored": true, "candidate": false, "quantum_requests": 1}},
+    {"id": "power-device-ceiling-lower-than-user", "kind": "scan", "sample_after": "first_load", "device_limits": {"max_power_mw": 195000}, "requested": {"max_power_mw": 230000}, "sample": {"temp_mc": 45000, "power_mw": 195000, "voltage_mv": 850}, "expect": {"phase": "aborted", "reason": "power_limit", "restored": true, "candidate": false, "first_anchor_loads_mhz": [70]}},
+    {"id": "voltage-user-ceiling-lower-than-device", "kind": "scan", "sample_after": "first_load", "requested": {"max_voltage_mv": 900}, "sample": {"temp_mc": 45000, "power_mw": 170000, "voltage_mv": 900}, "expect": {"phase": "aborted", "reason": "voltage_limit", "restored": true, "candidate": false}},
+    {"id": "one-unit-below-all-limits-runs", "kind": "scan", "sample_after": "start", "sample": {"temp_mc": 79999, "power_mw": 249999, "voltage_mv": 1099}, "expect": {"phase": "completed", "restored": true, "candidate": true, "confidence_pct": 90}},
+    {"id": "safety-changes-after-final-restore", "kind": "scan", "sample_after": "final_restore", "sample_status": "stale", "expect": {"phase": "aborted", "reason": "stale_input", "restored": true, "candidate": false, "final_restore_reads": 1}},
+    {"id": "preflight-unsafe-writes-nothing", "kind": "scan", "sample_after": "start", "sample": {"temp_mc": 81000, "power_mw": 100000, "voltage_mv": 800}, "expect": {"phase": "rejected", "reason": "temperature_limit", "restored": false, "candidate": false, "writes": 0}},
+    {"id": "preflight-duplicate-voltage-writes-nothing", "kind": "scan", "voltage_mv": [700, 710, 720, 730, 740, 750, 750, 770, 780, 790, 800, 810, 820], "expect": {"phase": "rejected", "reason": "invalid_curve", "restored": false, "candidate": false, "writes": 0}},
+    {"id": "preflight-short-span-writes-nothing", "kind": "scan", "base_index": 7, "expect": {"phase": "rejected", "reason": "invalid_anchor_span", "restored": false, "candidate": false, "writes": 0}},
+    {"id": "preflight-out-of-range-upper-lock", "kind": "scan", "upper_lock_index": 13, "expect": {"phase": "rejected", "reason": "invalid_lock_range", "restored": false, "candidate": false, "writes": 0}},
+    {"id": "preflight-bad-baseline-lock", "kind": "scan", "initial_lock": {"kind": "node", "index": 24}, "expect": {"phase": "rejected", "reason": "invalid_lock", "restored": false, "candidate": false, "writes": 0}},
+    {"id": "first-anchor-voltage-would-reach-ceiling", "kind": "scan", "requested": {"max_voltage_mv": 720}, "sample_after": "start", "sample": {"temp_mc": 45000, "power_mw": 120000, "voltage_mv": 701}, "expect": {"phase": "aborted", "reason": "voltage_limit", "restored": true, "candidate": false, "first_anchor_loads_mhz": []}},
+    {"id": "stress-all", "kind": "stress", "passed": 10, "rounds": 10, "confidence_pct": 90},
+    {"id": "stress-nine", "kind": "stress", "passed": 9, "rounds": 10, "confidence_pct": 90},
+    {"id": "stress-eight", "kind": "stress", "passed": 8, "rounds": 10, "confidence_pct": 80},
+    {"id": "stress-fraction-truncates", "kind": "stress", "passed": 2, "rounds": 3, "confidence_pct": 66},
+    {"id": "stress-empty", "kind": "stress", "passed": 0, "rounds": 0, "confidence_pct": null},
+    {"id": "stress-invalid-denominator", "kind": "stress", "passed": 4, "rounds": 3, "confidence_pct": null},
+    {"id": "stress-counter-width", "kind": "stress", "passed": 3500000000, "rounds": 4000000000, "confidence_pct": 87}
+  ]
+}

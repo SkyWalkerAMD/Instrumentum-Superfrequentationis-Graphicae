@@ -58,6 +58,50 @@ fn start(socket: &Path, dir: &Path) -> Running {
 }
 
 #[test]
+fn scanner_and_hal_share_the_physical_gpu_and_a_journal_can_restore_after_reconnect() {
+    use isg_protocol::{ErrorKind, VfLock};
+    use isg_scanner_engine::{LoadOutcome, ScanBackend};
+    let dir = common::private_dir();
+    let socket = dir.path().join("device.sock");
+    let _server = server(&socket, &dir.path().join("equipment"));
+    let mut hal = VirtualClient::connect(&socket).unwrap();
+    let id = hal.devices().unwrap()[0].identity.clone();
+    program_socket(
+        &socket,
+        &id.bdf,
+        Program::ScannerBaseline {
+            offsets_mhz: (0..256).map(|i| i % 11).collect(),
+            lock: VfLock::Node { index: 41 },
+        },
+    )
+    .unwrap();
+    let mut chip = hal.scanner_session().for_device(&id);
+    let baseline = chip.baseline().unwrap();
+    assert_eq!(chip.request_offset(2, 74).unwrap(), 70);
+    assert_eq!(chip.load_round(2, 5000).unwrap(), LoadOutcome::Stable);
+    assert_ne!(chip.baseline().unwrap(), baseline);
+    assert_eq!(hal.virtual_now_ns(), Some(5_000_000_000));
+    hal.write(&id.bdf, &Setting::PowerLimit { mw: 145_000 })
+        .unwrap();
+    drop(chip);
+    drop(hal);
+
+    let mut restarted = VirtualClient::connect(&socket).unwrap();
+    let mut recovery = restarted.scanner_session().for_device(&id);
+    recovery.restore(&baseline).unwrap();
+    assert_eq!(recovery.baseline().unwrap(), baseline);
+    assert_eq!(
+        restarted.enforced_power_limit(&id.bdf).unwrap(),
+        Some(145_000)
+    );
+    program_socket(&socket, &id.bdf, Program::GpuReset).unwrap();
+    assert_eq!(
+        recovery.restore(&baseline).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+}
+
+#[test]
 fn socket_paths_refuse_unsafe_directories_and_existing_entries() {
     use std::{
         fs,

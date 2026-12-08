@@ -1,4 +1,4 @@
-"""Write a profile through the installed 0.1 CLI and reopen it after upgrading."""
+"""Write a profile through the installed 0.2 CLI and reopen it across package changes."""
 
 import json
 from pathlib import Path
@@ -46,14 +46,14 @@ def check(action, work, control, simulator):
         profile = dict(version=2, name="upgrade-test", bdf=A, uuid=identity["uuid"],
                        settings=[dict(kind="power_limit", mw=200000)])
         if action == "seed":
-            equal(rig.ctl("profile", "save", "--profile", json.dumps(profile)), profile, "0.1 saved profile")
+            equal(rig.ctl("profile", "save", "--profile", json.dumps(profile)), profile, "0.2 saved profile")
             rig.ctl("profile", "set-startup", "--device", A, "--name", profile["name"])
         equal(rig.ctl("profile", "show", "--device", A, "--name", profile["name"]), profile,
-              "installed CLI reopened the persisted 0.1 profile")
+              "installed CLI reopened the persisted 0.2 profile")
         if action == "verify":
             guard = bootguard(rig.socket)
             equal([guard["device"], guard["startup_profile"], guard["pending_transaction"], guard["inhibited"]],
-                  [A, profile["name"], None, True], "unconfirmed 0.1 startup selection survived upgrade")
+                  [A, profile["name"], None, True], "unconfirmed 0.2 startup selection survived package changes")
         equal(rig.observe()["writes"], [], "unconfirmed profile produced zero simulated hardware writes")
         print("{}: installed CLI verified {} on {} ({})".format(action, profile["name"], A, profile["uuid"]))
     finally:

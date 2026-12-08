@@ -2,8 +2,8 @@ use super::wire::{decode, Fault, Wire};
 use super::{valid_period, AllowedSource, Identity, PluginBinding, MAX_SOURCES, MS_NS, SECOND};
 use crate::boottime_ns;
 use isg_protocol::{
-    ErrorKind, IsgError, IsgResult, PluginSample, PluginSamples, PluginStatus, Reading,
-    SampleStatus, SourceDescriptor, SourcePage, StreamKey, TimeBasis,
+    ErrorKind, IsgError, IsgResult, PluginPollV2, PluginSample, PluginSampleV2, PluginSamples,
+    PluginStatus, Reading, SampleStatus, SourceDescriptor, SourcePage, StreamKey, TimeBasis,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,7 +75,11 @@ async fn pages(
         let offset = directory.sources.len();
         let reply = wire
             .call(
-                "sources.list",
+                if who.v2() {
+                    "plugin.sources"
+                } else {
+                    "sources.list"
+                },
                 &json!({"provider_epoch":who.epoch,"offset":offset}),
                 SECOND,
             )
@@ -142,6 +146,66 @@ struct Stamp {
 struct History {
     last: Option<Stamp>,
     last_valid_ns: Option<u64>,
+}
+
+struct Observation {
+    id: String,
+    status: PluginStatus,
+    value: Option<f64>,
+    sample_seq: Option<u64>,
+    collected_ns: Option<u64>,
+    basis: TimeBasis,
+    stale: bool,
+    declared_ttl_ms: Option<u64>,
+}
+
+impl Observation {
+    fn v1(row: PluginSample) -> IsgResult<Self> {
+        let collected_ns = row
+            .collected_at_ms
+            .map(|ms| {
+                ms.checked_mul(MS_NS)
+                    .filter(|_| ms <= MAX_SAFE_INTEGER)
+                    .ok_or_else(|| {
+                        IsgError::invalid("invalid or unrepresentable plugin collection time")
+                    })
+            })
+            .transpose()?;
+        Ok(Self {
+            id: row.id,
+            status: row.status,
+            value: row.value,
+            sample_seq: row.sample_seq,
+            collected_ns,
+            basis: row.time_basis,
+            stale: false,
+            declared_ttl_ms: None,
+        })
+    }
+
+    fn v2(row: PluginSampleV2, who: &Identity) -> IsgResult<Self> {
+        if row.provider != who.provider {
+            return Err(IsgError::new(
+                ErrorKind::Permission,
+                "sample provider differs from authenticated identity",
+            ));
+        }
+        if !row.stale && (row.status != PluginStatus::Ok || row.time_basis == TimeBasis::Unknown) {
+            return Err(IsgError::invalid(
+                "unageable plugin sample claims to be fresh",
+            ));
+        }
+        Ok(Self {
+            id: row.id,
+            status: row.status,
+            value: row.value,
+            sample_seq: row.sample_seq,
+            collected_ns: row.collected_at_mono_ns,
+            basis: row.time_basis,
+            stale: row.stale,
+            declared_ttl_ms: Some(row.ttl_ms),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -212,10 +276,17 @@ impl Catalog {
         wire: &mut Wire,
         who: &Identity,
         ids: &[String],
-    ) -> Result<(u64, Vec<Reading>), Fault> {
+    ) -> Result<(u64, Vec<(Reading, bool)>), Fault> {
         let revision = self.directory.revision;
         let params = json!({"provider_epoch":who.epoch,"revision":revision,"ids":ids});
-        let reply = wire.call("samples.read", &params, SECOND).await?;
+        let v2 = who.v2();
+        let reply = wire
+            .call(
+                if v2 { "plugin.poll" } else { "samples.read" },
+                &params,
+                SECOND,
+            )
+            .await?;
         let received = boottime_ns()?;
         let time = Instant::now();
         let records = reply
@@ -224,29 +295,62 @@ impl Catalog {
             .ok_or_else(|| IsgError::invalid("plugin samples must be an array"))?;
         if records.len() != ids.len()
             || records.iter().any(|r| {
-                ["sample_seq", "collected_at_ms", "value"]
-                    .iter()
-                    .any(|key| r.get(key).is_none())
+                [
+                    "sample_seq",
+                    if v2 {
+                        "collected_at_mono_ns"
+                    } else {
+                        "collected_at_ms"
+                    },
+                    "value",
+                ]
+                .iter()
+                .any(|key| r.get(key).is_none())
             })
         {
             return Err(IsgError::invalid("missing records or nullable sample fields").into());
         }
-        let reply: PluginSamples = decode(reply)?;
-        if reply.revision != revision {
+        let (reply_revision, observations) = if v2 {
+            let poll: PluginPollV2 = decode(reply)?;
+            (
+                poll.revision,
+                poll.samples
+                    .into_iter()
+                    .map(|row| Observation::v2(row, who))
+                    .collect::<IsgResult<Vec<_>>>()?,
+            )
+        } else {
+            let poll: PluginSamples = decode(reply)?;
+            (
+                poll.revision,
+                poll.samples
+                    .into_iter()
+                    .map(Observation::v1)
+                    .collect::<IsgResult<Vec<_>>>()?,
+            )
+        };
+        if reply_revision != revision {
             return Err(
                 IsgError::invalid("sample response did not echo the requested revision").into(),
             );
         }
         let mut remaining: BTreeSet<_> = ids.iter().map(String::as_str).collect();
         let mut readings = Vec::with_capacity(ids.len());
-        for row in reply.samples {
+        for row in observations {
             if !remaining.remove(row.id.as_str()) {
                 return Err(IsgError::invalid("duplicate or unsolicited sample ID").into());
             }
             let source = &self.directory.sources[&row.id];
+            if row
+                .declared_ttl_ms
+                .is_some_and(|ms| ms != source.offered_ttl_ms)
+            {
+                return Err(IsgError::invalid("sample TTL differs from the catalogue").into());
+            }
             let history = self.seen.entry(row.id.clone()).or_default();
             if let Some(reading) = convert(&row, source, history, who, received)? {
-                readings.push(reading);
+                let old_session_sample = v2 && row.collected_ns.is_some_and(|t| t < who.opened_ns);
+                readings.push((reading, row.stale || old_session_sample));
             }
             self.last_poll.insert(row.id.clone(), time);
             self.schedule.insert(row.id, time + source.period);
@@ -256,7 +360,7 @@ impl Catalog {
 }
 
 fn convert(
-    row: &PluginSample,
+    row: &Observation,
     source: &Source,
     history: &mut History,
     who: &Identity,
@@ -281,8 +385,8 @@ fn convert(
     if row.status != PluginStatus::Ok {
         if row.value.is_some()
             || row.sample_seq.is_some()
-            || row.collected_at_ms.is_some()
-            || row.time_basis != TimeBasis::Unknown
+            || row.collected_ns.is_some()
+            || row.basis != TimeBasis::Unknown
         {
             return Err(IsgError::invalid(
                 "non-success plugin record carries sample data",
@@ -296,8 +400,8 @@ fn convert(
         .ok_or_else(|| {
             IsgError::invalid("missing value or value outside the granted metric range")
         })?;
-    if row.time_basis == TimeBasis::Unknown {
-        if row.sample_seq.is_some() || row.collected_at_ms.is_some() {
+    if row.basis == TimeBasis::Unknown {
+        if row.sample_seq.is_some() || row.collected_ns.is_some() {
             return Err(IsgError::invalid(
                 "unageable plugin record has a sequence or time",
             ));
@@ -309,15 +413,16 @@ fn convert(
         .filter(|s| (1..=MAX_SAFE_INTEGER).contains(s))
         .ok_or_else(|| IsgError::invalid("invalid plugin sample sequence"))?;
     let collected = row
-        .collected_at_ms
-        .filter(|t| *t <= MAX_SAFE_INTEGER)
-        .and_then(|t| t.checked_mul(MS_NS))
+        .collected_ns
         .ok_or_else(|| IsgError::invalid("invalid or unrepresentable plugin collection time"))?;
+    if who.v2() && collected > received {
+        return Err(IsgError::invalid("plugin collection time is in the future"));
+    }
     let stamp = Stamp {
         seq,
         collected,
         value,
-        basis: row.time_basis,
+        basis: row.basis,
     };
     if let Some(last) = &history.last {
         if seq < last.seq || (seq == last.seq && &stamp != last) {
@@ -325,11 +430,11 @@ fn convert(
                 "plugin sequence regressed or changed contents",
             ));
         }
-        if seq == last.seq {
+        if seq == last.seq && !row.stale {
             return Ok(None);
         }
     }
-    if collected < who.opened_ns && history.last_valid_ns.is_none() {
+    if who.version == 1 && collected < who.opened_ns && history.last_valid_ns.is_none() {
         // An upstream cache can survive reconnection. The first sample's age must
         // be provable at the plugin's original millisecond resolution.
         reading.status = SampleStatus::Pending;
@@ -344,7 +449,7 @@ fn convert(
         reading.sample_seq = Some(seq);
         reading.value = Some(value);
         reading.collected_at_mono_ns = Some(collected);
-        reading.time_basis = row.time_basis;
+        reading.time_basis = row.basis;
         reading.status = SampleStatus::Ok;
     }
     Ok(Some(reading))

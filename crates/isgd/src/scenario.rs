@@ -27,7 +27,7 @@ impl ScenarioRun {
         let device = &params.device;
         let cap = service.writable(device)?;
         // The equipment clock is shared by every simulated card.
-        if !service.store.trials()?.is_empty() {
+        if !service.store.trials()?.is_empty() || !service.scan_journals.is_empty() {
             return Err(conflict(
                 "finish the outstanding trial before advancing the simulation clock",
             ));

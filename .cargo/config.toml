@@ -1,0 +1,5 @@
+[env]
+SOURCE_DATE_EPOCH = { value = "1796601600", force = false }
+
+[profile.release]
+incremental = false

@@ -271,7 +271,7 @@ impl Service {
         dispatched: &mut bool,
     ) -> IsgResult<()> {
         let bdf = &cap.identity.bdf;
-        self.writable(bdf)?;
+        self.fan_write_access(bdf, source)?;
         let Setting::Fan { index, percent } = target else {
             return Err(IsgError::invalid("expected a fan setting"));
         };
@@ -282,7 +282,7 @@ impl Service {
             return self.release_fan_checked(bdf, *index, source, dispatched);
         }
         self.record_fan_target(cap, target, &before)?;
-        self.writable(bdf)?;
+        self.fan_write_access(bdf, source)?;
         self.recheck_fan_before_write(cap, &before)?;
         if self.paused() {
             return Err(conflict("sleep preparation interrupted fan control"));
@@ -312,6 +312,17 @@ impl Service {
                 IsgError::new(ErrorKind::Readback, "manual fan target was not verified")
             }))
         }
+    }
+
+    fn fan_write_access(&mut self, bdf: &PciBdf, source: Option<&StreamKey>) -> IsgResult<()> {
+        // An existing temperature-driven controller keeps cooling an active
+        // scan. Manual requests and unresolved recovery remain interlocked.
+        if source.is_some() && self.scan_tasks.contains_key(bdf) {
+            self.safety_writable(bdf)?;
+        } else {
+            self.writable(bdf)?;
+        }
+        Ok(())
     }
 
     fn independent_control(&self, bdf: &PciBdf, index: u32) -> IsgResult<()> {
@@ -437,11 +448,12 @@ impl Service {
                 )
             }
             SafeguardRequest::Configure { device, policy } => {
-                let cap = self.writable(&device)?;
+                let cap = self.safety_writable(&device)?;
                 if cap.power.is_none() {
                     return Err(IsgError::unsupported("no configured power limit"));
                 }
                 let engine = Safeguard::new(policy.clone())?;
+                self.arm_scan_guard(&cap)?;
                 self.store.set_safeguard_policy(&cap.identity, &policy)?;
                 self.guards.insert(
                     (device.clone(), policy.connector.clone()),
@@ -509,6 +521,9 @@ impl Service {
             }
             ProfileRequest::Maintenance { device, enabled } => {
                 // Maintenance can be asserted for a missing or conflicted card.
+                if enabled {
+                    self.finish_scan(&device, "maintenance");
+                }
                 if !enabled {
                     let c = self.cap(&device)?;
                     self.gpu()?.verify_identity(&c.identity)?;
@@ -519,8 +534,13 @@ impl Service {
                     if let Some(t) = self.trial_for(&device)? {
                         self.store.mark_reverting(&device, &t.transaction)?;
                     }
-                } else if let Some(t) = self.trial_for(&device)? {
-                    self.recover(&t, "maintenance released")?;
+                } else {
+                    if !self.scan_tasks.contains_key(&device) {
+                        self.recover_scan(&device)?;
+                    }
+                    if let Some(t) = self.trial_for(&device)? {
+                        self.recover(&t, "maintenance released")?;
+                    }
                 }
                 Ok(json!({"device":device,"maintenance":enabled}))
             }
@@ -606,6 +626,37 @@ impl Service {
         Ok(result)
     }
 
+    pub(crate) fn apply_vf_plan(
+        &mut self,
+        device: PciBdf,
+        transaction: String,
+        plan: VfPlan,
+        optional: Option<ClockRange>,
+    ) -> IsgResult<Value> {
+        let report = self.apply(
+            ApplyParams {
+                device: device.clone(),
+                transaction: transaction.clone(),
+                settings: plan.settings.clone(),
+                timeout_s: trial_seconds(),
+            },
+            None,
+            optional.clone(),
+            false,
+        )?;
+        let mut value = encode(report)?;
+        value["plan"] = encode(plan)?;
+        if let Some(clock) = optional {
+            let step = self
+                .store
+                .progress(&device, &transaction)?
+                .into_iter()
+                .find(|s| s.requested.field() == Field::LockedClocks);
+            value["optional_clock_cap"] = json!({"requested":clock,"accepted":step.as_ref().and_then(|s|s.accepted),"configured_readback":step.and_then(|s|s.readback),"recovery":"driver_default"});
+        }
+        Ok(value)
+    }
+
     pub(crate) fn dispatch(&mut self, cmd: Command) -> IsgResult<Value> {
         match cmd {
             Command::ProbeCaps(q) => {
@@ -614,6 +665,7 @@ impl Service {
                 } else {
                     self.gpu()?.devices()?
                 };
+                self.scan_capabilities(&mut devices);
                 if let Some(bdf) = q.device {
                     devices.retain(|c| c.identity.bdf == bdf);
                     if devices.is_empty() {
@@ -670,28 +722,7 @@ impl Service {
                 } else {
                     None
                 };
-                let report = self.apply(
-                    ApplyParams {
-                        device: device.clone(),
-                        transaction: transaction.clone(),
-                        settings: plan.settings.clone(),
-                        timeout_s: trial_seconds(),
-                    },
-                    None,
-                    optional.clone(),
-                    false,
-                )?;
-                let mut value = encode(report)?;
-                value["plan"] = encode(plan)?;
-                if let Some(clock) = optional {
-                    let step = self
-                        .store
-                        .progress(&device, &transaction)?
-                        .into_iter()
-                        .find(|s| s.requested.field() == Field::LockedClocks);
-                    value["optional_clock_cap"] = json!({"requested":clock,"accepted":step.as_ref().and_then(|s|s.accepted),"configured_readback":step.and_then(|s|s.readback),"recovery":"driver_default"});
-                }
-                Ok(value)
+                self.apply_vf_plan(device, transaction, plan, optional)
             }
             Command::SimInject(p) => self.inject(p),
         }

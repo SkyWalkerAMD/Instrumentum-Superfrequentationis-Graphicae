@@ -111,8 +111,8 @@ class Rig:
         self.sim = self.launch(self.sim_args)
         until(lambda: Path(self.sim_socket).is_socket(), "device socket", live=self.sim)
 
-    def start(self):
-        self.daemon = self.launch(self.daemon_args)
+    def start(self, *extra_args):
+        self.daemon = self.launch(self.daemon_args + list(extra_args))
         # A killed controller leaves its socket inode behind. Wait for the new listener.
         import socket
         def listening():

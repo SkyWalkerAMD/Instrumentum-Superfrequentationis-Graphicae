@@ -6,10 +6,10 @@
 out=$(realpath -m ../.tmp-codex/isg-rpm)
 mkdir -p "$out/tmp"
 export TMPDIR="$out/tmp"
-bash scripts/build-release.sh "$out/release"
+bash scripts/verify-reproducible.sh "$out/release"
 bash packaging/rpm/build.sh "$out/release" "$out/packages"
-core="$out/packages/isg-0.2.0-1.el8.x86_64.rpm"
-gui="$out/packages/isg-gui-0.2.0-1.el8.x86_64.rpm"
+core="$out/packages/isg-0.3.0-1.el8.x86_64.rpm"
+gui="$out/packages/isg-gui-0.3.0-1.el8.x86_64.rpm"
 rpm -K --nosignature "$core" "$gui"
 ```
 
@@ -28,7 +28,7 @@ isgctl status
 
 初装后由管理员选择何时启动。发行版应已加载目标驱动，启动时 `/proc/devices` 中的 `nvidia-frontend` 用于建立该服务的设备白名单。先由驱动和 udev 建立正确标记的设备，再启动或重新启动服务。普通登录用户可通过 `/run/isg/isgd.sock` 查询。需要控制权的账号加入 `isg-admin` 后重新登录，使新进程取得补充组。包升级按原有活动状态重新启动服务。卸载保留该组和 `/var/lib/isg`、`/var/lib/isg-sim` 中的状态。
 
-从 0.1 升级时执行 `dnf upgrade "$core"`。核心包继续提供 `isgd`、`isgctl`、`isg-sim`、两份 systemd unit、模拟器配置示例、udev 规则及 SELinux 模块。需要桌面时安装对应的 `isg-gui`，它精确依赖相同架构、版本和发行号的核心包。以后同时升级这两个已装包。两包各自将第三方许可说明安装在 `/usr/share/licenses/<包名>/`，省略可选文档时仍会安装许可。
+从 0.2 升级无头安装时执行 `dnf upgrade "$core"`。已经安装桌面的主机执行 `dnf upgrade "$core" "$gui"`，图形包精确依赖相同架构、版本和发行号的核心包。核心包提供 `isgd`、`isgctl`、`isg-sim`、受限提供者入口、两份 systemd unit、模拟器配置示例、udev 规则及 SELinux 模块。两包各自将第三方许可说明安装在 `/usr/share/licenses/<包名>/`，省略可选文档时仍会安装许可。
 
 ```sh
 dnf install "$core" "$gui"
@@ -69,11 +69,12 @@ restorecon -Rv /var/lib/isg /var/lib/isg-sim
 
 在已安装 `selinux-policy-targeted` 的测试 chroot 中，`semodule -n -s targeted -X 200 -i "$out/policy/isg.pp"` 只更新 chroot 的策略存储。Enforcing 验收在完整系统中检查运行中的 `isgd_t` 和 `isg_sim_t`。普通桌面客户端沿用登录域，连接时需要搜索 `/run/isg`、写入 `isgd_socket_t` 的套接字节点和连接 `isgd_t` 的 Unix 流套接字。服务端用此次连接的内核凭据区分监控与管理身份。`isg_connect(domain)` 接口可供独立受限客户端域接入同一 RPC。
 
-在可丢弃的 SELinux Enforcing 整机上，把真实的 0.1 RPM 放在下面指定的位置，使用管理员账户运行升级验收。
+在可丢弃的 SELinux Enforcing 整机上，把已核验的 0.2 正式 RPM 放在下面指定的位置，使用管理员账户运行升级、降级及移除验收。
 
 ```sh
 bash scripts/test-package.sh rpm "$out/release" "$core" "$gui" \
-  --upgrade-from "$out/v0.1.0/isg-0.1.0-1.el8.x86_64.rpm" --enforcing
+  --upgrade-from "$out/v0.2.0/isg-0.2.0-1.el8.x86_64.rpm" \
+  --upgrade-from-gui "$out/v0.2.0/isg-gui-0.2.0-1.el8.x86_64.rpm" --enforcing
 ```
 
 单独复核连接权限时，先安装两包并按上节启动模拟后端。运行 `bash packaging/selinux/check-client.sh MONITOR_ACCOUNT ADMIN_ACCOUNT`，两个参数分别为普通监控账户、已加入 `isg-admin` 的普通账户。脚本输出实际安全上下文，验证公共连接的两种身份，并检查两个账户直接访问私有模拟套接字时均收到权限错误。
@@ -81,3 +82,7 @@ bash scripts/test-package.sh rpm "$out/release" "$core" "$gui" \
 ## 可选的受限提供者
 
 管理员为选定的提供者安装独立 uid、gid、root 所有的绑定清单和静态 `isg-plugin-<provider>.service`，在控制服务的受信配置中指定 `--plugin-manifest`。EL 策略为 `/etc/systemd/system` 或 `/usr/lib/systemd/system` 中相应 unit 分配 `isg_plugin_unit_t`。只有这些服务可由控制守护进程启停。安装的可执行文件使用 `/usr/libexec/isg/plugins/<provider>`，经 `restorecon` 后标记为 `isg_plugin_exec_t`。静态 unit 的 `SELinuxContext=system_u:system_r:isg_plugin_t:s0` 选择独立的受限域。使用其他路径时需为该可执行文件设置相同的持久标签。提供者通过 UID 专属 ACL 接入 `/run/isg/plugin-<provider>/provider.sock`。[提供者握手与权限契约](../../docs/discovery/deep/12-plugin-interface-contract.md)
+
+核心包自带 `/usr/libexec/isg/plugins/isgctl`，通过 `plugin serve` 启动内置只读提供者。它与 `/usr/bin/isgctl` 来自同一份发布 ELF，两个独立 inode 分别承载服务入口和普通客户端标签。绑定 JSON、离线帧文件放在 `/etc/isg/plugin-input/<provider>/`。该目录使用 root 与提供者专用主组、模式 0750，文件模式 0640。部署输入文件后执行 `restorecon -R /etc/isg/plugin-input`。每个套接字的 `isg_plugin_socket_t` 标签、目录 ACL、受管 PID、UID 和 GID 共同限定该会话。
+
+物理绑定由管理员 udev 规则精确匹配设备。内核字符设备应为 `isg_plugin_hid_device_t`、root 与提供者专用主组、模式 0440；unit 使用对应节点的只读绑定和 `DeviceAllow=/dev/hidrawN r`。SELinux 为此类型授予 `getattr open read`。私有挂载视图只将该设备的 `uevent` 与 `report_descriptor` 文件映入已批准的目录。需要主动查询的设备会报告不支持。合成捕获的回放可验证插件传输和告警，物理设备的身份与输入报告需在所绑定的设备上另行验收。

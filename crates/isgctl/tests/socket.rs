@@ -108,13 +108,182 @@ impl SocketFixture {
         stream.read_exact(&mut body).unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         let request: Request = serde_json::from_value(value.clone()).unwrap();
-        if let Some(desktop) = DesktopCommand::decode(&request) {
+        if let Some(v03) = isg_protocol::V03Command::decode(&request) {
+            v03.unwrap();
+        } else if let Some(desktop) = DesktopCommand::decode(&request) {
             desktop.unwrap();
         } else {
             WireCommand::decode(request).unwrap();
         }
         (value, stream)
     }
+}
+
+#[test]
+fn scanner_provider_and_recording_commands_round_trip_the_frozen_dtos() {
+    let fixture = SocketFixture::new();
+    let progress = json!({"device":BDF,"job_id":7,"phase":"measure_quantum","limits":isg_protocol::ScanLimits::default(),
+        "anchor":null,"voltage_mv":null,"frequency_mhz":null,"quantum_mhz":null,"anchors":[],"confidence_pct":null,
+        "restored":false,"reason":null,"curve":null});
+    let provider = json!({"provider":"psu","protocol_version":2,"online":true,"stale":false,"source_count":6,
+        "last_poll_mono_ns":7,"latency_ms":9});
+    let stopped = json!({"recording_id":7,"active":false,"bytes":9000,"dropped":1});
+    let cases = [
+        (
+            vec!["scan", "start", "--device", BDF, "--max-temp-mc", "73000"],
+            "scan-start",
+            json!({"device":BDF,"limits":{"max_temp_mc":73000,"max_power_mw":250000,"max_voltage_mv":1100}}),
+            progress.clone(),
+        ),
+        (
+            vec!["scan", "status", "--device", BDF],
+            "scan-status",
+            json!({"device":BDF}),
+            progress.clone(),
+        ),
+        (
+            vec!["scan", "cancel", "--device", BDF, "--job-id", "7"],
+            "scan-cancel",
+            json!({"device":BDF,"job_id":7}),
+            progress.clone(),
+        ),
+        (
+            vec![
+                "scan",
+                "apply-result",
+                "--device",
+                BDF,
+                "--job-id",
+                "7",
+                "--transaction",
+                "scan7",
+            ],
+            "scan-apply-result",
+            json!({"device":BDF,"job_id":7,"transaction":"scan7"}),
+            json!({"bdf":BDF,"transaction":"scan7","outcome":"applied","pending_confirmation":true,"steps":[],"required":0,"restored":0}),
+        ),
+        (
+            vec!["plugin", "list"],
+            "plugin-list",
+            json!({}),
+            json!([provider]),
+        ),
+        (
+            vec!["plugin", "status", "--provider", "psu"],
+            "plugin-status",
+            json!({"provider":"psu"}),
+            provider.clone(),
+        ),
+        (
+            vec!["plugin", "register", "--provider", "psu"],
+            "plugin-register",
+            json!({"provider":"psu"}),
+            provider,
+        ),
+        (
+            vec![
+                "record",
+                "start",
+                "--max-bytes",
+                "8192",
+                "--max-duration-secs",
+                "3",
+            ],
+            "record-start",
+            json!({"max_bytes":8192,"max_duration_secs":3}),
+            json!({"recording_id":7,"active":true,"bytes":0,"dropped":0}),
+        ),
+        (
+            vec!["record", "stop"],
+            "record-stop",
+            json!({}),
+            stopped.clone(),
+        ),
+        (
+            vec!["record", "status"],
+            "record-status",
+            json!({}),
+            stopped,
+        ),
+    ];
+    for (mut args, method, params, result) in cases {
+        args.push("--json");
+        let reply = fixture.run(&args, |r, s| {
+            assert_eq!(r["method"], method);
+            assert_eq!(r["params"], params);
+            ok(s, result.clone());
+        });
+        success(&reply);
+        assert_eq!(single(&reply), result);
+    }
+    let bad = fixture.run(
+        &["scan", "cancel", "--device", BDF, "--job-id", "8", "--json"],
+        |_, s| ok(s, progress),
+    );
+    assert!(!bad.status.success());
+    assert_eq!(single(&bad)["source"], "protocol");
+}
+
+fn subsequent_request(stream: &mut UnixStream) -> Value {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).unwrap();
+    let size = u32::from_be_bytes(length) as usize;
+    assert!((1..=MAX_FRAME).contains(&size));
+    let mut bytes = vec![0; size];
+    stream.read_exact(&mut bytes).unwrap();
+    let r: Request = serde_json::from_slice(&bytes).unwrap();
+    isg_protocol::V03Command::decode(&r).unwrap().unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn downloads_fragmented_recording_atomically_and_seeks_offline() {
+    let f = SocketFixture::new();
+    let path = f.dir.join("events.jsonl");
+    let name = path.to_str().unwrap();
+    let line = b"{\"version\":1,\"at_mono_ns\":40,\"kind\":\"gap\",\"dropped\":5}\n";
+    fs::write(&path, b"existing file").unwrap();
+    let status = json!({"recording_id":7,"active":false,"bytes":line.len(),"dropped":5});
+    for valid in [false, true] {
+        let got=f.run(&["record","stop","--output",name,"--json"], |q,s| {
+            assert_eq!(q["method"],"record-stop");
+            ok(s,status.clone());
+            for (start,end,eof) in [(0,11,false),(11,line.len(),true)] {
+                let q=subsequent_request(s);
+                assert_eq!(q["method"],"record-read");
+                assert_eq!(q["params"],json!({"recording_id":7,"offset":start,"limit":8192}));
+                let next=if !valid && eof {end+1} else {end};
+                frame(s,&json!({"jsonrpc":"2.0","id":q["id"],"result":{"recording_id":7,"next_offset":next,"data":&line[start..end],"eof":eof}}));
+            }
+        });
+        if valid {
+            success(&got);
+            assert_eq!(single(&got), status);
+            assert_eq!(fs::read(&path).unwrap(), line);
+        } else {
+            assert!(!got.status.success());
+            assert_eq!(single(&got)["source"], "protocol");
+            assert_eq!(fs::read(&path).unwrap(), b"existing file");
+        }
+    }
+    let full = offline(&f, &["record", "replay", name, "--json"]);
+    success(&full);
+    assert_eq!(single(&full)["entries"][0]["kind"], "gap");
+    let seek = offline(
+        &f,
+        &[
+            "record",
+            "replay",
+            "--input",
+            name,
+            "--seek-ms",
+            "0",
+            "--json",
+        ],
+    );
+    success(&seek);
+    assert_eq!(single(&seek)["event"]["dropped"], 5);
+    assert!(single(&seek)["frame"].is_null());
 }
 
 #[cfg(target_os = "linux")]

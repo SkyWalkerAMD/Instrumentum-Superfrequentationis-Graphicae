@@ -1,7 +1,9 @@
 //! Synthetic Linux GPU/HID equipment. The device process owns the controls and the clock.
 mod device;
 mod machine;
+pub mod passive_hid;
 mod rule_file;
+mod scan_device;
 pub mod scanner;
 mod scenarios;
 mod sensors;
@@ -11,13 +13,18 @@ mod storage;
 
 pub use machine::{Effect, Program, Rule};
 pub use rule_file::parse_event;
+pub use scan_device::{
+    LoadFaultEffect, RestoreFault, ScanLoadFault, ScanModel, SimScanBackend, WeakNode,
+};
 pub use scenarios::{
     scenario_fan_policy, scenario_guard_policy, scenario_step_at, scenario_steps,
     SCENARIO_WATCHDOG_TIMEOUT_S,
 };
 pub use sensors::{HidPacket, HidReport};
 #[cfg(target_os = "linux")]
-pub use socket::{inspect_socket, program_named_socket, program_socket, serve, VirtualClient};
+pub use socket::{
+    inspect_socket, program_named_socket, program_socket, serve, SimScanSession, VirtualClient,
+};
 
 use isg_nvml_hal::{GpuBackend, TransactionCache};
 use isg_protocol::*;
@@ -125,6 +132,16 @@ impl VirtualHardware {
     }
     pub fn inspect(&self) -> Value {
         self.state.inspect()
+    }
+    pub fn scanner(&mut self, identity: &DeviceIdentity) -> SimScanBackend<'_> {
+        let identity = identity.clone();
+        SimScanBackend::new(move |op| {
+            let handle = self.handle(&identity.bdf)?;
+            self.modify(|m| {
+                m.identity(&handle)?;
+                m.scan(&identity, op)
+            })
+        })
     }
     pub fn program(&mut self, bdf: &PciBdf, event: &Program) -> IsgResult<()> {
         let a = self.actor.clone();

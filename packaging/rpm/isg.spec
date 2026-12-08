@@ -1,9 +1,12 @@
-%{!?isg_version:%global isg_version 0.2.0}
+%{!?isg_version:%global isg_version 0.3.0}
 %global debug_package %{nil}
 %global _build_id_links none
 # Shipped EL8 binaries have already passed the common ABI and checksum checks.
 %global __brp_strip %{nil}
 %global __brp_strip_comment_note %{nil}
+# These packages ship executables and a policy module. There is no shared
+# library installation or ld.so.conf in their temporary build root.
+%global __brp_ldconfig %{nil}
 %global use_source_date_epoch_as_buildtime 1
 %global clamp_mtime_to_source_date_epoch 1
 %global unitdir %{_prefix}/lib/systemd/system
@@ -26,13 +29,14 @@ BuildRequires:  /usr/bin/checkmodule, /usr/bin/semodule_package
 Requires:       systemd, policycoreutils, selinux-policy-targeted
 Requires(pre):  shadow-utils, glibc-common
 Requires(post): policycoreutils, libselinux-utils, selinux-policy-targeted, systemd
-Requires(preun): systemd
+Requires(preun): systemd, policycoreutils, libselinux-utils
 Requires(postun): policycoreutils, libselinux-utils, systemd
 
 %description
 ISG provides a local NVML control service, a command-line client, and a private
-standalone virtual GPU. The service authenticates control requests using the
-kernel's Unix peer credentials. The optional simulator keeps its own state.
+standalone virtual GPU. It includes scan control, telemetry recording and an
+optional, unprivileged read-only provider. The service authenticates local
+control requests and its managed providers using kernel Unix peer credentials.
 
 %package gui
 Summary:        Graphical GPU telemetry and controls for ISG
@@ -64,6 +68,8 @@ sh selinux/build.sh compiled
 %install
 install -Dpm0755 bin/isgd %{buildroot}%{_sbindir}/isgd
 install -Dpm0755 bin/isgctl %{buildroot}%{_bindir}/isgctl
+# Give the provider entrypoint a distinct inode for its confined SELinux label.
+install -Dpm0755 bin/isgctl %{buildroot}%{_libexecdir}/isg/plugins/isgctl
 install -Dpm0755 bin/isg-sim %{buildroot}%{_bindir}/isg-sim
 install -Dpm0755 bin/isg-gui %{buildroot}%{_bindir}/isg-gui
 install -Dpm0644 desktop/%{desktopid}.desktop %{buildroot}%{_datadir}/applications/%{desktopid}.desktop
@@ -73,6 +79,8 @@ install -Dpm0644 systemd/isgd.service %{buildroot}%{unitdir}/isgd.service
 install -Dpm0644 systemd/isg-sim.service %{buildroot}%{unitdir}/isg-sim.service
 install -Dpm0644 udev/70-isg.rules %{buildroot}%{udevrules}/70-isg.rules
 install -Dpm0644 compiled/isg.pp %{buildroot}%{policydir}/packages/isg.pp
+install -Dpm0644 compiled/isg_v02_nss.pp %{buildroot}%{policydir}/packages/isg_v02_nss.pp
+install -Dpm0755 compiled/v02-nss.sh %{buildroot}%{_datadir}/isg/v02-nss.sh
 install -Dpm0644 selinux/isg.if %{buildroot}%{policydir}/devel/include/contrib/isg.if
 install -Dpm0644 systemd/sim.conf %{buildroot}%{_datadir}/isg/sim.conf
 install -Dpm0644 systemd/sim.conf %{buildroot}%{_docdir}/isg/sim.conf
@@ -87,6 +95,7 @@ find %{buildroot} -depth -exec touch -h -d "@${SOURCE_DATE_EPOCH:-1796601600}" {
 %check
 cmp bin/isgd %{buildroot}%{_sbindir}/isgd
 cmp bin/isgctl %{buildroot}%{_bindir}/isgctl
+cmp bin/isgctl %{buildroot}%{_libexecdir}/isg/plugins/isgctl
 cmp bin/isg-sim %{buildroot}%{_bindir}/isg-sim
 cmp bin/isg-gui %{buildroot}%{_bindir}/isg-gui
 python3 -B desktop/check.py --installed-root %{buildroot}
@@ -101,7 +110,7 @@ install -d -m 0700 -o root -g root /var/lib/isg /var/lib/isg-sim
 /usr/sbin/semodule -n -s targeted -X 200 -i %{policydir}/packages/isg.pp
 if /usr/sbin/selinuxenabled; then
     /usr/sbin/load_policy
-    for path in %{_sbindir}/isgd %{_bindir}/isg-sim /etc/isg /var/lib/isg /var/lib/isg-sim /run/isg /run/isg-sim \
+    for path in %{_sbindir}/isgd %{_bindir}/isg-sim %{unitdir}/isgd.service /etc/isg /var/lib/isg /var/lib/isg-sim /run/isg /run/isg-sim \
             %{_libexecdir}/isg/plugins /etc/systemd/system/isg-plugin-*.service /etc/systemd/system/isg-plugin-*.service.d \
             %{unitdir}/isg-plugin-*.service %{unitdir}/isg-plugin-*.service.d; do
         if [ -e "$path" ]; then /usr/sbin/restorecon -R "$path"; fi
@@ -115,6 +124,17 @@ set -e
 if [ "$1" -eq 0 ]; then
     if [ -d /run/systemd/system ]; then systemctl stop isgd.service isg-sim.service; fi
     systemctl --root=/ --no-reload disable isgd.service isg-sim.service
+    # The HID label is assigned by an opt-in udev rule. Restore the distro's
+    # pathname context on enrolled nodes while the type is still installed.
+    if /usr/sbin/selinuxenabled; then
+        for node in /dev/hidraw[0-9]*; do
+            [ -c "$node" ] || continue
+            node_context=$(stat -c '%%C' -- "$node" 2>/dev/null) || continue
+            case "$node_context" in
+                *:isg_plugin_hid_device_t:*) /usr/sbin/restorecon -F "$node" || [ ! -e "$node" ] ;;
+            esac
+        done
+    fi
 fi
 
 %postun
@@ -129,6 +149,10 @@ if [ "$1" -eq 0 ]; then
             if [ -e "$path" ]; then /usr/sbin/restorecon -R "$path"; fi
         done
     fi
+elif /usr/sbin/selinuxenabled && [ -f %{unitdir}/isgd.service ]; then
+    # The replacement RPM has loaded its own policy. On a downgrade the
+    # restored vendor fragment must use that policy's distribution type.
+    /usr/sbin/restorecon %{unitdir}/isgd.service
 fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
@@ -139,12 +163,17 @@ if [ -S /run/udev/control ]; then udevadm control --reload-rules; fi
 %files
 %attr(0755,root,root) %{_sbindir}/isgd
 %attr(0755,root,root) %{_bindir}/isgctl
+%dir %{_libexecdir}/isg
+%dir %{_libexecdir}/isg/plugins
+%attr(0755,root,root) %{_libexecdir}/isg/plugins/isgctl
 %attr(0755,root,root) %{_bindir}/isg-sim
 %{unitdir}/isgd.service
 %{unitdir}/isg-sim.service
 %{udevrules}/70-isg.rules
 %dir %{policydir}/packages
 %{policydir}/packages/isg.pp
+%{policydir}/packages/isg_v02_nss.pp
+%{_datadir}/isg/v02-nss.sh
 %dir %{policydir}/devel
 %dir %{policydir}/devel/include
 %dir %{policydir}/devel/include/contrib

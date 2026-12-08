@@ -1,18 +1,21 @@
 use crate::args::{Call, View};
-use crate::live;
 use crate::output;
 use isg_protocol::{
     parse_json, read_frame, write_frame, ApplyOutcome, ApplyReport, GuardDetail, Notification,
-    PciBdf, ProbeResult, Response, RpcError, ScenarioResult, StatusResult, TelemetryFrame, VfCurve,
-    VfPlan, VfPreview, WhoAmI,
+    PciBdf, ProbeResult, Request, Response, RpcError, ScenarioResult, StatusResult, TelemetryFrame,
+    VfCurve, VfPlan, VfPreview, WhoAmI,
 };
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncRead;
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(not(unix))]
+type UnixStream = tokio::io::DuplexStream;
 use tokio::time::timeout;
 
 const REPLY_WAIT: Duration = Duration::from_secs(30);
@@ -70,7 +73,7 @@ async fn receive(
     parse_json(&raw, 32).map_err(|e| Error::Protocol(format!("invalid {expected} JSON: {e}")))
 }
 
-fn decoded<T: DeserializeOwned>(value: &Value, label: &str) -> Result<T, Error> {
+pub(crate) fn decoded<T: DeserializeOwned>(value: &Value, label: &str) -> Result<T, Error> {
     T::deserialize(value).map_err(|e| Error::Protocol(format!("invalid {label}: {e}")))
 }
 
@@ -103,6 +106,7 @@ fn matches_device(call: &Call, bdf: &PciBdf) -> bool {
 }
 
 fn check_result(call: &Call, result: &Value) -> Result<bool, Error> {
+    crate::v03::validate_reply(&call.request, result)?;
     match call.view {
         View::Probe => {
             let probe: ProbeResult = decoded(result, "capability result")?;
@@ -238,17 +242,10 @@ pub async fn run(
     json: bool,
     out: &mut impl Write,
 ) -> Result<bool, Error> {
-    let mut stream = timeout(REPLY_WAIT, UnixStream::connect(socket))
+    let mut session = Session::connect(socket).await?;
+    let result = session
+        .exchange(&call.request)
         .await
-        .map_err(|_| Error::Connection(format!("timed out connecting to {socket:?}")))?
-        .map_err(|e| Error::Connection(format!("connecting to {socket:?}: {e}")))?;
-    timeout(REPLY_WAIT, write_frame(&mut stream, &call.request))
-        .await
-        .map_err(|_| Error::Connection("timed out sending the request".into()).after_send(call))?
-        .map_err(|e| Error::Connection(format!("sending the request: {e}")).after_send(call))?;
-    let result = receive(&mut stream, "response", REPLY_WAIT)
-        .await
-        .and_then(|value| response(value, call.request.id))
         .map_err(|e| e.after_send(call))?;
     let success = check_result(call, &result).map_err(|e| e.after_send(call))?;
     let View::Watch {
@@ -263,16 +260,85 @@ pub async fn run(
 
     let wait = Duration::from_millis(interval_ms).saturating_add(REPLY_WAIT);
     if live && !json && io::stdout().is_terminal() {
-        let device = call.request.params["device"]
-            .as_str()
-            .unwrap_or("all devices");
-        return live::watch(out, &mut stream, device, wait, count).await;
+        #[cfg(unix)]
+        {
+            let device = call.request.params["device"]
+                .as_str()
+                .unwrap_or("all devices");
+            return crate::live::watch(out, &mut session.stream, device, wait, count).await;
+        }
     }
     let mut seen = 0;
     while count.is_none_or(|limit| seen < limit) {
-        let (value, _) = next_frame(&mut stream, wait).await?;
+        let (value, _) = next_frame(&mut session.stream, wait).await?;
         output::result(out, &value, call.view, json).map_err(Error::Output)?;
         seen += 1;
     }
     Ok(true)
+}
+
+/// Multi-step operations keep the same authenticated daemon connection.
+pub(crate) struct Session {
+    stream: UnixStream,
+    next_id: u64,
+}
+
+impl Session {
+    #[cfg(test)]
+    pub(crate) fn pair() -> (
+        Self,
+        impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    ) {
+        #[cfg(unix)]
+        let (stream, peer) = UnixStream::pair().unwrap();
+        #[cfg(not(unix))]
+        let (stream, peer) = tokio::io::duplex(isg_protocol::MAX_FRAME + 4);
+        (Self { stream, next_id: 1 }, peer)
+    }
+
+    pub(crate) async fn connect(socket: &Path) -> Result<Self, Error> {
+        #[cfg(unix)]
+        {
+            let stream = timeout(REPLY_WAIT, UnixStream::connect(socket))
+                .await
+                .map_err(|_| Error::Connection(format!("timed out connecting to {socket:?}")))?
+                .map_err(|e| Error::Connection(format!("connecting to {socket:?}: {e}")))?;
+            Ok(Self { stream, next_id: 1 })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            Err(Error::Connection(
+                "the daemon control socket requires Unix".into(),
+            ))
+        }
+    }
+
+    async fn exchange(&mut self, request: &Request) -> Result<Value, Error> {
+        timeout(REPLY_WAIT, write_frame(&mut self.stream, request))
+            .await
+            .map_err(|_| Error::Connection("timed out sending the request".into()))?
+            .map_err(|e| Error::Connection(format!("sending the request: {e}")))?;
+        let value = receive(&mut self.stream, "response", REPLY_WAIT).await?;
+        response(value, request.id)
+    }
+
+    pub(crate) async fn request<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<T, Error> {
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| Error::Protocol("exhausted request IDs".into()))?;
+        let request = Request {
+            jsonrpc: "2.0".into(),
+            id,
+            method: method.to_owned(),
+            params: serde_json::to_value(params).map_err(|e| Error::Input(e.to_string()))?,
+        };
+        let value = self.exchange(&request).await?;
+        decoded(&value, method)
+    }
 }

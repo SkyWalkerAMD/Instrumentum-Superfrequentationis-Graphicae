@@ -418,12 +418,32 @@ pub fn driver_blackbox(script: &[DriverEvent]) -> IsgResult<Value> {
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScannerInput {
-    LibraryModel { device: String, input: LibraryInput },
-    DriverBlackbox { events: Vec<DriverEvent> },
-    Stress { rounds: Vec<bool> },
+    /// Exercise the same GPU model and incremental engine as the daemon's equipment socket.
+    DeviceModel {
+        device: String,
+        #[serde(default)]
+        model: crate::ScanModel,
+        #[serde(default)]
+        limits: isg_protocol::ScanLimits,
+    },
+    LibraryModel {
+        device: String,
+        input: LibraryInput,
+    },
+    DriverBlackbox {
+        events: Vec<DriverEvent>,
+    },
+    Stress {
+        rounds: Vec<bool>,
+    },
 }
 pub fn run(input: ScannerInput) -> IsgResult<Value> {
     match input {
+        ScannerInput::DeviceModel {
+            device,
+            model,
+            limits,
+        } => crate::scan_device::run_offline(&device, &model, limits),
         ScannerInput::LibraryModel { device, input } => {
             Ok(json!(LibraryModel::default().run(&device, &input)?))
         }

@@ -37,6 +37,14 @@ def file_hash(path):
     return digest.digest()
 
 
+def release_recipe(root):
+    """Identify the configuration used to build existing release target artifacts."""
+    digest = hashlib.sha256(b"ISG-RELEASE-RECIPE-v1\0")
+    for name in (".cargo/config.toml", "scripts/build-release.sh", "scripts/release-rustc.sh"):
+        digest.update(name.encode("ascii") + b"\0" + file_hash(Path(root) / name))
+    return digest.hexdigest()
+
+
 def workspace_hashes(root):
     root = Path(root)
     if not stat.S_ISDIR(checked_stat(root).st_mode) or not stat.S_ISDIR(checked_stat(root / "crates").st_mode):
@@ -69,9 +77,12 @@ def workspace_hashes(root):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("Usage: python3 -B scripts/rust_inputs.py WORKSPACE")
     try:
-        print(workspace_hashes(Path(sys.argv[1]))[0])
+        if len(sys.argv) == 2:
+            print(workspace_hashes(Path(sys.argv[1]))[0])
+        elif len(sys.argv) == 3 and sys.argv[1] == "--release-recipe":
+            print(release_recipe(Path(sys.argv[2])))
+        else:
+            sys.exit("Usage: python3 -B scripts/rust_inputs.py [--release-recipe] WORKSPACE")
     except (ValueError, OSError) as exc:
         sys.exit("Rust input digest: {}".format(exc))

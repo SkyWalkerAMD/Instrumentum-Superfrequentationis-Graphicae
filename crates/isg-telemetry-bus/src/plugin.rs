@@ -1,4 +1,4 @@
-//! Host side of the version 1 peripheral protocol. The process supervisor supplies
+//! Host side of the versioned peripheral protocols. The process supervisor supplies
 //! a listener and the PID it launched under the manifest's dedicated UID.
 mod catalog;
 mod peer;
@@ -6,10 +6,10 @@ mod wire;
 
 use self::catalog::{discover, Catalog};
 use self::wire::{Fault, Wire};
-use super::{boottime_ns, stale, Stream, TelemetryBus};
+use super::{boottime_ns, stale, Stream, TelemetryBus, PLUGIN_PROTOCOL_VERSION};
 use isg_protocol::{
-    DisplayLine, ErrorKind, IsgError, IsgResult, PluginHello, PluginRole, PluginWelcome, Reading,
-    SampleStatus, StreamKey,
+    DisplayLine, ErrorKind, IsgError, IsgResult, PluginHello, PluginRole, PluginWelcome,
+    ProviderHealth, Reading, SampleStatus, StreamKey,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -119,6 +119,7 @@ pub fn verify_plugin_host(stream: &UnixStream, host_uid: u32) -> IsgResult<()> {
 
 #[derive(Debug, Clone)]
 struct Identity {
+    version: u32,
     bus_epoch: u64,
     provider: String,
     epoch: String,
@@ -127,16 +128,22 @@ struct Identity {
 
 #[derive(Debug)]
 pub(super) struct Registration {
+    version: u32,
     epoch: String,
     opened_ns: u64,
     online: bool,
+    last_poll_ns: Option<u64>,
+    latency_ms: Option<u64>,
 }
 
 #[derive(Debug)]
 enum Update {
     Opened,
     Directory(BTreeMap<StreamKey, u64>),
-    Readings(Vec<Reading>),
+    Poll {
+        readings: Vec<(Reading, bool)>,
+        latency_ms: u64,
+    },
     Unavailable,
     Closed(SampleStatus),
 }
@@ -155,8 +162,8 @@ impl PluginEvent {
     /// original host clock and record attempts in the destination clock.
     pub fn apply_unmapped(mut self, bus: &mut TelemetryBus, virtual_now_ns: u64) -> IsgResult<()> {
         self.received_ns = virtual_now_ns;
-        if let Update::Readings(items) = &mut self.update {
-            for item in items {
+        if let Update::Poll { readings, .. } = &mut self.update {
+            for (item, _) in readings {
                 if item.status == SampleStatus::Ok {
                     item.status = SampleStatus::UnknownTime;
                     item.value = None;
@@ -192,9 +199,12 @@ impl PluginEvent {
             bus.plugin_sessions.insert(
                 provider.clone(),
                 Registration {
+                    version: self.who.version,
                     epoch: self.who.epoch,
                     opened_ns: self.who.opened_ns,
                     online: true,
+                    last_poll_ns: None,
+                    latency_ms: None,
                 },
             );
             return Ok(());
@@ -216,13 +226,18 @@ impl PluginEvent {
                     s.sample.ttl_ns = ttl;
                 }
             }
-            Update::Readings(items) => {
-                for item in items {
+            Update::Poll {
+                readings,
+                latency_ms,
+            } => {
+                registration.last_poll_ns = Some(self.received_ns);
+                registration.latency_ms = Some(latency_ms);
+                for (item, source_stale) in readings {
                     let stream = bus
                         .streams
                         .get_mut(&item.key)
                         .ok_or_else(|| stale("source is no longer in the directory"))?;
-                    match stream.ingest(&item, self.received_ns) {
+                    match stream.ingest_with_stale(&item, self.received_ns, source_stale) {
                         // An ageable response from before the last failure cannot restore
                         // this source; independent peer measurements still get processed.
                         Err(e) if e.kind == ErrorKind::Stale => {}
@@ -250,19 +265,69 @@ impl PluginEvent {
 }
 
 impl Identity {
+    fn v2(&self) -> bool {
+        self.version == PLUGIN_PROTOCOL_VERSION
+    }
+
     async fn emit(
         &self,
         tx: &mpsc::Sender<PluginEvent>,
         received_ns: u64,
         update: Update,
     ) -> IsgResult<()> {
-        tx.send(PluginEvent {
+        let event = PluginEvent {
             who: self.clone(),
             received_ns,
             update,
-        })
-        .await
-        .map_err(|_| IsgError::new(ErrorKind::Unavailable, "telemetry receiver closed"))
+        };
+        if self.v2() && matches!(event.update, Update::Poll { .. }) {
+            // A congested receiver closes this provider session. The ordered closing
+            // event invalidates its previous values once the consumer makes room.
+            tx.try_send(event).map_err(|_| {
+                IsgError::new(ErrorKind::Unavailable, "plugin event queue unavailable")
+            })
+        } else {
+            tx.send(event)
+                .await
+                .map_err(|_| IsgError::new(ErrorKind::Unavailable, "telemetry receiver closed"))
+        }
+    }
+}
+
+impl TelemetryBus {
+    /// Health for authenticated sessions in the destination bus clock.
+    pub fn plugin_health(&self, now_ns: u64) -> Vec<ProviderHealth> {
+        let mut providers: BTreeMap<_, _> = self
+            .plugin_sessions
+            .iter()
+            .map(|(name, session)| {
+                (
+                    name,
+                    ProviderHealth {
+                        provider: name.clone(),
+                        protocol_version: session.version,
+                        online: session.online,
+                        stale: !session.online,
+                        source_count: 0,
+                        last_poll_mono_ns: session.last_poll_ns,
+                        latency_ms: session.latency_ms,
+                    },
+                )
+            })
+            .collect();
+        for (key, stream) in &self.streams {
+            if let Some(health) = providers.get_mut(&key.provider) {
+                health.source_count += 1;
+                health.stale |= !super::sample_is_fresh(&stream.sample, now_ns);
+            }
+        }
+        providers
+            .into_values()
+            .map(|mut p| {
+                p.stale |= p.source_count == 0;
+                p
+            })
+            .collect()
     }
 }
 
@@ -355,10 +420,42 @@ pub async fn run_plugin_endpoint_with_display_gid(
     expected_gid: u32,
     bus_epoch: u64,
     tx: mpsc::Sender<PluginEvent>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     display: watch::Receiver<Vec<DisplayLine>>,
 ) -> IsgResult<()> {
+    run_plugin_endpoint_versioned_gid(
+        listener,
+        binding,
+        expected_pid,
+        expected_gid,
+        bus_epoch,
+        tx,
+        stop,
+        display,
+        1,
+    )
+    .await
+}
+
+/// Run one separately supervised provider, using only the manifest-selected version.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_plugin_endpoint_versioned_gid(
+    listener: UnixListener,
+    binding: PluginBinding,
+    expected_pid: u32,
+    expected_gid: u32,
+    bus_epoch: u64,
+    tx: mpsc::Sender<PluginEvent>,
+    mut stop: watch::Receiver<bool>,
+    display: watch::Receiver<Vec<DisplayLine>>,
+    protocol_version: u32,
+) -> IsgResult<()> {
     binding.validate()?;
+    if !matches!(protocol_version, 1 | PLUGIN_PROTOCOL_VERSION)
+        || (protocol_version == PLUGIN_PROTOCOL_VERSION && binding.roles != [PluginRole::Telemetry])
+    {
+        return Err(IsgError::invalid("unsupported plugin version or role"));
+    }
     peer::validate_gid(expected_gid)?;
     let pid = i32::try_from(expected_pid)
         .ok()
@@ -388,6 +485,7 @@ pub async fn run_plugin_endpoint_with_display_gid(
     };
     drop(listener);
     let who = Identity {
+        version: protocol_version,
         bus_epoch,
         provider: binding.provider.clone(),
         epoch: new_epoch()?,
@@ -397,16 +495,24 @@ pub async fn run_plugin_endpoint_with_display_gid(
     let hello = PluginHello {
         provider: who.provider.clone(),
         provider_epoch: who.epoch.clone(),
-        versions: vec![1],
+        versions: vec![protocol_version],
         roles: binding.roles.clone(),
     };
     let reply = wire
-        .call("session.hello", &hello, 2 * SECOND)
+        .call(
+            if who.v2() {
+                "plugin.hello"
+            } else {
+                "session.hello"
+            },
+            &hello,
+            2 * SECOND,
+        )
         .await
         .map_err(Fault::into_error)?;
     let welcome: PluginWelcome = wire::decode(reply)?;
     if welcome.provider != binding.provider
-        || welcome.version != 1
+        || welcome.version != protocol_version
         || !unique_roles(&welcome.roles)
         || !welcome.roles.iter().all(|r| binding.roles.contains(r))
     {
@@ -463,8 +569,12 @@ async fn collect(
     let mut discovery_due = Instant::now();
     let mut retry_delay = SECOND;
     let mut directory_changed = false;
+    let mut health_due = Instant::now() + IDLE_PING;
     loop {
         if *stop.borrow() || stop.has_changed().is_err() {
+            if who.v2() {
+                return Ok(());
+            }
             let ack = wire
                 .call(
                     "session.close",
@@ -476,6 +586,19 @@ async fn collect(
             return check_ack(ack, "closed");
         }
         let now = Instant::now();
+        if who.v2() && now >= health_due {
+            let ack = wire
+                .call(
+                    "plugin.health",
+                    &json!({"provider_epoch":who.epoch}),
+                    SECOND,
+                )
+                .await
+                .map_err(Fault::into_error)?;
+            check_ack(ack, "alive")?;
+            health_due = Instant::now() + IDLE_PING;
+            continue;
+        }
         if telemetry && now >= discovery_due {
             match discover(wire, binding, who, &catalog, directory_changed).await? {
                 Some(directory) => {
@@ -513,13 +636,25 @@ async fn collect(
         }
         let ids = catalog.due(now);
         if !ids.is_empty() {
+            let started = boottime_ns()?;
             match catalog.read(wire, who, &ids).await {
-                Ok((_, readings)) if readings.is_empty() => {}
+                Ok((_, readings)) if !who.v2() && readings.is_empty() => {}
                 Ok((received, readings)) => {
-                    who.emit(tx, received, Update::Readings(readings)).await?
+                    who.emit(
+                        tx,
+                        received,
+                        Update::Poll {
+                            readings,
+                            latency_ms: received.saturating_sub(started) / MS_NS,
+                        },
+                    )
+                    .await?
                 }
                 Err(Fault::Changed) => {
                     catalog.active = false;
+                    if who.v2() {
+                        who.emit(tx, boottime_ns()?, Update::Unavailable).await?;
+                    }
                     directory_changed = true;
                     discovery_due = Instant::now();
                 }
@@ -527,8 +662,12 @@ async fn collect(
             }
             continue;
         }
-        let ping_due = wire.last_activity + IDLE_PING;
-        if now >= ping_due {
+        let ping_due = if who.v2() {
+            health_due
+        } else {
+            wire.last_activity + IDLE_PING
+        };
+        if who.version == 1 && now >= ping_due {
             let ack = wire
                 .call("session.ping", &json!({"provider_epoch":who.epoch}), SECOND)
                 .await

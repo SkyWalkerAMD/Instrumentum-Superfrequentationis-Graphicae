@@ -21,6 +21,7 @@ pub(crate) struct Publication {
 pub(crate) enum Method {
     Existing(Command),
     Desktop(DesktopCommand),
+    V03(V03Command),
 }
 
 impl Method {
@@ -28,6 +29,7 @@ impl Method {
         match self {
             Self::Existing(c) => c.requires_write(),
             Self::Desktop(c) => c.requires_write(),
+            Self::V03(c) => c.requires_write(),
         }
     }
 }
@@ -37,14 +39,15 @@ pub(crate) enum Answer {
     Snapshot(DeltaSnapshot),
 }
 
-type Reply = oneshot::Sender<IsgResult<Answer>>;
+pub(crate) type Reply = oneshot::Sender<IsgResult<Answer>>;
 
 pub(crate) enum Work {
     Request(Box<Method>, bool, Reply),
     Poll(oneshot::Sender<()>),
+    ScanStep(oneshot::Sender<()>),
     Sleep(bool, oneshot::Sender<IsgResult<()>>),
     Plugin(PluginEvent),
-    Reload(oneshot::Sender<IsgResult<()>>),
+    Reload(crate::plugins::Registry, oneshot::Sender<IsgResult<()>>),
     Shutdown(oneshot::Sender<IsgResult<bool>>),
 }
 
@@ -95,7 +98,12 @@ fn request(
                         job.finish(service, Err(conflict("scenario interrupted by operator")));
                     }
                 }
-                Method::Desktop(DesktopCommand::SafeguardAck(_)) => {}
+                Method::Desktop(DesktopCommand::SafeguardAck(_))
+                | Method::V03(
+                    V03Command::RecordStart(_)
+                    | V03Command::RecordStop(_)
+                    | V03Command::PluginRegister(_),
+                ) => {}
                 _ => {
                     let _ = reply.send(Err(conflict("a simulated scenario is already running")));
                     return;
@@ -105,6 +113,19 @@ fn request(
     }
     let result = match method {
         Method::Existing(c) => service.dispatch(c),
+        Method::V03(c) => match c {
+            V03Command::ScanStart(p) => service.scan_start(p).and_then(encode),
+            V03Command::ScanStatus(p) => service.scan_status(&p.device).and_then(encode),
+            V03Command::ScanCancel(p) => service.scan_cancel(p).and_then(encode),
+            V03Command::ScanApplyResult(p) => service.scan_apply(p),
+            V03Command::PluginList(_) => service.plugin_health().and_then(encode),
+            V03Command::PluginStatus(p) => service.plugin_status(&p.provider).and_then(encode),
+            V03Command::PluginRegister(p) => service.plugin_register(&p.provider).and_then(encode),
+            c => {
+                service.recording.submit(c, reply);
+                return;
+            }
+        },
         Method::Desktop(c) => match c {
             DesktopCommand::Whoami(_) => encode(service.whoami(admin)),
             DesktopCommand::VfPreview(p) => service.vf_preview(p).and_then(encode),
@@ -148,9 +169,23 @@ pub(crate) fn worker(
     let mut last_poll_error = None;
     let mut scenario: Option<ScenarioJob> = None;
     while let Some(msg) = rx.blocking_recv() {
+        let acquired_frame = match &msg {
+            Work::Poll(_) | Work::Plugin(_) | Work::Sleep(..) => true,
+            Work::Request(cmd, ..) => {
+                matches!(cmd.as_ref(), Method::Existing(Command::SimInject(_)))
+            }
+            _ => false,
+        };
         match msg {
             Work::Request(cmd, admin, reply) => {
                 request(&mut service, &mut scenario, *cmd, admin, reply);
+            }
+            Work::ScanStep(reply) => {
+                service.step_scans();
+                let _ = reply.send(());
+                // Scanner changes have their own status and recording events.
+                // Regular telemetry and safeguards retain their polling cadence.
+                continue;
             }
             Work::Poll(reply) => {
                 if service.sleeping {
@@ -195,14 +230,18 @@ pub(crate) fn worker(
                     }
                 }
             }
-            Work::Reload(reply) => {
+            Work::Reload(registry, reply) => {
                 if let Some(job) = scenario.take() {
                     job.finish(
                         &mut service,
                         Err(conflict("scenario interrupted by reload")),
                     );
                 }
-                let _ = reply.send(service.reload());
+                let result = service.reload();
+                if result.is_ok() {
+                    service.plugins = registry;
+                }
+                let _ = reply.send(result);
             }
             Work::Shutdown(reply) => {
                 if let Some(job) = scenario.take() {
@@ -211,7 +250,8 @@ pub(crate) fn worker(
                         Err(conflict("scenario interrupted by shutdown")),
                     );
                 }
-                let _ = reply.send(service.cleanup());
+                let result = service.cleanup();
+                let _ = reply.send(result);
                 return;
             }
         }
@@ -220,6 +260,9 @@ pub(crate) fn worker(
             state.send_replace(value);
         }
         if let Ok(frame) = service.snapshot() {
+            if acquired_frame {
+                service.recording.publish_frame(&frame);
+            }
             let devices = service
                 .caps
                 .iter()
@@ -231,6 +274,27 @@ pub(crate) fn worker(
                 virtual_clock: service.opts.sim,
             })));
         }
+    }
+    if let Err(e) = service.cleanup() {
+        tracing::warn!(error=%e,"recovering ownership after control channel closed");
+    }
+}
+
+pub(crate) async fn scan_polling(tx: Control, mut active: watch::Receiver<bool>) {
+    loop {
+        if !*active.borrow_and_update() {
+            if active.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        // One outstanding step. Requests, safeguard polling and cancellation can
+        // all reach the controller between two backend operations.
+        let (sent, done) = oneshot::channel();
+        if tx.send(Work::ScanStep(sent)).await.is_err() || done.await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -259,6 +323,11 @@ fn decode(bytes: &[u8]) -> Result<(u64, Method), (Option<u64>, RpcError)> {
     let request = serde_json::from_value::<Request>(json)
         .map_err(|e| (id, RpcError::new(-32600, e.to_string())))?;
     let id = request.id;
+    if let Some(decoded) = V03Command::decode(&request) {
+        return decoded
+            .map(|cmd| (id, Method::V03(cmd)))
+            .map_err(|e| (Some(id).filter(|n| *n > 0), e));
+    }
     if let Some(decoded) = DesktopCommand::decode(&request) {
         // All new parameter objects (including nested curves and cursors) reject unknown fields.
         return decoded

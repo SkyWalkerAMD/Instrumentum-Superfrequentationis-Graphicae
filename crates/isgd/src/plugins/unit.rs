@@ -5,9 +5,10 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-use zbus::zvariant::OwnedObjectPath;
+use zbus::Proxy;
 
 type Bind = (String, String, bool, u64);
+type SystemCallFilter = (bool, Vec<String>);
 type LegacyCommand = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
 type ServiceCommand = (
     String,
@@ -29,13 +30,16 @@ pub(super) struct View {
     root: PathBuf,
     tmpfs: Vec<(String, String)>,
     read_only: Vec<Bind>,
+    device_policy: String,
+    device_allow: Vec<(String, String)>,
+    hid_filter: Option<(SystemCallFilter, Vec<String>)>,
 }
 
 fn invalid(s: &str) -> io::Error {
     io::Error::other(s)
 }
 
-fn unknown_property(e: &zbus::Error) -> bool {
+pub(super) fn unknown_property(e: &zbus::Error) -> bool {
     match e {
         zbus::Error::FDO(e) => matches!(e.as_ref(), zbus::fdo::Error::UnknownProperty(_)),
         zbus::Error::MethodError(name, ..) => {
@@ -45,43 +49,34 @@ fn unknown_property(e: &zbus::Error) -> bool {
     }
 }
 
+pub(super) async fn command(service: &Proxy<'_>) -> io::Result<(PathBuf, bool)> {
+    let (executable, legacy_command) = match service
+        .get_property::<Vec<ServiceCommand>>("ExecStartEx")
+        .await
+    {
+        Ok(commands) => match commands.as_slice() {
+            [(path, argv, flags, ..)] if flags.is_empty() && argv.first() == Some(path) => {
+                (path.clone(), false)
+            }
+            _ => return Err(invalid("provider requires one ordinary executable command")),
+        },
+        Err(e) if unknown_property(&e) => {
+            let commands: Vec<LegacyCommand> = service
+                .get_property("ExecStart")
+                .await
+                .map_err(io::Error::other)?;
+            match commands.as_slice() {
+                [(path, argv, false, ..)] if argv.first() == Some(path) => (path.clone(), true),
+                _ => return Err(invalid("provider requires one ordinary executable command")),
+            }
+        }
+        Err(e) => return Err(io::Error::other(e)),
+    };
+    Ok((executable.into(), legacy_command))
+}
+
 impl View {
-    pub(super) async fn read(unit: &str) -> io::Result<Self> {
-        // The provider unit must belong to system PID 1, including when logind
-        // is connected to a private test bus.
-        let conn = zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")
-            .map_err(io::Error::other)?
-            .build()
-            .await
-            .map_err(io::Error::other)?;
-        let name = "org.freedesktop.systemd1";
-        let manager = zbus::Proxy::new(
-            &conn,
-            name,
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-        )
-        .await
-        .map_err(io::Error::other)?;
-        // RefUnit loads an installed, inactive unit and pins its object until
-        // this connection closes. PID 1 can collect an unreferenced unit
-        // immediately after the independent systemctl show call.
-        let (): () = manager
-            .call("RefUnit", &(unit,))
-            .await
-            .map_err(io::Error::other)?;
-        let path: OwnedObjectPath = manager
-            .call("GetUnit", &(unit,))
-            .await
-            .map_err(io::Error::other)?;
-        let service = zbus::Proxy::new(
-            &conn,
-            name,
-            path.as_str(),
-            "org.freedesktop.systemd1.Service",
-        )
-        .await
-        .map_err(io::Error::other)?;
+    pub(super) async fn read(service: &Proxy<'_>, physical_hid: bool) -> io::Result<Self> {
         let (allow, families): (bool, Vec<String>) = service
             .get_property("RestrictAddressFamilies")
             .await
@@ -100,30 +95,23 @@ impl View {
         if !writable.is_empty() {
             return Err(invalid("provider unit includes a writable host binding"));
         }
-        let (executable, legacy_command) = match service
-            .get_property::<Vec<ServiceCommand>>("ExecStartEx")
-            .await
-        {
-            Ok(commands) => match commands.as_slice() {
-                [(path, argv, flags, ..)] if flags.is_empty() && argv.first() == Some(path) => {
-                    (path.clone(), false)
-                }
-                _ => return Err(invalid("provider requires one ordinary executable command")),
-            },
-            Err(e) if unknown_property(&e) => {
-                let commands: Vec<LegacyCommand> = service
-                    .get_property("ExecStart")
+        let (executable, legacy_command) = command(service).await?;
+        let hid_filter = if physical_hid {
+            Some((
+                service
+                    .get_property("SystemCallFilter")
                     .await
-                    .map_err(io::Error::other)?;
-                match commands.as_slice() {
-                    [(path, argv, false, ..)] if argv.first() == Some(path) => (path.clone(), true),
-                    _ => return Err(invalid("provider requires one ordinary executable command")),
-                }
-            }
-            Err(e) => return Err(io::Error::other(e)),
+                    .map_err(io::Error::other)?,
+                service
+                    .get_property("SystemCallArchitectures")
+                    .await
+                    .map_err(io::Error::other)?,
+            ))
+        } else {
+            None
         };
         Ok(Self {
-            executable: executable.into(),
+            executable,
             legacy_command,
             groups: service
                 .get_property("SupplementaryGroups")
@@ -143,10 +131,24 @@ impl View {
                 .get_property("BindReadOnlyPaths")
                 .await
                 .map_err(io::Error::other)?,
+            device_policy: service
+                .get_property("DevicePolicy")
+                .await
+                .map_err(io::Error::other)?,
+            device_allow: service
+                .get_property("DeviceAllow")
+                .await
+                .map_err(io::Error::other)?,
+            hid_filter,
         })
     }
 
-    pub(super) fn validate(&self, approved: &Path, socket: &Path) -> io::Result<()> {
+    pub(super) fn validate(
+        &self,
+        approved: &Path,
+        socket: &Path,
+        hidraw_index: Option<u16>,
+    ) -> io::Result<()> {
         let cmd = &self.executable;
         unit_path(cmd)?;
         unit_path(approved)?;
@@ -203,6 +205,48 @@ impl View {
         }
         let mut bound_socket = false;
         let mut bound_exe = false;
+        let mut hid_binds = BTreeSet::new();
+        if !matches!(self.device_policy.as_str(), "closed" | "strict") {
+            return Err(invalid(
+                "provider requires a closed or strict device policy",
+            ));
+        }
+        if let Some(n) = hidraw_index {
+            let node = format!("/dev/hidraw{n}");
+            if !matches!(self.device_allow.as_slice(), [(path, rights)] if *path == node && rights == "r")
+            {
+                return Err(invalid(
+                    "passive HID requires one read-only cgroup device rule",
+                ));
+            }
+            // PID 1 returns the effective seccomp filter as (allow-list, names).
+            // Restricting the syscall ABI prevents a compatibility entry point
+            // from operating outside the verified native filter.
+            if !matches!(&self.hid_filter, Some(((false, names), arch))
+                if names.iter().any(|s| s == "ioctl") && arch.as_slice() == ["native"])
+            {
+                return Err(invalid("passive HID requires SystemCallFilter=~ioctl and SystemCallArchitectures=native"));
+            }
+            let parent = socket
+                .parent()
+                .ok_or_else(|| invalid("missing plugin socket directory"))?;
+            hid_binds.insert((PathBuf::from(&node), PathBuf::from(&node)));
+            for (attribute, target) in [
+                ("uevent", "hid-identity"),
+                ("report_descriptor", "hid-descriptor"),
+            ] {
+                hid_binds.insert((
+                    PathBuf::from(format!("/sys/class/hidraw/hidraw{n}/device/{attribute}")),
+                    parent.join(target),
+                ));
+            }
+        } else if !self.device_allow.is_empty() {
+            // PrivateDevices supplies standard pseudo-devices separately from
+            // the administrator's DeviceAllow list.
+            return Err(invalid(
+                "provider without a HID grant has an extra device rule",
+            ));
+        }
         for (src, dest, optional, flags) in &self.read_only {
             let source = Path::new(src);
             let target = Path::new(dest);
@@ -215,6 +259,8 @@ impl View {
                 bound_socket = true;
             } else if source == approved && target == cmd && !bound_exe {
                 bound_exe = true;
+            } else if hid_binds.remove(&(source.to_owned(), target.to_owned())) {
+                // These three files are fixed by the numeric administrator grant.
             } else {
                 return Err(invalid(
                     "provider bind does not match its authorized file or socket",
@@ -223,6 +269,9 @@ impl View {
         }
         if !bound_socket {
             return Err(invalid("provider socket has no matching read-only binding"));
+        }
+        if !hid_binds.is_empty() {
+            return Err(invalid("incomplete passive HID read-only bindings"));
         }
         if let Some(root) = root {
             let image = root.join(cmd.strip_prefix("/").map_err(io::Error::other)?);
@@ -242,6 +291,17 @@ impl View {
         }
         Ok(())
     }
+}
+
+pub(super) fn verify_hid_process(pid: u32) -> io::Result<()> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    if !["NoNewPrivs:\t1", "Seccomp:\t2"]
+        .iter()
+        .all(|field| status.lines().any(|line| line == *field))
+    {
+        return Err(invalid("provider kernel seccomp filter is unavailable"));
+    }
+    Ok(())
 }
 
 fn trusted_directory(p: &Path) -> io::Result<bool> {
@@ -350,20 +410,67 @@ mod tests {
             root: PathBuf::new(),
             tmpfs: vec![("/run".into(), "ro".into()), ("/sys".into(), "ro".into())],
             read_only: vec![binding(sock, sock), binding(file, file)],
+            device_policy: "closed".into(),
+            device_allow: Vec::new(),
+            hid_filter: None,
         };
-        view.validate(&exe, Path::new(sock)).unwrap();
+        view.validate(&exe, Path::new(sock), None).unwrap();
+        for (path, rights) in [("/dev/null", "r"), ("char-*", "rwm"), ("/dev/hidraw2", "r")] {
+            view.device_allow = vec![(path.into(), rights.into())];
+            assert!(view.validate(&exe, Path::new(sock), None).is_err());
+        }
+        view.device_allow = vec![("/dev/hidraw2".into(), "r".into())];
+        view.read_only.extend([
+            binding("/dev/hidraw2", "/dev/hidraw2"),
+            binding(
+                "/sys/class/hidraw/hidraw2/device/uevent",
+                "/run/isg/plugin-meter/hid-identity",
+            ),
+            binding(
+                "/sys/class/hidraw/hidraw2/device/report_descriptor",
+                "/run/isg/plugin-meter/hid-descriptor",
+            ),
+        ]);
+        assert!(view.validate(&exe, Path::new(sock), Some(2)).is_err());
+        for (allow, names, arch) in [
+            (true, vec!["ioctl"], vec!["native"]),
+            (false, vec!["@raw-io"], vec!["native"]),
+            (false, vec!["ioctl"], vec![]),
+            (false, vec!["ioctl"], vec!["native", "x86"]),
+            (false, vec![], vec!["native"]),
+        ] {
+            view.hid_filter = Some((
+                (allow, names.into_iter().map(String::from).collect()),
+                arch.into_iter().map(String::from).collect(),
+            ));
+            assert!(view.validate(&exe, Path::new(sock), Some(2)).is_err());
+        }
+        view.hid_filter = Some(((false, vec!["ioctl".into()]), vec!["native".into()]));
+        view.validate(&exe, Path::new(sock), Some(2)).unwrap();
+        view.device_allow.push(("char-hidraw".into(), "r".into()));
+        assert!(view.validate(&exe, Path::new(sock), Some(2)).is_err());
+        view.device_allow.pop();
+        assert!(view.validate(&exe, Path::new(sock), None).is_err());
+        assert!(view.validate(&exe, Path::new(sock), Some(7)).is_err());
+        view.device_allow[0].1 = "rw".into();
+        assert!(view.validate(&exe, Path::new(sock), Some(2)).is_err());
+        view.device_allow[0].1 = "r".into();
+        view.read_only[3].1 = "/run/isg/plugin-meter/other".into();
+        assert!(view.validate(&exe, Path::new(sock), Some(2)).is_err());
+        view.read_only.truncate(2);
+        view.device_allow.clear();
         view.read_only[1].2 = true;
-        assert!(view.validate(&exe, Path::new(sock)).is_err());
+        assert!(view.validate(&exe, Path::new(sock), None).is_err());
         view.read_only[1] = binding(file, "/opt/another-meter");
-        assert!(view.validate(&exe, Path::new(sock)).is_err());
+        assert!(view.validate(&exe, Path::new(sock), None).is_err());
         view.read_only[1] = binding(file, file);
         view.tmpfs[0].0 = "/run/unit-private".into();
-        assert!(view.validate(&exe, Path::new(sock)).is_err());
+        assert!(view.validate(&exe, Path::new(sock), None).is_err());
         view.tmpfs[0].0 = "/run".into();
         view.read_only.pop();
-        assert!(view.validate(&exe, Path::new(sock)).is_err());
+        assert!(view.validate(&exe, Path::new(sock), None).is_err());
         view.root = "/usr/share".into();
-        assert!(view.validate(&exe, Path::new(sock)).is_err());
+        assert!(view.validate(&exe, Path::new(sock), None).is_err());
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use super::{DraftKey, RpcCall, Store};
 use isg_protocol::{
-    BootGuardStatus, GuardDetail, PciBdf, ProbeResult, RpcError, Sample, SampleStatus,
-    StatusResult, StreamKey, TelemetryCursor, TelemetryDelta, TelemetryFrame, TimeBasis,
-    WatchdogStatus,
+    BootGuardStatus, GuardDetail, PciBdf, ProbeResult, RpcError, Sample, SampleStatus, ScanPhase,
+    ScanProgress, StatusResult, StreamKey, TelemetryCursor, TelemetryDelta, TelemetryFrame,
+    TimeBasis, WatchdogStatus,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -20,22 +20,24 @@ pub(crate) enum Poll {
     Status,
     Guard,
     Boot,
+    Scanner,
 }
 
-const POLLS: [Poll; 6] = [
+const POLLS: [Poll; 7] = [
     Poll::Inventory,
     Poll::Telemetry,
     Poll::Watchdog,
     Poll::Status,
     Poll::Guard,
     Poll::Boot,
+    Poll::Scanner,
 ];
 
 impl Poll {
     fn interval(self) -> Duration {
         Duration::from_millis(match self {
             Self::Telemetry => 500,
-            Self::Watchdog => 1_000,
+            Self::Watchdog | Self::Scanner => 1_000,
             Self::Guard => 2_000,
             Self::Status | Self::Boot => 4_000,
             Self::Inventory => 5_000,
@@ -53,6 +55,7 @@ impl Poll {
             Self::Status => ("status", json!({ "device": device })),
             Self::Guard => ("safeguard-detail", json!({ "device": device })),
             Self::Boot => ("bootguard-status", json!({ "device": device })),
+            Self::Scanner => ("scan-status", json!({ "device": device })),
         };
         RpcCall {
             key: String::new(),
@@ -331,6 +334,7 @@ impl Store {
             Poll::Telemetry => self.delta(base, decode(value)?, at),
             Poll::Status => self.status_result(value, at),
             Poll::Watchdog => self.watchdog_result(decode(value)?, at),
+            Poll::Scanner => self.adopt_scan(decode(value)?),
             Poll::Guard => {
                 let detail: GuardDetail = decode(value)?;
                 if self.selected.as_ref() != Some(&detail.device) {
@@ -361,17 +365,35 @@ impl Store {
                 Poll::Watchdog => self.watchdog = None,
                 Poll::Guard => self.guard = None,
                 Poll::Boot => self.bootguard = None,
+                Poll::Scanner => {
+                    self.scan = None;
+                    self.scan_error = Some(e.clone());
+                }
             }
             if e.code == -32005 {
                 self.forget_inventory();
             }
-            self.notice = format!("{poll:?}: {}", e.message);
+            if poll != Poll::Scanner || e.code != -32601 {
+                self.notice = format!("{poll:?}: {}", e.message);
+            }
         }
         let entry = &mut self.polls.0[poll as usize];
         entry.pending = false;
         entry.unsupported = result.as_ref().is_err_and(|e| e.code == -32601);
         let interval = if poll == Poll::Inventory && self.selected.is_none() {
             Duration::from_secs(2)
+        } else if poll == Poll::Scanner
+            && self.scan.as_ref().is_some_and(|p| {
+                matches!(
+                    p.phase,
+                    ScanPhase::MeasureQuantum
+                        | ScanPhase::Probe
+                        | ScanPhase::Stress
+                        | ScanPhase::Restoring
+                )
+            })
+        {
+            Duration::from_millis(125)
         } else {
             poll.interval()
         };
@@ -385,6 +407,15 @@ impl Store {
                 sample.stale = true;
             }
         }
+    }
+
+    pub(super) fn adopt_scan(&mut self, progress: ScanProgress) -> Result<(), RpcError> {
+        if self.selected.as_ref() != Some(&progress.device) {
+            return Err(stale("Scanner report identifies a different GPU."));
+        }
+        self.scan = Some(progress);
+        self.scan_error = None;
+        Ok(())
     }
 
     fn selected_stream(&self, key: &StreamKey) -> bool {

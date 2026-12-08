@@ -1,0 +1,107 @@
+name: Verify main and tag binaries and publish
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+concurrency:
+  group: isg-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    uses: ./.github/workflows/linux.yml
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+
+  compare:
+    name: Compare the four release ELFs from main and the annotated tag
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    outputs:
+      commit: ${{ steps.main.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, node24
+        with:
+          persist-credentials: false
+      - id: main
+        name: Resolve the successful main push for this exact tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/workflows/release-checks.py main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, node24
+        with:
+          artifact-ids: ${{ steps.main.outputs.artifact }}
+          run-id: ${{ steps.main.outputs.run }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, node24
+        with:
+          name: rocky8-release-and-rpm
+          path: ${{ runner.temp }}/tag
+      - name: Check each independent-build manifest and compare the executable bytes
+        env:
+          MAIN_RUN: ${{ steps.main.outputs.run }}
+          COMMIT: ${{ steps.main.outputs.commit }}
+        run: |
+          set -euo pipefail
+          for ref in main tag; do
+            dir="$RUNNER_TEMP/$ref"
+            tar -C "$dir" -xzf "$dir/isg-release.tar.gz" release release.reproducible.sha256
+            bash scripts/check-elf.sh "$dir/release"
+            (cd "$dir/release" && sha256sum isgd isgctl isg-sim isg-gui | diff -u ../release.reproducible.sha256 -)
+          done
+          for binary in isgd isgctl isg-sim isg-gui; do
+            cmp -- "$RUNNER_TEMP/main/release/$binary" "$RUNNER_TEMP/tag/release/$binary"
+          done
+          cat "$RUNNER_TEMP/tag/release.reproducible.sha256"
+          {
+            printf 'Compared [main run %s](%s/%s/actions/runs/%s) and %s at %s.\n\n' \
+              "$MAIN_RUN" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$MAIN_RUN" "$GITHUB_REF_NAME" "$COMMIT"
+            printf '| Executable | SHA-256 in both builds |\n|---|---|\n'
+            while read -r digest binary; do printf '| %s | %s |\n' "$binary" "$digest"; done < "$RUNNER_TEMP/tag/release.reproducible.sha256"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish verified tag assets
+    needs: compare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, node24
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, node24
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+      - name: Require every completed tag check to have succeeded with zero annotations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIVE_CHECK: ${{ job.check_run_id }}
+          EXPECTED_COMMIT: ${{ needs.compare.outputs.commit }}
+        run: python3 -B .github/workflows/release-checks.py current --active-check "$ACTIVE_CHECK" --expected-tag-commit "$EXPECTED_COMMIT"
+      - name: Verify all ten server-side digests on the draft and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_COMMIT: ${{ needs.compare.outputs.commit }}
+        run: python3 -B .github/workflows/release-checks.py publish "$RUNNER_TEMP/assets" "$EXPECTED_COMMIT"

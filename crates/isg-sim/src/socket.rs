@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan_device::ScanOp;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use std::ffi::OsString;
@@ -33,6 +34,10 @@ enum Call {
         bdf: PciBdf,
         setting: Setting,
         transaction: String,
+    },
+    Scan {
+        identity: DeviceIdentity,
+        command: ScanOp,
     },
     Readings {
         bdf: PciBdf,
@@ -331,7 +336,7 @@ fn connect_inode(inode: &File) -> std::io::Result<UnixStream> {
     Ok(stream)
 }
 pub struct VirtualClient {
-    stream: Mutex<UnixStream>,
+    stream: Arc<Mutex<UnixStream>>,
     transaction: String,
     cache: TransactionCache,
 }
@@ -340,17 +345,47 @@ impl VirtualClient {
         let mut stream = open_stream(socket)?;
         let _: () = ask(&mut stream, &Call::Open)?;
         Ok(Self {
-            stream: Mutex::new(stream),
+            stream: Arc::new(Mutex::new(stream)),
             cache: TransactionCache::default(),
             transaction: String::new(),
         })
     }
     fn call<T: DeserializeOwned>(&self, req: Call) -> IsgResult<T> {
-        let mut s = self
-            .stream
-            .lock()
-            .map_err(|_| io_error("simulator client mutex poisoned"))?;
-        ask(&mut s, &req)
+        shared_call(&self.stream, &req)
+    }
+
+    pub fn scanner_session(&self) -> SimScanSession {
+        SimScanSession {
+            stream: Arc::clone(&self.stream),
+        }
+    }
+}
+
+fn shared_call<T: DeserializeOwned>(stream: &Mutex<UnixStream>, req: &Call) -> IsgResult<T> {
+    let mut s = stream
+        .lock()
+        .map_err(|_| io_error("simulator client mutex poisoned"))?;
+    ask(&mut s, req)
+}
+
+/// Shares the existing HAL controller connection and its process lifetime fence.
+#[derive(Clone)]
+pub struct SimScanSession {
+    stream: Arc<Mutex<UnixStream>>,
+}
+impl SimScanSession {
+    pub fn for_device(&self, identity: &DeviceIdentity) -> SimScanBackend<'static> {
+        let stream = Arc::clone(&self.stream);
+        let identity = identity.clone();
+        SimScanBackend::new(move |command| {
+            shared_call(
+                &stream,
+                &Call::Scan {
+                    identity: identity.clone(),
+                    command,
+                },
+            )
+        })
     }
 }
 impl GpuBackend for VirtualClient {
@@ -701,8 +736,10 @@ fn bound(m: &Machine, s: &Session, bdf: &PciBdf) -> IsgResult<()> {
 fn process(srv: &mut Server, s: &mut Session, call: Call) -> IsgResult<Value> {
     let hw = &mut srv.hardware;
     let controller = matches!(s.actor.role.as_str(), "isgd" | "recover-fans");
-    if matches!(call, Call::Write { .. } | Call::Inject { .. })
-        && s.lifetime.as_ref().is_some_and(|l| !l.running())
+    if matches!(
+        call,
+        Call::Write { .. } | Call::Inject { .. } | Call::Scan { .. }
+    ) && s.lifetime.as_ref().is_some_and(|l| !l.running())
     {
         return Err(IsgError::new(
             ErrorKind::Conflict,
@@ -808,6 +845,20 @@ fn process(srv: &mut Server, s: &mut Session, call: Call) -> IsgResult<Value> {
                         m.access(&bdf, &setting.field(), Some(&setting), &s.actor)
                             .map(|_| Value::Null)
                     })
+                }
+                Call::Scan { identity, command } => {
+                    if controller && srv.controller != Some(s.actor.session) {
+                        return Err(IsgError::new(
+                            ErrorKind::Conflict,
+                            "controller session fenced",
+                        ));
+                    }
+                    bound(&hw.state, s, &identity.bdf)?;
+                    if matches!(command, ScanOp::Observe) {
+                        hw.poll(|m| m.scan(&identity, command))
+                    } else {
+                        hw.modify(|m| m.scan(&identity, command))
+                    }
                 }
                 Call::Readings { bdf, bus_epoch } => hw.poll(|m| {
                     bound(m, s, &bdf)?;

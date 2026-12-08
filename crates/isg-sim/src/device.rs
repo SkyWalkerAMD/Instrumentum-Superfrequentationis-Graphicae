@@ -154,6 +154,8 @@ pub struct Gpu {
     pub unsupported_writes: Vec<Field>,
     #[serde(default)]
     pub scoped_returns: Vec<ScopeReturn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scanner: Option<crate::scan_device::ScanDevice>,
 }
 
 impl Gpu {
@@ -215,6 +217,7 @@ impl Gpu {
             denied: vec![],
             unsupported_writes: vec![],
             scoped_returns: vec![],
+            scanner: None,
         }
     }
 
@@ -497,7 +500,8 @@ impl Gpu {
             .find(|v| v.field() == s.field())
             .ok_or_else(unsupported)?;
         let changed = *slot != s;
-        *slot = s;
+        *slot = s.clone();
+        self.track_graphics_setting(&s);
         Ok(changed)
     }
 }

@@ -129,6 +129,7 @@ impl Service {
         let mut inhibited = maintenance
             || pending_transaction.is_some()
             || self.paused()
+            || self.scan_journals.contains_key(&device)
             || self.blocked.contains_key(&device);
         if let Some(name) = &startup_profile {
             inhibited |= !self.store.confirmed_profile(&device, name)?
@@ -148,8 +149,18 @@ impl Service {
         bdf: &PciBdf,
         connector: &str,
         at_mono_ns: u64,
+        ceiling_mw: Option<u32>,
         message: String,
     ) {
+        self.recording.publish(RecordingLine {
+            version: 1,
+            at_mono_ns,
+            event: RecordingEvent::Safeguard {
+                device: bdf.clone(),
+                connector: connector.into(),
+                ceiling_mw,
+            },
+        });
         self.guard_journals.entry(bdf.clone()).or_default().push(
             GuardEvent {
                 at_mono_ns,
