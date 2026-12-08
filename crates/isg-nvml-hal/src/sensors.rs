@@ -143,6 +143,64 @@ impl Batch<'_> {
     fn direct(&mut self, channel: &str, metric: &str, unit: &str, result: IsgResult<f64>) {
         self.emit(channel, metric, unit, result, None);
     }
+    fn clock_reasons(&mut self, api: &Api, d: Device, reasons: IsgResult<u64>) {
+        let supported_reason = if api.has("nvmlDeviceGetSupportedClocksEventReasons") {
+            "nvmlDeviceGetSupportedClocksEventReasons"
+        } else {
+            "nvmlDeviceGetSupportedClocksThrottleReasons"
+        };
+        let supported = api.wide(d, supported_reason);
+        for (metric, mask) in [
+            ("clock_reason_gpu_idle", 0x01),
+            ("clock_reason_software_power_cap", 0x04),
+            ("clock_reason_hardware_slowdown", 0x08),
+            ("clock_reason_software_thermal_slowdown", 0x20),
+            ("clock_reason_hardware_thermal_slowdown", 0x40),
+            ("clock_reason_hardware_power_brake", 0x80),
+        ] {
+            self.direct(
+                "gpu",
+                metric,
+                "bool",
+                supported.clone().and_then(|mask_available| {
+                    if mask_available & mask == 0 {
+                        return Err(IsgError::unsupported("clock event reason unavailable"));
+                    }
+                    reasons.clone().map(|flags| f64::from(flags & mask != 0))
+                }),
+            );
+        }
+    }
+
+    fn ecc(&mut self, api: &Api, d: Device) {
+        let mode = api.pair(d, "nvmlDeviceGetEccMode");
+        for (metric, current) in [("enabled_current", true), ("enabled_pending", false)] {
+            self.direct(
+                "ecc",
+                metric,
+                "bool",
+                mode.clone()
+                    .and_then(|(a, next)| match if current { a } else { next } {
+                        0 => Ok(0.0),
+                        1 => Ok(1.0),
+                        _ => Err(bad("unknown ECC enable state")),
+                    }),
+            );
+        }
+        for (metric, kind, lifetime) in [
+            ("corrected_volatile", 0, 0),
+            ("uncorrected_volatile", 1, 0),
+            ("corrected_aggregate", 0, 1),
+            ("uncorrected_aggregate", 1, 1),
+        ] {
+            self.direct(
+                "ecc",
+                metric,
+                "count",
+                api.total_ecc_errors(d, kind, lifetime),
+            );
+        }
+    }
 }
 fn percentage(v: u32) -> IsgResult<f64> {
     if v <= 100 {
@@ -169,6 +227,7 @@ impl SampleClock {
         caps: &DeviceCaps,
         epoch: u64,
         xid: Option<IsgResult<u32>>,
+        extended: bool,
     ) -> (Vec<Reading>, Option<IsgError>) {
         let mut b = Batch {
             clocks: self,
@@ -185,14 +244,18 @@ impl SampleClock {
             "gpu",
             "gpu_temperature",
             "C",
-            api.temperature(d, 0).map(f64::from),
+            api.temperature(d).map(f64::from),
         );
-        // Sensor 1 is explicitly named GPU_MAX in R620. Older libraries/devices report unsupported.
+        // Preserve the published stream name. A second numeric sensor index
+        // alone does not establish its physical location or temperature meaning.
         b.direct(
             "gpu",
             "gpu_max_temperature",
             "C",
-            api.temperature(d, 1).map(f64::from),
+            Err(IsgError::new(
+                ErrorKind::Unavailable,
+                "no verified maximum-die temperature source",
+            )),
         );
         for (metric, threshold) in [("shutdown_temperature", 0), ("slowdown_temperature", 1)] {
             b.direct(
@@ -208,12 +271,17 @@ impl SampleClock {
         } else {
             "nvmlDeviceGetCurrentClocksThrottleReasons"
         };
+        let reasons = api.wide(d, reason);
         b.direct(
             "gpu",
             "thermal_limit_active",
             "bool",
-            api.wide(d, reason).map(|r| f64::from(r & 0x60 != 0)),
+            reasons.clone().map(|flags| f64::from(flags & 0x60 != 0)),
         );
+        if extended {
+            b.clock_reasons(api, d, reasons);
+            b.ecc(api, d);
+        }
         for (metric, name) in [
             ("power_limit", "nvmlDeviceGetPowerManagementLimit"),
             ("enforced_power_limit", "nvmlDeviceGetEnforcedPowerLimit"),

@@ -154,6 +154,8 @@ pub struct Gpu {
     pub unsupported_writes: Vec<Field>,
     #[serde(default)]
     pub scoped_returns: Vec<ScopeReturn>,
+    #[serde(default)]
+    pub(crate) vf_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scanner: Option<crate::scan_device::ScanDevice>,
 }
@@ -217,6 +219,7 @@ impl Gpu {
             denied: vec![],
             unsupported_writes: vec![],
             scoped_returns: vec![],
+            vf_revision: 0,
             scanner: None,
         }
     }
@@ -388,8 +391,11 @@ impl Gpu {
                 }
                 .into(),
             ),
-            ("scanner".into(), "unsupported".into()),
-            ("voltage_addressed_vf".into(), "unsupported".into()),
+            ("scanner".into(), "simulated".into()),
+            ("voltage_addressed_vf".into(), "simulated_graphics".into()),
+            ("vf.graphics.current".into(), "available".into()),
+            ("vf.graphics.base".into(), "available".into()),
+            ("vf.graphics.write".into(), "available".into()),
             ("core_voltage_write".into(), "unsupported".into()),
             ("firmware_fan_curve".into(), "unsupported".into()),
             ("hot_spot".into(), "unsupported".into()),
@@ -503,6 +509,10 @@ impl Gpu {
         *slot = s.clone();
         self.track_graphics_setting(&s);
         Ok(changed)
+    }
+
+    pub(crate) fn bump_vf_revision(&mut self) {
+        self.vf_revision = self.vf_revision.wrapping_add(1);
     }
 }
 

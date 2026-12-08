@@ -1,4 +1,4 @@
-use super::{DraftKey, Poll};
+use super::{DraftKey, GpuRoute, Poll};
 use isg_protocol::{
     Command, DesktopCommand, PciBdf, ProfileRequest, Request, RpcError, TelemetryCursor, V03Command,
 };
@@ -30,6 +30,7 @@ impl RpcCall {
 pub(crate) enum Route {
     View,
     Poll(Poll, Option<TelemetryCursor>),
+    Gpu(Box<GpuRoute>),
 }
 
 #[derive(Debug)]

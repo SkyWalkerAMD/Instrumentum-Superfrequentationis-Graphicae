@@ -15,16 +15,19 @@ members = [
     "crates/isgd",
     "crates/isgctl",
     "crates/isg-gui",
+    "crates/isg-amdgpu",
+    "crates/isg-compute-worker",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
 
 [workspace.dependencies]
 isg-protocol = { path = "crates/isg-protocol" }
+isg-amdgpu = { path = "crates/isg-amdgpu" }
 isg-nvml-loader = { path = "crates/isg-nvml-loader" }
 isg-nvml-hal = { path = "crates/isg-nvml-hal" }
 isg-sim = { path = "crates/isg-sim" }

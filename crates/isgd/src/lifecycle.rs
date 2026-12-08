@@ -85,6 +85,8 @@ impl Service {
     }
 
     pub(crate) fn cleanup(&mut self) -> IsgResult<bool> {
+        // Restore persisted safety ownership while the unprivileged workers stop.
+        self.gpu04.stress.request_stop_all();
         let scan_complete = self.cleanup_scans()?;
         let mut complete = self.reconcile()? && scan_complete;
         for owner in self.store.optional_caps()? {
@@ -99,6 +101,7 @@ impl Service {
                 complete = false;
             }
         }
+        self.gpu04.stress.stop_all()?;
         Ok(complete)
     }
 
@@ -561,6 +564,7 @@ impl Service {
         if self.paused() {
             return Ok(());
         }
+        self.check_stress_bindings();
         if self.last_discovery.elapsed() >= std::time::Duration::from_secs(2) {
             self.last_discovery = std::time::Instant::now();
             self.discover_changes()?;
@@ -716,6 +720,7 @@ impl Service {
     pub(crate) fn new_epoch(&mut self) -> IsgResult<()> {
         let epoch = crate::os::instance_id().map_err(crate::os::os_error)?;
         self.bus.reset_epoch(epoch);
+        self.gpu04.new_epoch(epoch);
         self.psu_frames.clear();
         self.guard_journals.clear();
         self.last_xid.clear();

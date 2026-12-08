@@ -332,14 +332,18 @@ impl Machine {
         Ok(())
     }
     pub fn identity(&self, expected: &DeviceIdentity) -> IsgResult<()> {
-        let d = &self.devices[self.active(&expected.bdf)?];
+        self.identity_index(expected).map(|_| ())
+    }
+    pub(crate) fn identity_index(&self, expected: &DeviceIdentity) -> IsgResult<usize> {
+        let i = self.active(&expected.bdf)?;
+        let d = &self.devices[i];
         if d.identity.uuid != expected.uuid || d.identity.generation != expected.generation {
             return Err(IsgError::new(
                 ErrorKind::Conflict,
                 "GPU identity or handle epoch changed",
             ));
         }
-        Ok(())
+        Ok(i)
     }
     fn counter_key(&self, i: usize, f: &Field, op: &str) -> String {
         format!(
@@ -609,6 +613,23 @@ impl Machine {
         if let Err(e) = &outcome {
             log.status = e.message.clone()
         }
+        // An attempted scalar setter can time out before completion. Readers
+        // refresh on dispatch, and put() advances the revision again if a late
+        // acknowledgement actually commits the setting.
+        if write
+            && log.called
+            && !log.accepted
+            && matches!(
+                f,
+                Field::LockedClocks
+                    | Field::ClockOffset {
+                        domain: ClockDomain::Graphics,
+                        pstate: 0 | LEGACY
+                    }
+            )
+        {
+            self.devices[i].bump_vf_revision();
+        }
         if write && matches!(f, Field::ClockOffset { .. }) {
             let d = &mut self.devices[i];
             if matches!(&outcome,Err(e) if e.kind==ErrorKind::Permission) && !d.denied.contains(f) {
@@ -661,9 +682,27 @@ impl Machine {
             &self.symbols,
             bus,
             self.now_ns,
+            false,
         );
         values.extend(self.psu.reads(d, bus, self.now_ns));
         Ok(values)
+    }
+    pub fn observe_gpu(&mut self, id: &DeviceIdentity, bus: u64) -> IsgResult<Vec<Reading>> {
+        let index = self.identity_index(id)?;
+        if self.sleeping {
+            return Err(IsgError::new(
+                ErrorKind::Unavailable,
+                "virtual GPU is asleep",
+            ));
+        }
+        let device = &self.devices[index];
+        let sources = self.sensors.get_mut(&device.label).ok_or_else(|| {
+            IsgError::new(ErrorKind::Unavailable, "virtual GPU sensors unavailable")
+        })?;
+        ensure_pcie_sources(sources);
+        let mut readings = gpu_readings(sources, device, &self.symbols, bus, self.now_ns, true);
+        isg_nvml_hal::pcie_observations(&mut readings);
+        Ok(readings)
     }
     pub fn psu(&mut self, bdf: &PciBdf, connector: Option<&str>) -> IsgResult<Option<PsuFrame>> {
         let i = self.active(bdf)?;
@@ -980,6 +1019,7 @@ impl Machine {
         let d = &mut self.devices[i];
         d.online = true;
         d.identity.generation += 1;
+        d.bump_vf_revision();
         d.verified.clear();
         d.denied.clear();
         d.unsupported_writes.clear();

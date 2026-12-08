@@ -46,7 +46,11 @@ fn field_cell(path: &str, value: &Value) -> String {
     }
 }
 
-fn table(out: &mut impl Write, headers: &[&str], rows: &[Vec<String>]) -> io::Result<()> {
+pub(crate) fn table(
+    out: &mut impl Write,
+    headers: &[&str],
+    rows: &[Vec<String>],
+) -> io::Result<()> {
     let mut widths: Vec<_> = headers.iter().map(|s| s.chars().count()).collect();
     for row in rows {
         for (width, value) in widths.iter_mut().zip(row) {

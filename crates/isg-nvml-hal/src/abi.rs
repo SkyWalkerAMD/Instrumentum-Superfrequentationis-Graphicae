@@ -502,7 +502,8 @@ impl Api<'_> {
         }
         Ok(f.speed)
     }
-    pub fn temperature(&self, d: Device, sensor: u32) -> IsgResult<i32> {
+    pub fn temperature(&self, d: Device) -> IsgResult<i32> {
+        let sensor = 0;
         if self.has("nvmlDeviceGetTemperatureV") {
             let mut t = Temperature {
                 version: version::<Temperature>(1),
@@ -514,15 +515,21 @@ impl Api<'_> {
                 return Err(bad("temperature context changed"));
             }
             Ok(t.degrees)
-        } else if sensor == 0 {
+        } else {
             self.indexed(d, "nvmlDeviceGetTemperature", 0)?
                 .try_into()
                 .map_err(|_| bad("invalid GPU temperature"))
-        } else {
-            Err(IsgError::unsupported(
-                "versioned thermal sensor unavailable",
-            ))
         }
+    }
+    pub fn total_ecc_errors(&self, d: Device, kind: u32, lifetime: u32) -> IsgResult<f64> {
+        let mut count = 0_u64;
+        call!(self, "nvmlDeviceGetTotalEccErrors", Device => d, u32 => kind, u32 => lifetime, *mut u64 => &mut count)?;
+        if count > (1_u64 << 53) {
+            return Err(bad(
+                "ECC count exceeds the exact integer range of a telemetry reading",
+            ));
+        }
+        Ok(count as f64)
     }
     pub fn memory(&self, d: Device) -> IsgResult<(u64, u64, Option<u64>)> {
         if self.has("nvmlDeviceGetMemoryInfo_v2") {

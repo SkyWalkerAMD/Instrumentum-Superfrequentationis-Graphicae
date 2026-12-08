@@ -4,6 +4,22 @@
 
 ## 首次枚举与基线
 
+### v0.4 独立计算的现场记录
+
+从当前机器的 `isgctl --json telemetry gpu` 选择一块实体 GPU，记录其 BDF、厂商、实例代次、可用 UUID 和传感器状态。将完整 BDF 赋给 `bdf`，以有启动权限的账户执行以下命令。每次申请的工作量是待比较的 32 位结果数量。较大的运行编号需用支持整数精度的解析器保存。
+
+```sh
+isgctl --json telemetry gpu --device "$bdf" > gpu-before.json
+isgctl --json stress start --device "$bdf" --workload vram \
+    --expected-min-work 65539 --timeout-ms 30000 --seed 17 > job.json
+run=$(python3 -c 'import json; print(json.load(open("job.json"))["run_id"])')
+isgctl --json stress status --device "$bdf" --run-id "$run"
+```
+
+重复查询到 `termination_reason` 有值。实体通过记录须同时具备所选绑定、`simulated=false`、硬件 Vulkan 后端、`completed`、零数据错误，以及达到请求下限的已比对工作量。将负载改为 `interconnect` 可独立验收往返传输。显存时间戳计量及主机往返计量分别记录 GiB/s 和 GB/s，原始字节数和时间构成复算依据。取消运行使用 `isgctl --json stress cancel --device "$bdf" --run-id "$run"`，保存终止原因及部分工作量。[工作进程与设备匹配](V04-COMPUTE-WORKER.md) · [CLI](V04-CLI.md)
+
+### 已发布版本的设备与权限基线
+
 在 GPU 驱动已经工作的 Linux 主机安装 ISG 软件包，按下列顺序记录系统与设备。普通用户即可读取服务信息。
 
 ```sh

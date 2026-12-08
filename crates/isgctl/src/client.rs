@@ -29,6 +29,24 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn result_exceeds_frame_limit(&self) -> bool {
+        matches!(self, Self::Remote(e) if e.code == -32603
+            && e.message == "result exceeds frame limit; select a device")
+    }
+
+    pub(crate) fn gpu_observations_exceed_frame_limit(&self) -> bool {
+        let Self::Remote(e) = self else { return false };
+        let kind = e
+            .data
+            .as_ref()
+            .and_then(|data| data.get("kind"))
+            .and_then(Value::as_str);
+        self.result_exceeds_frame_limit() || (e.code == -32603 && (
+            kind == Some("gpu_observations_frame_limit")
+            || e.message == "GPU response exceeds frame limit. Use gpu.inventory and query gpu.observations by device."
+        ))
+    }
+
     fn after_send(mut self, call: &Call) -> Self {
         let transaction = call
             .request

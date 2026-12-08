@@ -1,5 +1,8 @@
 pub mod dashboard;
 pub mod fan_curve;
+mod gpu_observations;
+pub mod gpu_stress;
+mod gpu_stress_run;
 pub mod plugins;
 pub mod profiles;
 pub mod replay;

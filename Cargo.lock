@@ -155,6 +155,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1265,8 +1274,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
+name = "isg-amdgpu"
+version = "0.4.0"
+dependencies = [
+ "isg-protocol",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "isg-compute-worker"
+version = "0.4.0"
+dependencies = [
+ "ash",
+ "isg-protocol",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "isg-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "isg-protocol",
  "libc",
@@ -1279,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "isg-fan-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "isg-protocol",
  "serde",
@@ -1289,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "isg-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "eframe",
@@ -1309,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "isg-nvml-hal"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "isg-nvml-loader",
  "isg-protocol",
@@ -1322,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "isg-nvml-loader"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "isg-protocol",
  "libloading",
@@ -1331,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "isg-plugin-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "isg-protocol",
  "nix",
@@ -1343,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "isg-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1353,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "isg-safeguard-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "isg-protocol",
  "serde",
@@ -1363,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "isg-scanner-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "isg-protocol",
  "serde",
@@ -1372,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "isg-sim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "isg-fan-engine",
@@ -1390,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "isg-telemetry-bus"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "isg-plugin-sdk",
  "isg-protocol",
@@ -1403,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "isg-vf-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "isg-protocol",
  "serde",
@@ -1413,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "isgctl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1430,10 +1458,11 @@ dependencies = [
 
 [[package]]
 name = "isgd"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "futures-util",
+ "isg-amdgpu",
  "isg-config",
  "isg-fan-engine",
  "isg-nvml-hal",

@@ -24,12 +24,21 @@ pub struct Cli {
     /// Emit the result as JSON. Watch emits one telemetry frame per line.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Require the simulator for GPU telemetry, stress commands or acceptance.
+    #[arg(long, global = true)]
+    pub sim: bool,
     #[command(subcommand)]
     pub command: Action,
 }
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Read observations from GPU telemetry providers.
+    #[command(subcommand)]
+    Telemetry(crate::args_v04::Telemetry),
+    /// Start, inspect or cancel an independent GPU stress run.
+    #[command(subcommand)]
+    Stress(crate::args_v04::Command),
     /// Verify a connected GPU and produce a sanitized, reversible acceptance report.
     Accept(crate::v03::AcceptArgs),
     /// Start, observe or cancel a scan, or try its validated curve.
@@ -358,6 +367,7 @@ pub struct Call {
 }
 
 pub enum Task {
+    V04(crate::args_v04::Command),
     Rpc(Call),
     Local(LocalResult),
     Completions(CompletionShell),
@@ -388,9 +398,16 @@ impl Call {
 }
 
 impl Action {
-    pub fn prepare(self) -> Result<Task, String> {
+    pub fn prepare(self, require_sim: bool) -> Result<Task, String> {
         match self {
-            Self::Accept(options) => Ok(Task::Accept(options.into())),
+            Self::Telemetry(crate::args_v04::Telemetry::Gpu { device }) => {
+                Ok(Task::V04(crate::args_v04::Command::Observations { device }))
+            }
+            Self::Stress(command) => Ok(Task::V04(command)),
+            Self::Accept(options) => options.options(require_sim).map(Task::Accept),
+            _ if require_sim => {
+                Err("--sim is supported for telemetry gpu, stress and accept".into())
+            }
             Self::Scan(scan) => scan.prepare(),
             Self::Plugin(plugin) => plugin.prepare(),
             Self::Record(record) => record.prepare(),

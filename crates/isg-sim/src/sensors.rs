@@ -252,16 +252,20 @@ pub fn gpu_readings(
     names: &BTreeSet<String>,
     bus: u64,
     now: u64,
+    include_pcie: bool,
 ) -> Vec<Reading> {
     sources
         .iter_mut()
+        .filter(|s| include_pcie || s.channel != "pcie")
         .map(|s| {
             let supported = (s.symbol.is_empty() || names.contains(&s.symbol))
                 && (s.metric != "expected_rpm" || d.expected_rpm);
             if supported {
                 s.first_read(now)
             }
-            let provider = if s.metric == "voltage" {
+            let provider = if s.channel == "pcie" {
+                "sim.pcie"
+            } else if s.metric == "voltage" {
                 "sim.scanner"
             } else if s.metric == "mechanical_rpm" {
                 "sim.tachometer"
@@ -277,6 +281,17 @@ pub fn gpu_readings(
             )
         })
         .collect()
+}
+
+pub fn ensure_pcie_sources(sources: &mut Vec<Source>) {
+    for metric in ["transmit", "receive"] {
+        if !sources
+            .iter()
+            .any(|s| s.channel == "pcie" && s.metric == metric)
+        {
+            sources.push(Source::new("pcie", metric, "B/s", "", None));
+        }
+    }
 }
 
 fn voltage_input(sources: &mut Vec<Source>, initial_mv: u32) -> &mut Source {
@@ -384,7 +399,13 @@ pub fn capture_gpu(sources: &mut Vec<Source>, key: &str, value: f64, now: u64) -
     if !value.is_finite() {
         return Err(IsgError::invalid("nonfinite sample"));
     }
+    if matches!(key, "pcie.transmit" | "pcie.receive") {
+        ensure_pcie_sources(sources);
+    }
     if let Some(s) = sources.iter_mut().find(|s| s.matches(key)) {
+        if s.channel == "pcie" && value < 0.0 {
+            return Err(IsgError::invalid("PCIe byte rate cannot be negative"));
+        }
         s.scripted = true;
         s.capture(Some(value), now);
         return Ok(());

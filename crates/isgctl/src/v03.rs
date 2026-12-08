@@ -17,14 +17,11 @@ pub enum Mode {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("accept_mode").required(true).args(["mode", "sim", "hardware"])))]
+#[command(group(ArgGroup::new("accept_mode").args(["mode", "sim", "hardware"])))]
 pub struct AcceptArgs {
     /// Required daemon mode, checked on the live connection before any write.
     #[arg(long, value_enum)]
     mode: Option<Mode>,
-    /// Run against the simulator, selecting the bundled primary fixture by default.
-    #[arg(long)]
-    sim: bool,
     /// Run against hardware. Multiple physical GPUs require explicit selection.
     #[arg(long)]
     hardware: bool,
@@ -36,19 +33,19 @@ pub struct AcceptArgs {
     reversible_trial_secs: u32,
 }
 
-impl From<AcceptArgs> for Options {
-    fn from(args: AcceptArgs) -> Self {
-        let mode = match args.mode {
-            Some(Mode::Sim) => AcceptanceMode::Sim,
-            Some(Mode::Hardware) => AcceptanceMode::Hardware,
-            None if args.sim => AcceptanceMode::Sim,
-            None => AcceptanceMode::Hardware,
+impl AcceptArgs {
+    pub fn options(self, sim: bool) -> Result<Options, String> {
+        // A global flag can precede `accept`, outside the subcommand's local group.
+        let mode = match (self.mode, sim, self.hardware) {
+            (Some(Mode::Sim), false, false) | (None, true, false) => AcceptanceMode::Sim,
+            (Some(Mode::Hardware), false, false) | (None, false, true) => AcceptanceMode::Hardware,
+            _ => return Err("accept requires exactly one of --sim, --hardware or --mode".into()),
         };
-        Self {
+        Ok(Options {
             mode,
-            device: args.device,
-            seconds: args.reversible_trial_secs,
-        }
+            device: self.device,
+            seconds: self.reversible_trial_secs,
+        })
     }
 }
 

@@ -13,9 +13,9 @@ use isg_gui::{
     client::Client,
     state::Store,
     views::{
-        dashboard::Dashboard, fan_curve::FanEditor, plugins::Plugins, profiles::Profiles,
-        replay::Replay, safeguard::Safeguard, scanner::ScannerView, sim_panel::SimPanel,
-        vf_curve::VfEditor,
+        dashboard::Dashboard, fan_curve::FanEditor, gpu_stress::GpuPanel, plugins::Plugins,
+        profiles::Profiles, replay::Replay, safeguard::Safeguard, scanner::ScannerView,
+        sim_panel::SimPanel, vf_curve::VfEditor,
     },
     widgets,
 };
@@ -31,6 +31,7 @@ use std::{
 enum View {
     #[default]
     Dashboard,
+    Gpu,
     Vf,
     Scanner,
     Fans,
@@ -45,6 +46,7 @@ impl View {
     fn destinations(sim_mode: bool, offline_replay: bool) -> impl Iterator<Item = Self> {
         [
             Self::Dashboard,
+            Self::Gpu,
             Self::Vf,
             Self::Scanner,
             Self::Fans,
@@ -61,6 +63,7 @@ impl View {
     fn label(self) -> &'static str {
         match self {
             Self::Dashboard => "Dashboard",
+            Self::Gpu => "GPU stress",
             Self::Vf => "V/F curve",
             Self::Scanner => "OC Scanner",
             Self::Fans => "Fan curves",
@@ -93,6 +96,7 @@ pub(crate) struct Desktop {
     view: View,
     displayed_epoch: Option<u64>,
     dashboard: Dashboard,
+    gpu: GpuPanel,
     vf: VfEditor,
     scanner: ScannerView,
     fans: FanEditor,
@@ -134,6 +138,7 @@ impl Desktop {
             },
             displayed_epoch: None,
             dashboard: Dashboard::default(),
+            gpu: GpuPanel::default(),
             vf: VfEditor::default(),
             scanner: ScannerView::default(),
             fans: FanEditor::default(),
@@ -174,9 +179,26 @@ impl Desktop {
                 )
                 .show_separator_line(true)
                 .show(ctx, |ui| {
-                    widgets::status_bar(ui, &mut self.store);
-                    if self.view != View::Dashboard {
-                        self.confirm_button(ui);
+                    if self.view == View::Gpu {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(if self.store.connected {
+                                "Connected"
+                            } else {
+                                "Offline"
+                            });
+                            if self.store.connected {
+                                ui.label(if self.store.can_write() {
+                                    "Administrator"
+                                } else {
+                                    "Read-only session"
+                                });
+                            }
+                        });
+                    } else {
+                        widgets::status_bar(ui, &mut self.store);
+                        if self.view != View::Dashboard {
+                            self.confirm_button(ui);
+                        }
                     }
                 });
         }
@@ -200,13 +222,15 @@ impl Desktop {
                         ui.weak("Check that isgd is running and that your account can open this socket. The desktop retries automatically.");
                     });
                     ui.add_space(4.0);
-                } else if live_view && !self.store.notice.is_empty() {
+                } else if live_view && self.view != View::Gpu && !self.store.notice.is_empty() {
                     ui.colored_label(p.warning, &self.store.notice);
                 }
                 // An input field or drag from the previous GPU must not carry into the new view.
-                let epoch = if live_view { self.store.selection_epoch() } else { 0 };
+                let epoch = if self.view == View::Gpu { self.store.connection_epoch() }
+                    else if live_view { self.store.selection_epoch() } else { 0 };
                 ui.push_id((self.view.label(), epoch), |ui| match self.view {
                     View::Dashboard => self.dashboard.show(ui, &mut self.store),
+                    View::Gpu => self.gpu.show(ui, &mut self.store),
                     View::Vf => self.vf.show(ui, &mut self.store),
                     View::Scanner => {
                         if self.scanner.show(ui, &mut self.store, &mut self.vf) {
@@ -230,6 +254,9 @@ impl Desktop {
             self.shortcuts(ctx, actions);
         }
         self.displayed_epoch = Some(self.store.selection_epoch());
+        if self.view != View::Gpu {
+            self.gpu.hidden();
+        }
         if let Some(smoke) = &mut self.smoke {
             smoke.frame(ctx, &self.store);
         }
@@ -423,6 +450,18 @@ fn nav_symbol(painter: &Painter, view: View, center: Pos2, color: Color32) {
             (5., -1.),
             (8., -1.),
         ]),
+        View::Gpu => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(12., 10.)),
+                1,
+                pen,
+                StrokeKind::Middle,
+            );
+            for x in [-4., 0., 4.] {
+                line(&[(x, -7.), (x, -5.)]);
+                line(&[(x, 5.), (x, 7.)]);
+            }
+        }
         View::Vf => {
             line(&[(-7., 6.), (-3., 2.), (0., 3.), (4., -4.), (8., -4.)]);
             painter.circle_filled(point(4., -4.), 2.0, color);
@@ -513,6 +552,19 @@ fn editing_or_menu(ctx: &Context) -> bool {
 }
 
 fn take_shortcuts(ctx: &Context, view: View) -> Vec<Shortcut> {
+    if view == View::Gpu {
+        // egui also interprets Enter as activating the focused button. A legacy
+        // shortcut or held activation key must never submit a standalone stress command.
+        ctx.input_mut(|input| {
+            input.events.retain(|event| !matches!(event,
+            Event::Key { key, modifiers, repeat, .. }
+                if (modifiers.any() && matches!(key, Key::Enter | Key::Space))
+                    || (modifiers.matches_exact(Modifiers::CTRL) && matches!(key, Key::R | Key::F))
+                    || (*repeat && matches!(key, Key::Enter | Key::Space))
+        ))
+        });
+        return Vec::new();
+    }
     if view == View::Replay || editing_or_menu(ctx) {
         return Vec::new();
     }
@@ -724,6 +776,24 @@ mod tests {
         assert_eq!(text, "l");
     }
 
+    #[test]
+    fn standalone_stress_does_not_route_legacy_shortcuts_or_modified_activation() {
+        let ctx = Context::default();
+        let raw = RawInput {
+            events: vec![
+                press(Key::Enter, Modifiers::CTRL),
+                press(Key::R, Modifiers::CTRL),
+                press(Key::F, Modifiers::CTRL),
+                press(Key::Space, Modifiers::ALT),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            assert!(take_shortcuts(ctx, View::Gpu).is_empty());
+            assert!(!ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)));
+        });
+    }
+
     fn window(ctx: &Context, desktop: &mut Desktop, events: Vec<Event>) -> egui::FullOutput {
         ctx.run(
             RawInput {
@@ -759,6 +829,7 @@ mod tests {
         let mut desktop = Desktop::new(&ctx, options, theme::window_icon().into(), None);
         let mut output = window(&ctx, &mut desktop, vec![]);
         for (view, marker) in [
+            (View::Gpu, "GPU telemetry and stress"),
             (
                 View::Scanner,
                 "Connect to the daemon and select a GPU to view scan status.",

@@ -2,9 +2,10 @@
 use crate::device::{Gpu, LEGACY};
 use crate::machine::Machine;
 use crate::sensors::{capture_gpu, scan_inputs, select_voltage, update_scan_inputs};
+use isg_nvml_hal::{apply_vf_offsets, verify_vf_curve};
 use isg_protocol::{
     ClockDomain, DeviceIdentity, ErrorKind, Field, IsgError, IsgResult, ScanLimits, Setting,
-    VfCurve, VfLock, VfPoint,
+    VfAdjustment, VfCurve, VfDomain, VfLock, VfPoint, VfTable,
 };
 use isg_scanner_engine::{LoadOutcome, ScanBackend, ScanBaseline, ScanObservation};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -247,28 +248,11 @@ impl ScanDevice {
     }
 
     fn curve(&self, second_gpu: bool) -> VfCurve {
-        VfCurve {
-            points: self
-                .offsets_mhz
-                .iter()
-                .enumerate()
-                .map(|(i, &offset)| VfPoint {
-                    mv: f64::from(voltage(i)),
-                    base_mhz: f64::from(base_clock(i, second_gpu)),
-                    offset_mhz: f64::from(offset),
-                })
-                .collect(),
-            lock: self.lock.clone(),
-        }
+        modeled_curve(second_gpu, &self.offsets_mhz, self.lock.clone())
     }
 
-    fn install(&mut self, curve: &VfCurve, second_gpu: bool, stress: bool) -> IsgResult<()> {
+    fn install_table(&mut self, curve: &VfCurve, second_gpu: bool) -> IsgResult<()> {
         validate_lock(&curve.lock)?;
-        if stress && curve.lock != VfLock::None {
-            return Err(IsgError::invalid(
-                "whole-curve stress requires an unlocked table",
-            ));
-        }
         if curve.points.len() != NODES
             || curve.points.iter().enumerate().any(|(i, row)| {
                 row.mv != f64::from(voltage(i))
@@ -287,6 +271,16 @@ impl ScanDevice {
             .map(|row| row.offset_mhz as i32)
             .collect();
         self.lock = curve.lock.clone();
+        Ok(())
+    }
+
+    fn install(&mut self, curve: &VfCurve, second_gpu: bool, stress: bool) -> IsgResult<()> {
+        if stress && curve.lock != VfLock::None {
+            return Err(IsgError::invalid(
+                "whole-curve stress requires an unlocked table",
+            ));
+        }
+        self.install_table(curve, second_gpu)?;
         self.selected = if let VfLock::Node { index } = self.lock {
             index as u8
         } else {
@@ -295,6 +289,51 @@ impl ScanDevice {
         self.whole_curve = stress;
         self.pending_xid = false;
         Ok(())
+    }
+
+    fn request_offset(&mut self, index: usize, mhz: i32) -> IsgResult<i32> {
+        let slot = self
+            .offsets_mhz
+            .get_mut(index)
+            .ok_or_else(|| IsgError::invalid("unknown V/F node"))?;
+        let q = self.model.quantum_mhz as i32;
+        let bin = mhz
+            .div_euclid(q)
+            .checked_mul(q)
+            .ok_or_else(|| IsgError::invalid("frequency bin overflow"))?;
+        if !self.model.stuck_readback {
+            if !(-MAX_OFFSET..=MAX_OFFSET).contains(&bin) {
+                return Err(IsgError::invalid(
+                    "offset outside the synthetic clock range",
+                ));
+            }
+            *slot = bin;
+        }
+        self.selected = index as u8;
+        self.lock = VfLock::Node { index };
+        self.whole_curve = false;
+        self.last_requested_mhz = Some(mhz);
+        self.offset_requests = self.offset_requests.saturating_add(1);
+        Ok(*slot)
+    }
+
+    fn restore(&mut self, curve: &VfCurve, second_gpu: bool) -> IsgResult<usize> {
+        let fault = self.restore_fault();
+        self.restore_writes = self.restore_writes.saturating_add(1);
+        if fault == Some(RestoreFault::Reject) {
+            return Err(IsgError::new(
+                ErrorKind::Permission,
+                "synthetic curve restore rejected",
+            ));
+        }
+        // The scan restores its own table and lock, preserving any concurrent power setting.
+        self.install(curve, second_gpu, false)?;
+        self.last_requested_mhz = None;
+        self.pending_restore_readback = true;
+        if fault == Some(RestoreFault::Mismatch) {
+            self.offsets_mhz[0] ^= 1;
+        }
+        Ok(usize::from(self.selected))
     }
 
     fn restore_fault(&self) -> Option<RestoreFault> {
@@ -323,6 +362,21 @@ fn base_clock(index: usize, second_gpu: bool) -> i32 {
     1200 + 7 * i - i * i / 90 + if second_gpu { 150 } else { 0 }
 }
 
+fn modeled_curve(second_gpu: bool, offsets: &[i32], lock: VfLock) -> VfCurve {
+    VfCurve {
+        points: offsets
+            .iter()
+            .enumerate()
+            .map(|(i, &offset)| VfPoint {
+                mv: f64::from(voltage(i)),
+                base_mhz: f64::from(base_clock(i, second_gpu)),
+                offset_mhz: f64::from(offset),
+            })
+            .collect(),
+        lock,
+    }
+}
+
 impl Gpu {
     pub(crate) fn scan_snapshot(&self) -> std::borrow::Cow<'_, ScanDevice> {
         self.scanner.as_ref().map_or_else(
@@ -331,11 +385,33 @@ impl Gpu {
         )
     }
 
+    fn current_vf_curve(&self) -> IsgResult<VfCurve> {
+        let scan = self.scan_snapshot();
+        if scan.offsets_mhz.len() != NODES {
+            return Err(IsgError::new(
+                ErrorKind::Readback,
+                "graphics V/F readback has an incomplete hardware table",
+            ));
+        }
+        let curve = scan.curve(self.b());
+        isg_nvml_hal::validate_vf_observation(&curve)?;
+        Ok(curve)
+    }
+
     fn scan_device(&mut self) -> &mut ScanDevice {
         if self.scanner.is_none() {
             self.scanner = Some(ScanDevice::new(self));
         }
         self.scanner.as_mut().unwrap()
+    }
+
+    // A dispatched setter invalidates all clients even if equipment keeps the old value.
+    fn edit_vf<T>(&mut self, edit: impl FnOnce(&mut ScanDevice) -> IsgResult<T>) -> IsgResult<T> {
+        let result = edit(self.scan_device());
+        if !matches!(&result, Err(error) if error.kind == ErrorKind::Invalid) {
+            self.bump_vf_revision();
+        }
+        result
     }
 
     pub(crate) fn scan_configure(&mut self, model: &ScanModel) -> IsgResult<()> {
@@ -353,18 +429,19 @@ impl Gpu {
                 "expected 256 valid baseline offsets in MHz",
             ));
         }
-        let state = self.scan_device();
-        state.offsets_mhz.copy_from_slice(offsets);
-        state.lock = lock.clone();
-        state.selected = if let VfLock::Node { index } = lock {
-            *index as u8
-        } else {
-            0
-        };
-        state.last_requested_mhz = None;
-        state.pending_restore_readback = false;
-        state.whole_curve = false;
-        Ok(voltage(usize::from(state.selected)))
+        self.edit_vf(|state| {
+            offsets.clone_into(&mut state.offsets_mhz);
+            state.lock = lock.clone();
+            state.selected = if let VfLock::Node { index } = lock {
+                *index as u8
+            } else {
+                0
+            };
+            state.last_requested_mhz = None;
+            state.pending_restore_readback = false;
+            state.whole_curve = false;
+            Ok(voltage(usize::from(state.selected)))
+        })
     }
 
     pub(crate) fn track_graphics_setting(&mut self, setting: &Setting) {
@@ -382,8 +459,9 @@ impl Gpu {
                         mhz: r.max_mhz as i32,
                     });
             }
-            _ => {}
+            _ => return,
         }
+        self.bump_vf_revision();
     }
 
     pub(crate) fn scan_xid(&mut self) {
@@ -407,6 +485,71 @@ pub(crate) enum ScanOp {
 }
 
 impl Machine {
+    fn vf_index(&self, id: &DeviceIdentity, domain: VfDomain) -> IsgResult<usize> {
+        let index = self.identity_index(id)?;
+        if self.sleeping {
+            return Err(IsgError::new(
+                ErrorKind::Unavailable,
+                "virtual GPU is asleep",
+            ));
+        }
+        if domain != VfDomain::Graphics {
+            return Err(IsgError::unsupported(format!(
+                "no {domain:?} V/F table on this simulated GPU"
+            )));
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn vf_revision(&self, id: &DeviceIdentity, domain: VfDomain) -> IsgResult<u64> {
+        let i = self.vf_index(id, domain)?;
+        Ok(self.devices[i].vf_revision)
+    }
+
+    pub(crate) fn vf_snapshot(
+        &self,
+        id: &DeviceIdentity,
+        domain: VfDomain,
+        table: VfTable,
+    ) -> IsgResult<VfCurve> {
+        let i = self.vf_index(id, domain)?;
+        let gpu = &self.devices[i];
+        match table {
+            VfTable::Current => gpu.current_vf_curve(),
+            VfTable::Base => Ok(modeled_curve(gpu.b(), &[0; NODES], VfLock::None)),
+        }
+    }
+
+    pub(crate) fn vf_write_verified(
+        &mut self,
+        id: &DeviceIdentity,
+        domain: VfDomain,
+        points: &[VfAdjustment],
+    ) -> IsgResult<VfCurve> {
+        let i = self.vf_index(id, domain)?;
+        if points.len() > NODES {
+            return Err(IsgError::invalid("expected at most 256 V/F offset updates"));
+        }
+        let gpu = &mut self.devices[i];
+        let before = gpu.current_vf_curve()?;
+        let offsets: Vec<_> = points.iter().map(|p| (p.index, p.offset_mhz)).collect();
+        // The model shares its graphics offset envelope, while native table
+        // entries retain integer MHz independently of scalar quantization.
+        let (min, max, _) = gpu.offset_bounds(ClockDomain::Graphics);
+        let candidate = apply_vf_offsets(&before, &offsets, min, max)?;
+        let second_gpu = gpu.b();
+        gpu.edit_vf(|scan| {
+            if scan.model.stuck_readback {
+                Ok(())
+            } else {
+                scan.install_table(&candidate, second_gpu)
+            }
+        })?;
+        let observed = self.vf_snapshot(id, domain, VfTable::Current)?;
+        verify_vf_curve(&candidate, &observed)?;
+        Ok(observed)
+    }
+
     fn scan_limits(&mut self, i: usize) -> IsgResult<ScanLimits> {
         let d = &self.devices[i];
         if !self.symbols.contains("nvmlDeviceGetTemperatureThreshold") {
@@ -430,14 +573,7 @@ impl Machine {
     }
 
     pub(crate) fn scan(&mut self, id: &DeviceIdentity, op: ScanOp) -> IsgResult<Value> {
-        self.identity(id)?;
-        if self.sleeping {
-            return Err(IsgError::new(
-                ErrorKind::Unavailable,
-                "virtual GPU is asleep",
-            ));
-        }
-        let i = self.active(&id.bdf)?;
+        let i = self.vf_index(id, VfDomain::Graphics)?;
         let second_gpu = self.devices[i].b();
         match op {
             ScanOp::Limits => Ok(json!(self.scan_limits(i)?)),
@@ -473,39 +609,15 @@ impl Machine {
                     upper_lock_index: UPPER
                 }))
             }
-            ScanOp::Zero => {
-                let scan = self.devices[i].scan_device();
+            ScanOp::Zero => self.devices[i].edit_vf(|scan| {
                 scan.offsets_mhz.fill(0);
                 scan.lock = VfLock::None;
                 scan.selected = 0;
                 scan.whole_curve = false;
                 Ok(Value::Null)
-            }
+            }),
             ScanOp::Offset { index, mhz } => {
-                let scan = self.devices[i].scan_device();
-                let slot = scan
-                    .offsets_mhz
-                    .get_mut(index)
-                    .ok_or_else(|| IsgError::invalid("unknown V/F node"))?;
-                let q = scan.model.quantum_mhz as i32;
-                let bin = mhz
-                    .div_euclid(q)
-                    .checked_mul(q)
-                    .ok_or_else(|| IsgError::invalid("frequency bin overflow"))?;
-                if !scan.model.stuck_readback {
-                    if !(-MAX_OFFSET..=MAX_OFFSET).contains(&bin) {
-                        return Err(IsgError::invalid(
-                            "offset outside the synthetic clock range",
-                        ));
-                    }
-                    *slot = bin;
-                }
-                scan.selected = index as u8;
-                scan.lock = VfLock::Node { index };
-                scan.whole_curve = false;
-                scan.last_requested_mhz = Some(mhz);
-                scan.offset_requests = scan.offset_requests.saturating_add(1);
-                let effective = *slot;
+                let effective = self.devices[i].edit_vf(|scan| scan.request_offset(index, mhz))?;
                 select_voltage(
                     self.sensors.get_mut(&self.devices[i].label).unwrap(),
                     voltage(index),
@@ -514,33 +626,14 @@ impl Machine {
                 Ok(json!(effective))
             }
             ScanOp::Curve { curve } => {
-                self.devices[i]
-                    .scan_device()
-                    .install(&curve, second_gpu, true)?;
+                self.devices[i].edit_vf(|scan| scan.install(&curve, second_gpu, true))?;
                 Ok(Value::Null)
             }
             ScanOp::Load { index, budget_ms } => {
                 self.scan_load(i, index, budget_ms).map(|s| json!(s))
             }
             ScanOp::Restore { curve } => {
-                let scan = self.devices[i].scan_device();
-                let fault = scan.restore_fault();
-                scan.restore_writes = scan.restore_writes.saturating_add(1);
-                if fault == Some(RestoreFault::Reject) {
-                    return Err(IsgError::new(
-                        ErrorKind::Permission,
-                        "synthetic curve restore rejected",
-                    ));
-                }
-                // Only the V/F table and its lock belong to this operation. A simultaneous
-                // Safeguard power write has its own owner and persists across restoration.
-                scan.install(&curve, second_gpu, false)?;
-                scan.last_requested_mhz = None;
-                scan.pending_restore_readback = true;
-                if fault == Some(RestoreFault::Mismatch) {
-                    scan.offsets_mhz[0] ^= 1;
-                }
-                let selected = usize::from(scan.selected);
+                let selected = self.devices[i].edit_vf(|scan| scan.restore(&curve, second_gpu))?;
                 update_scan_inputs(
                     self.sensors.get_mut(&self.devices[i].label).unwrap(),
                     self.now_ns,

@@ -1,5 +1,6 @@
 mod accept;
 mod args;
+mod args_v04;
 mod client;
 mod input;
 #[cfg(unix)]
@@ -9,6 +10,7 @@ mod options;
 mod output;
 mod recording;
 mod v03;
+mod v04;
 
 use args::{Action, Cli, CompletionShell, Task};
 use clap::{CommandFactory, Parser};
@@ -60,7 +62,7 @@ async fn main() -> ExitCode {
         }
     };
     let stream = matches!(&cli.command, Action::Watch { .. });
-    let task = match cli.command.prepare() {
+    let task = match cli.command.prepare(cli.sim) {
         Ok(task) => task,
         Err(e) => return failure(Error::Input(e), cli.json, stream, 2),
     };
@@ -70,6 +72,7 @@ async fn main() -> ExitCode {
         .as_deref()
         .unwrap_or_else(|| std::path::Path::new(isg_protocol::DEFAULT_SOCKET));
     let result = match task {
+        Task::V04(command) => v04::run(socket, command, cli.sim, cli.json, &mut out).await,
         Task::Rpc(call) => client::run(socket, &call, cli.json, &mut out).await,
         Task::Accept(options) => accept::run(socket, options, cli.json, &mut out).await,
         Task::Download(options) => recording::download(socket, options, cli.json, &mut out).await,

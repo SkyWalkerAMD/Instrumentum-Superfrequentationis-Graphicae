@@ -1,0 +1,191 @@
+{
+  "requests": {
+    "inventory_eight": {
+      "jsonrpc": "2.0", "id": 12, "method": "gpu.inventory",
+      "params": {"device": null, "require_sim": false}
+    },
+    "observe_physical": {
+      "jsonrpc": "2.0", "id": 1, "method": "gpu.observations",
+      "params": {"device": null, "require_sim": false}
+    },
+    "observe_simulated": {
+      "jsonrpc": "2.0", "id": 2, "method": "gpu.observations",
+      "params": {"device": "0000:7e:00.0", "require_sim": true}
+    },
+    "start": {
+      "jsonrpc": "2.0", "id": 3, "method": "stress.start",
+      "params": {
+        "binding": {"bdf": "0000:7e:00.0", "uuid": "SIM-AMD-7E00", "generation": 9007199254740993, "vendor": "amd"},
+        "workload": "vram", "expected_min_work": 32, "timeout_ms": 2500, "seed": 7, "require_sim": true
+      }
+    },
+    "status": {
+      "jsonrpc": "2.0", "id": 4, "method": "stress.status",
+      "params": {
+        "binding": {"bdf": "0000:7e:00.0", "uuid": "SIM-AMD-7E00", "generation": 9007199254740993, "vendor": "amd"},
+        "run_id": 9007199254740997, "require_sim": true
+      }
+    },
+    "cancel": {
+      "jsonrpc": "2.0", "id": 5, "method": "stress.cancel",
+      "params": {
+        "binding": {"bdf": "0000:7e:00.0", "uuid": "SIM-AMD-7E00", "generation": 9007199254740993, "vendor": "amd"},
+        "run_id": 9007199254740997, "require_sim": true
+      }
+    },
+    "vf_read": {
+      "jsonrpc": "2.0", "id": 6, "method": "vf.read",
+      "params": {
+        "binding": {"bdf": "0000:21:00.0", "uuid": "SIM-NV-2100", "generation": 31, "vendor": "nvidia"},
+        "domain": "graphics", "table": "current", "require_sim": true
+      }
+    },
+    "vf_write": {
+      "jsonrpc": "2.0", "id": 7, "method": "vf.write",
+      "params": {
+        "binding": {"bdf": "0000:21:00.0", "uuid": "SIM-NV-2100", "generation": 31, "vendor": "nvidia"},
+        "domain": "graphics", "points": [{"index": 0, "offset_mhz": -15}], "require_sim": true
+      }
+    },
+    "amd_read": {
+      "jsonrpc": "2.0", "id": 8, "method": "amd.tuning.read",
+      "params": {
+        "binding": {"bdf": "0000:7e:00.0", "uuid": "SIM-AMD-7E00", "generation": 9007199254740993, "vendor": "amd"},
+        "require_sim": true
+      }
+    },
+    "amd_write": {
+      "jsonrpc": "2.0", "id": 9, "method": "amd.tuning.write",
+      "params": {
+        "binding": {"bdf": "0000:7e:00.0", "uuid": "SIM-AMD-7E00", "generation": 9007199254740993, "vendor": "amd"},
+        "require_sim": true,
+        "tuning": {
+          "core_min_mhz": 500, "core_max_mhz": 2000, "voltage_offset_mv": -25,
+          "fan_curve": [
+            {"temperature_c": 30, "duty_percent": 0}, {"temperature_c": 45, "duty_percent": 20},
+            {"temperature_c": 60, "duty_percent": 40}, {"temperature_c": 75, "duty_percent": 65},
+            {"temperature_c": 90, "duty_percent": 100}
+          ]
+        }
+      }
+    }
+  },
+  "responses": {
+    "inventory_eight": {
+      "jsonrpc": "2.0", "id": 12,
+      "result": {"simulated": false, "devices": [
+        {"binding": {"bdf": "0000:03:00.0", "uuid": "GPU-fixture-03", "generation": 11, "vendor": "nvidia"}, "provider": "nvml", "readings": []},
+        {"binding": {"bdf": "0000:06:00.0", "uuid": null, "generation": 23, "vendor": "amd"}, "provider": "amdgpu-sysfs", "readings": []},
+        {"binding": {"bdf": "0000:09:00.0", "uuid": "GPU-fixture-09", "generation": 24, "vendor": "nvidia"}, "provider": "nvml", "readings": []},
+        {"binding": {"bdf": "0000:0c:00.0", "uuid": null, "generation": 25, "vendor": "amd"}, "provider": "amdgpu-sysfs", "readings": []},
+        {"binding": {"bdf": "0000:0f:00.0", "uuid": "GPU-fixture-0f", "generation": 26, "vendor": "nvidia"}, "provider": "nvml", "readings": []},
+        {"binding": {"bdf": "0000:12:00.0", "uuid": null, "generation": 27, "vendor": "amd"}, "provider": "amdgpu-sysfs", "readings": []},
+        {"binding": {"bdf": "0000:15:00.0", "uuid": "GPU-fixture-15", "generation": 28, "vendor": "nvidia"}, "provider": "nvml", "readings": []},
+        {"binding": {"bdf": "0000:18:00.0", "uuid": null, "generation": 29, "vendor": "amd"}, "provider": "amdgpu-sysfs", "readings": []}
+      ]}
+    },
+    "observe_physical": {
+      "jsonrpc": "2.0", "id": 1,
+      "result": {"simulated": false, "devices": [
+        {
+          "binding": {"bdf": "0000:03:00.0", "uuid": "GPU-fixture-03", "generation": 11, "vendor": "nvidia"},
+          "provider": "nvml",
+          "readings": [
+            {
+              "key": {"provider": "nvml", "device_id": "GPU-fixture-03", "channel_id": "gpu", "metric": "utilization", "unit": "%"},
+              "bus_epoch": 5, "provider_epoch": "11", "sample_seq": 2, "value": 0.0,
+              "collected_at_mono_ns": 4000000, "time_basis": "direct_read", "status": "ok", "ttl_ns": 200000000
+            },
+            {
+              "key": {"provider": "nvml", "device_id": "GPU-fixture-03", "channel_id": "gpu", "metric": "gpu_temperature", "unit": "C"},
+              "bus_epoch": 5, "provider_epoch": "11", "sample_seq": null, "value": null,
+              "collected_at_mono_ns": null, "time_basis": "direct_read", "status": "unavailable", "ttl_ns": 200000000
+            }
+          ]
+        },
+        {
+          "binding": {"bdf": "0000:06:00.0", "uuid": null, "generation": 23, "vendor": "amd"},
+          "provider": "amdgpu-sysfs",
+          "readings": [{
+            "key": {"provider": "amdgpu-sysfs", "device_id": "0000:06:00.0", "channel_id": "mem_info_vram_used", "metric": "vram_used", "unit": "bytes"},
+            "bus_epoch": 5, "provider_epoch": "23", "sample_seq": 1, "value": 65536.0,
+            "collected_at_mono_ns": 4200000, "time_basis": "direct_read", "status": "ok", "ttl_ns": 1000000000
+          }]
+        }
+      ]}
+    },
+    "observe_simulated": {
+      "jsonrpc": "2.0", "id": 2,
+      "result": {"simulated": true, "devices": [{
+        "binding": {"bdf": "0000:7e:00.0", "uuid": "SIM-AMD-7E00", "generation": 9007199254740993, "vendor": "amd"},
+        "provider": "sim-amdgpu",
+        "readings": [{
+          "key": {"provider": "sim-amdgpu", "device_id": "0000:7e:00.0", "channel_id": "edge", "metric": "gpu_temperature", "unit": "C"},
+          "bus_epoch": 8, "provider_epoch": "9007199254740993", "sample_seq": 1, "value": 38.0,
+          "collected_at_mono_ns": 5000000, "time_basis": "direct_read", "status": "ok", "ttl_ns": 1000000000
+        }]
+      }]}
+    },
+    "started": {
+      "jsonrpc": "2.0", "id": 3,
+      "result": {
+        "run_id": 9007199254740997,
+        "binding": {"bdf": "0000:7e:00.0", "uuid": "SIM-AMD-7E00", "generation": 9007199254740993, "vendor": "amd"},
+        "simulated": true, "workload": "vram", "expected_min_work": 32, "completed_work": 0, "data_errors": 0,
+        "termination_reason": null, "passed": false,
+        "vram_gib_s": null, "interconnect_gb_s": null, "backend": "simulator", "measurement": null
+      }
+    },
+    "progress": {
+      "jsonrpc": "2.0", "id": 4,
+      "result": {
+        "run_id": 9007199254740997,
+        "binding": {"bdf": "0000:7e:00.0", "uuid": "SIM-AMD-7E00", "generation": 9007199254740993, "vendor": "amd"},
+        "simulated": true, "workload": "vram", "expected_min_work": 32, "completed_work": 8, "data_errors": 0,
+        "termination_reason": null, "passed": false,
+        "vram_gib_s": null, "interconnect_gb_s": null, "backend": "simulator", "measurement": null
+      }
+    },
+    "cancelled": {
+      "jsonrpc": "2.0", "id": 5,
+      "result": {
+        "run_id": 9007199254740997,
+        "binding": {"bdf": "0000:7e:00.0", "uuid": "SIM-AMD-7E00", "generation": 9007199254740993, "vendor": "amd"},
+        "simulated": true, "workload": "vram", "expected_min_work": 32, "completed_work": 12, "data_errors": 0,
+        "termination_reason": "cancelled", "passed": false,
+        "vram_gib_s": null, "interconnect_gb_s": null, "backend": "simulator", "measurement": null
+      }
+    },
+    "vram_completed": {
+      "jsonrpc": "2.0", "id": 10,
+      "result": {
+        "run_id": 9007199254740999,
+        "binding": {"bdf": "0000:06:00.0", "uuid": null, "generation": 23, "vendor": "amd"},
+        "simulated": false, "workload": "vram", "expected_min_work": 131072, "completed_work": 131072, "data_errors": 0,
+        "termination_reason": "completed", "passed": true, "backend": "vulkan_hardware",
+        "measurement": {"bytes": 1048576, "elapsed_ns": 1000000, "time_basis": "device_timestamp"},
+        "vram_gib_s": 0.9765625, "interconnect_gb_s": null
+      }
+    },
+    "interconnect_completed": {
+      "jsonrpc": "2.0", "id": 11,
+      "result": {
+        "run_id": 9007199254741001,
+        "binding": {"bdf": "0000:0f:00.0", "uuid": null, "generation": 47, "vendor": "amd"},
+        "simulated": false, "workload": "interconnect", "expected_min_work": 131072, "completed_work": 131072, "data_errors": 0,
+        "termination_reason": "completed", "passed": true, "backend": "vulkan_software",
+        "measurement": {"bytes": 1048576, "elapsed_ns": 1000000, "time_basis": "host_round_trip"},
+        "vram_gib_s": null, "interconnect_gb_s": 1.048576
+      }
+    },
+    "vf": {
+      "jsonrpc": "2.0", "id": 7,
+      "result": {
+        "binding": {"bdf": "0000:21:00.0", "uuid": "SIM-NV-2100", "generation": 31, "vendor": "nvidia"},
+        "simulated": true, "domain": "graphics", "table": "current",
+        "curve": {"points": [{"mv": 800.0, "base_mhz": 1200.0, "offset_mhz": -15.0}], "lock": {"kind": "none"}},
+        "sampled_at_ns": 6000000, "cache_age_ms": 0, "cached": false, "source": "sim.nvml"
+      }
+    }
+  }
+}

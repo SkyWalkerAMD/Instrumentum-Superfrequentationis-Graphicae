@@ -229,9 +229,7 @@ async fn probe(session: &mut Session, opts: &Options) -> Check<(DeviceCaps, Vec<
         Ok(probe) => probe,
         // Large physical inventories can exceed one daemon frame. An explicitly
         // selected PCI address still permits a bounded capability and identity check.
-        Err(Error::Remote(e))
-            if e.code == -32603 && e.message == "result exceeds frame limit; select a device" =>
-        {
+        Err(e) if e.result_exceeds_frame_limit() => {
             let selected = opts
                 .device
                 .as_ref()

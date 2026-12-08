@@ -348,6 +348,7 @@ impl Playback {
         self.advance(Instant::now());
         ui.separator();
         ui.strong(&self.name);
+        ui.small("Version 1 recording · standalone stress results unavailable");
         self.timeline(ui);
         ui.separator();
         self.events(ui);

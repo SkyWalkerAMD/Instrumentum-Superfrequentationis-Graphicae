@@ -39,8 +39,23 @@ enum Call {
         identity: DeviceIdentity,
         command: ScanOp,
     },
+    VfRead {
+        identity: DeviceIdentity,
+        domain: VfDomain,
+        table: VfTable,
+        cache_ttl_ms: u64,
+    },
+    VfWrite {
+        identity: DeviceIdentity,
+        domain: VfDomain,
+        points: Vec<VfAdjustment>,
+    },
     Readings {
         bdf: PciBdf,
+        bus_epoch: u64,
+    },
+    GpuObserve {
+        identity: DeviceIdentity,
         bus_epoch: u64,
     },
     Psu {
@@ -406,9 +421,46 @@ impl GpuBackend for VirtualClient {
             transaction: self.transaction.clone(),
         })
     }
+    fn vf_read(
+        &mut self,
+        identity: &DeviceIdentity,
+        domain: VfDomain,
+        table: VfTable,
+        cache_ttl_ms: u64,
+    ) -> IsgResult<VfSample> {
+        self.call(Call::VfRead {
+            identity: identity.clone(),
+            domain,
+            table,
+            cache_ttl_ms,
+        })
+    }
+    fn vf_write(
+        &mut self,
+        identity: &DeviceIdentity,
+        domain: VfDomain,
+        points: &[VfAdjustment],
+    ) -> IsgResult<VfSample> {
+        self.call(Call::VfWrite {
+            identity: identity.clone(),
+            domain,
+            points: points.to_vec(),
+        })
+    }
     fn readings(&mut self, bdf: &PciBdf, bus_epoch: u64, _now_ns: u64) -> IsgResult<Vec<Reading>> {
         self.call(Call::Readings {
             bdf: bdf.clone(),
+            bus_epoch,
+        })
+    }
+    fn observe_gpu(
+        &mut self,
+        identity: &DeviceIdentity,
+        bus_epoch: u64,
+        _now_ns: u64,
+    ) -> IsgResult<Vec<Reading>> {
+        self.call(Call::GpuObserve {
+            identity: identity.clone(),
             bus_epoch,
         })
     }
@@ -736,11 +788,11 @@ fn bound(m: &Machine, s: &Session, bdf: &PciBdf) -> IsgResult<()> {
 fn process(srv: &mut Server, s: &mut Session, call: Call) -> IsgResult<Value> {
     let hw = &mut srv.hardware;
     let controller = matches!(s.actor.role.as_str(), "isgd" | "recover-fans");
-    if matches!(
+    let mutating = matches!(
         call,
-        Call::Write { .. } | Call::Inject { .. } | Call::Scan { .. }
-    ) && s.lifetime.as_ref().is_some_and(|l| !l.running())
-    {
+        Call::Write { .. } | Call::Inject { .. } | Call::Scan { .. } | Call::VfWrite { .. }
+    );
+    if mutating && s.lifetime.as_ref().is_some_and(|l| !l.running()) {
         return Err(IsgError::new(
             ErrorKind::Conflict,
             "controller process exited",
@@ -793,6 +845,12 @@ fn process(srv: &mut Server, s: &mut Session, call: Call) -> IsgResult<Value> {
         }
         call => {
             valid_session(s)?;
+            if mutating && controller && srv.controller != Some(s.actor.session) {
+                return Err(IsgError::new(
+                    ErrorKind::Conflict,
+                    "controller session fenced",
+                ));
+            }
             match call {
                 Call::Now => Ok(json!(hw.state.now_ns)),
                 Call::Boot => Ok(json!(hw.state.boot_id)),
@@ -833,12 +891,6 @@ fn process(srv: &mut Server, s: &mut Session, call: Call) -> IsgResult<Value> {
                     setting,
                     transaction,
                 } => {
-                    if controller && srv.controller != Some(s.actor.session) {
-                        return Err(IsgError::new(
-                            ErrorKind::Conflict,
-                            "controller session fenced",
-                        ));
-                    }
                     s.actor.tx_id = transaction;
                     hw.modify(|m| {
                         bound(m, s, &bdf)?;
@@ -847,12 +899,6 @@ fn process(srv: &mut Server, s: &mut Session, call: Call) -> IsgResult<Value> {
                     })
                 }
                 Call::Scan { identity, command } => {
-                    if controller && srv.controller != Some(s.actor.session) {
-                        return Err(IsgError::new(
-                            ErrorKind::Conflict,
-                            "controller session fenced",
-                        ));
-                    }
                     bound(&hw.state, s, &identity.bdf)?;
                     if matches!(command, ScanOp::Observe) {
                         hw.poll(|m| m.scan(&identity, command))
@@ -860,24 +906,43 @@ fn process(srv: &mut Server, s: &mut Session, call: Call) -> IsgResult<Value> {
                         hw.modify(|m| m.scan(&identity, command))
                     }
                 }
+                Call::VfRead {
+                    identity,
+                    domain,
+                    table,
+                    cache_ttl_ms,
+                } => {
+                    bound(&hw.state, s, &identity.bdf)?;
+                    hw.read_vf_table(&identity, domain, table, cache_ttl_ms)
+                        .map(|sample| json!(sample))
+                }
+                Call::VfWrite {
+                    identity,
+                    domain,
+                    points,
+                } => {
+                    bound(&hw.state, s, &identity.bdf)?;
+                    hw.write_vf_table(&identity, domain, &points)
+                        .map(|sample| json!(sample))
+                }
                 Call::Readings { bdf, bus_epoch } => hw.poll(|m| {
                     bound(m, s, &bdf)?;
                     m.readings(&bdf, bus_epoch).map(|r| json!(r))
+                }),
+                Call::GpuObserve {
+                    identity,
+                    bus_epoch,
+                } => hw.poll(|m| {
+                    bound(m, s, &identity.bdf)?;
+                    m.observe_gpu(&identity, bus_epoch).map(|r| json!(r))
                 }),
                 Call::Psu { bdf, connector } => hw.poll(|m| {
                     bound(m, s, &bdf)?;
                     m.psu(&bdf, connector.as_deref()).map(|r| json!(r))
                 }),
-                Call::Inject { bdf, fault } => {
-                    if controller && srv.controller != Some(s.actor.session) {
-                        return Err(IsgError::new(
-                            ErrorKind::Conflict,
-                            "controller session fenced",
-                        ));
-                    }
-                    hw.modify(|m| m.inject(&bdf, &fault, &s.actor))
-                        .map(|()| Value::Null)
-                }
+                Call::Inject { bdf, fault } => hw
+                    .modify(|m| m.inject(&bdf, &fault, &s.actor))
+                    .map(|()| Value::Null),
                 _ => unreachable!(),
             }
         }

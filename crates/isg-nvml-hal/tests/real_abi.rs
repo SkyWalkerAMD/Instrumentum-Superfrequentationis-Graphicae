@@ -1,7 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use isg_nvml_hal::{
-    apply_transaction, guard_power_restore, GpuBackend, RealGpu, LEGACY_GLOBAL_PSTATE,
+    apply_transaction, guard_power_restore, GpuBackend, RealGpu, DEFAULT_VF_CACHE_MS,
+    LEGACY_GLOBAL_PSTATE,
 };
 use isg_protocol::*;
 use std::{env, fs, process::Command};
@@ -25,6 +26,24 @@ fn refused(result: IsgResult<ApplyReport>) {
             matches!(e.kind, ErrorKind::Unsupported | ErrorKind::Permission),
             "{e}"
         ),
+    }
+}
+
+fn exact_vf_error(gpu: &mut RealGpu, id: &DeviceIdentity, kind: ErrorKind) {
+    let point = VfAdjustment {
+        index: 1,
+        offset_mhz: 17,
+    };
+    for domain in [VfDomain::Graphics, VfDomain::Memory] {
+        for table in [VfTable::Base, VfTable::Current] {
+            assert_eq!(
+                gpu.vf_read(id, domain, table, DEFAULT_VF_CACHE_MS)
+                    .unwrap_err()
+                    .kind,
+                kind
+            );
+        }
+        assert_eq!(gpu.vf_write(id, domain, &[point]).unwrap_err().kind, kind);
     }
 }
 
@@ -214,39 +233,146 @@ fn fixture(branch: u32) {
             assert_eq!(gpu.read(&bdf, &global.field()).unwrap(), global);
         }
     }
+    let pstate = if branch == 535 {
+        LEGACY_GLOBAL_PSTATE
+    } else {
+        0
+    };
+    let scalar = |domain| Field::ClockOffset { domain, pstate };
+    let controls = [
+        Field::PowerLimit,
+        scalar(ClockDomain::Graphics),
+        scalar(ClockDomain::Memory),
+    ];
+    let before = controls
+        .each_ref()
+        .map(|field| gpu.read(&bdf, field).unwrap());
+    exact_vf_error(&mut gpu, &cap.identity, ErrorKind::Unsupported);
+    assert_eq!(
+        controls.map(|field| gpu.read(&bdf, &field).unwrap()),
+        before
+    );
+
+    let epoch = 17;
     let start = boot_ns();
-    let readings = gpu.readings(&bdf, 1, 0).unwrap();
+    let readings = gpu.observe_gpu(&cap.identity, epoch, start).unwrap();
     let end = boot_ns();
+    let generation = cap.identity.generation.to_string();
+    assert!(readings.iter().all(|r| r.key.provider == "nvml"
+        && r.key.device_id == cap.identity.uuid
+        && !r.key.channel_id.is_empty()
+        && !r.key.unit.is_empty()
+        && r.ttl_ns > 0
+        && r.bus_epoch == epoch
+        && r.provider_epoch == generation
+        && r.key.metric != "xid"));
     let metric = |channel: &str, name: &str| {
         readings
             .iter()
             .find(|r| r.key.channel_id == channel && r.key.metric == name)
             .unwrap()
     };
-    assert_eq!(metric("gpu", "gpu_temperature").value, Some(45.0));
+    use SampleStatus::{Ok as Measured, PermissionDenied, Unsupported};
+    for (channel, name, unit, status, value) in [
+        ("gpu", "gpu_temperature", "C", Measured, Some(45.0)),
+        ("memory", "memory_temperature", "C", PermissionDenied, None),
+        ("gpu", "power_instant", "mW", Measured, Some(0.0)),
+        ("gpu", "power_average_1s", "mW", Unsupported, None),
+        (
+            "gpu",
+            "clock_reason_gpu_idle",
+            "bool",
+            Measured,
+            Some(f64::from(branch != 535)),
+        ),
+        (
+            "gpu",
+            "clock_reason_software_power_cap",
+            "bool",
+            Measured,
+            Some(f64::from(branch == 535)),
+        ),
+        (
+            "gpu",
+            "clock_reason_hardware_power_brake",
+            "bool",
+            Unsupported,
+            None,
+        ),
+    ] {
+        let row = metric(channel, name);
+        assert_eq!(
+            (row.key.unit.as_str(), row.status, row.value),
+            (unit, status, value),
+            "{name}"
+        );
+        assert_eq!(
+            row.collected_at_mono_ns.is_some(),
+            status == Measured,
+            "{name}"
+        );
+    }
     assert!((start..=end).contains(
         &metric("gpu", "gpu_temperature")
             .collected_at_mono_ns
             .unwrap()
     ));
     assert_eq!(
-        metric("gpu", "gpu_max_temperature").value,
-        (branch == 620).then_some(62.0)
+        metric("gpu", "gpu_temperature").time_basis,
+        TimeBasis::DirectRead
+    );
+    let instant = metric("gpu", "power_instant");
+    assert_eq!(instant.time_basis, TimeBasis::SourceSample);
+    // The source clock in the fixture dates this field 20 ms before the NVML call.
+    assert!(end - instant.collected_at_mono_ns.unwrap() >= 19_000_000);
+    assert_eq!(
+        metric("gpu", "gpu_max_temperature").status,
+        SampleStatus::Unavailable
+    );
+    assert_eq!(metric("gpu", "gpu_max_temperature").value, None);
+    for (raw_metric, gb_metric, value) in [
+        ("transmit_native", "transmit_gb_s", 12345.0),
+        ("receive_native", "receive_gb_s", 0.0),
+    ] {
+        let raw = metric("pcie", raw_metric);
+        assert_eq!((raw.key.unit.as_str(), raw.value), ("KB/s", Some(value)));
+        let rate = metric("pcie", gb_metric);
+        assert_eq!(
+            (rate.key.unit.as_str(), rate.status, rate.value),
+            ("GB/s", SampleStatus::Unavailable, None)
+        );
+    }
+    assert_eq!(
+        metric("ecc", "corrected_volatile").value,
+        (branch != 535).then_some(0.0)
+    );
+    assert_eq!(
+        metric("ecc", "uncorrected_volatile").value,
+        (branch != 535).then_some(5.0)
+    );
+    assert_eq!(
+        metric("ecc", "enabled_current").value,
+        (branch != 535).then_some(1.0)
+    );
+    assert_eq!(
+        metric("ecc", "enabled_pending").value,
+        (branch != 535).then_some(0.0)
+    );
+    assert_eq!(
+        metric("ecc", "corrected_aggregate").value,
+        (branch == 570).then_some(57.0)
+    );
+    assert_eq!(
+        metric("ecc", "uncorrected_aggregate").status,
+        if branch == 535 {
+            Unsupported
+        } else {
+            PermissionDenied
+        }
     );
     assert_eq!(
         metric("fan1", "expected_rpm").value,
         (branch >= 570).then_some(1801.0)
-    );
-    assert_eq!(metric("gpu", "xid").value, Some(31.0));
-    assert_eq!(
-        metric("memory", "memory_temperature").status,
-        SampleStatus::PermissionDenied
-    );
-    assert_eq!(metric("memory", "memory_temperature").value, None);
-    assert_eq!(metric("gpu", "power_instant").value, Some(0.0));
-    assert_eq!(
-        metric("gpu", "power_average_1s").status,
-        SampleStatus::Unsupported
     );
     assert_eq!(metric("memory", "used").value, Some((3u64 << 30) as f64));
     assert_eq!(
@@ -255,7 +381,20 @@ fn fixture(branch: u32) {
     );
     assert_eq!(metric("gpu", "utilization").value, Some(70.0));
     assert_eq!(metric("memory", "utilization").value, Some(20.0));
-    let second = gpu.readings(&bdf, 1, 10_100_000_000).unwrap();
+    let watchdog = gpu.readings(&bdf, epoch, boot_ns()).unwrap();
+    assert!(watchdog.iter().any(|r| r.key.channel_id == "pcie"
+        && r.key.metric == "transmit"
+        && r.key.unit == "KB/s"
+        && r.value == Some(12345.0)));
+    assert!(watchdog
+        .iter()
+        .all(|r| r.key.channel_id != "ecc" && !r.key.metric.ends_with("_gb_s")));
+    let xid = watchdog.iter().find(|r| r.key.metric == "xid").unwrap();
+    assert_eq!(
+        (xid.key.device_id.as_str(), xid.value),
+        (cap.identity.uuid.as_str(), Some(31.0))
+    );
+    let second = gpu.readings(&bdf, epoch, boot_ns()).unwrap();
     let power = second
         .iter()
         .find(|r| r.key.metric == "power_instant")
@@ -279,6 +418,13 @@ fn fixture(branch: u32) {
     let rebound = gpu.devices().unwrap().remove(0);
     assert_eq!(rebound.identity.uuid, cap.identity.uuid);
     assert!(rebound.identity.generation > cap.identity.generation);
+    assert_eq!(
+        gpu.observe_gpu(&cap.identity, epoch, boot_ns())
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    exact_vf_error(&mut gpu, &cap.identity, ErrorKind::Conflict);
     env::set_var("ISG_FIXTURE_REPLACED", "1");
     assert!(gpu.verify_identity(&cap.identity).is_err());
     let replacement = gpu.devices().unwrap().remove(0);

@@ -5,6 +5,12 @@ mod delta;
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(target_os = "linux")]
+mod drm_display04;
+#[cfg(target_os = "linux")]
+mod gpu04;
+#[cfg(target_os = "linux")]
+mod gpu_nv04;
+#[cfg(target_os = "linux")]
 mod ipc;
 #[cfg(target_os = "linux")]
 mod lifecycle;
@@ -22,6 +28,12 @@ mod scanner;
 mod scenario;
 #[cfg(target_os = "linux")]
 mod service;
+#[cfg(target_os = "linux")]
+mod stress04;
+#[cfg(target_os = "linux")]
+mod stress_physical04;
+#[cfg(target_os = "linux")]
+mod stress_transport04;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 #[cfg(target_os = "linux")]
@@ -46,6 +58,9 @@ pub(crate) struct Options {
     sim: bool,
     #[arg(long,default_value=DEFAULT_SIM_SOCKET)]
     sim_socket: PathBuf,
+    /// Maximum age of a cached current V/F table in milliseconds.
+    #[arg(long, default_value_t = 2000)]
+    vf_cache_ms: u64,
     /// Reconcile persisted fan, unconfirmed trial and clock-cap ownership, then exit.
     #[arg(long)]
     recover_fans: bool,

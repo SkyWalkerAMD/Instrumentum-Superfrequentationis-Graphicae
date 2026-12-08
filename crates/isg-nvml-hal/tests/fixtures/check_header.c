@@ -24,6 +24,13 @@ SIGNATURE(nvmlDeviceSetFanSpeed_v2,nvmlDevice_t,unsigned int,unsigned int);
 SIGNATURE(nvmlDeviceSetDefaultFanSpeed_v2,nvmlDevice_t,unsigned int);
 SIGNATURE(nvmlDeviceSetPowerManagementLimit_v2,nvmlDevice_t,nvmlPowerValue_v2_t *);
 SIGNATURE(nvmlDeviceGetFieldValues,nvmlDevice_t,int,nvmlFieldValue_t *);
+SIGNATURE(nvmlDeviceGetTotalEccErrors,nvmlDevice_t,nvmlMemoryErrorType_t,nvmlEccCounterType_t,unsigned long long *);
+SIGNATURE(nvmlDeviceGetEccMode,nvmlDevice_t,nvmlEnableState_t *,nvmlEnableState_t *);
+_Static_assert(NVML_MEMORY_ERROR_TYPE_CORRECTED==0 && NVML_MEMORY_ERROR_TYPE_UNCORRECTED==1,"ECC error kinds");
+_Static_assert(NVML_VOLATILE_ECC==0 && NVML_AGGREGATE_ECC==1,"ECC counter lifetimes");
+_Static_assert(NVML_TEMPERATURE_GPU==0,"core temperature sensor");
+SIGNATURE(nvmlDeviceGetPcieThroughput,nvmlDevice_t,nvmlPcieUtilCounter_t,unsigned int *);
+_Static_assert(NVML_PCIE_UTIL_TX_BYTES==0 && NVML_PCIE_UTIL_RX_BYTES==1,"PCIe throughput direction");
 SIGNATURE(nvmlEventSetWait_v2,nvmlEventSet_t,nvmlEventData_t *,unsigned int);
 #ifdef nvmlClockOffset_v1
 LAYOUT(nvmlClockOffset_v1_t,24,clockOffsetMHz,12);

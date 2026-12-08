@@ -100,21 +100,7 @@ impl SocketFixture {
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let mut prefix = [0; 4];
-        stream.read_exact(&mut prefix).unwrap();
-        let length = u32::from_be_bytes(prefix) as usize;
-        assert!((1..=MAX_FRAME).contains(&length));
-        let mut body = vec![0; length];
-        stream.read_exact(&mut body).unwrap();
-        let value: Value = serde_json::from_slice(&body).unwrap();
-        let request: Request = serde_json::from_value(value.clone()).unwrap();
-        if let Some(v03) = isg_protocol::V03Command::decode(&request) {
-            v03.unwrap();
-        } else if let Some(desktop) = DesktopCommand::decode(&request) {
-            desktop.unwrap();
-        } else {
-            WireCommand::decode(request).unwrap();
-        }
+        let value = subsequent_request(&mut stream);
         (value, stream)
     }
 }
@@ -231,9 +217,18 @@ fn subsequent_request(stream: &mut UnixStream) -> Value {
     assert!((1..=MAX_FRAME).contains(&size));
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).unwrap();
-    let r: Request = serde_json::from_slice(&bytes).unwrap();
-    isg_protocol::V03Command::decode(&r).unwrap().unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let request: Request = serde_json::from_value(value.clone()).unwrap();
+    if let Some(v04) = isg_protocol::V04Command::decode(&request) {
+        v04.unwrap();
+    } else if let Some(v03) = isg_protocol::V03Command::decode(&request) {
+        v03.unwrap();
+    } else if let Some(desktop) = DesktopCommand::decode(&request) {
+        desktop.unwrap();
+    } else {
+        WireCommand::decode(request).unwrap();
+    }
+    value
 }
 
 #[test]
@@ -289,6 +284,9 @@ fn downloads_fragmented_recording_atomically_and_seeks_offline() {
 #[cfg(target_os = "linux")]
 #[path = "support/terminal.rs"]
 mod terminal;
+
+#[path = "support/v04_wire.rs"]
+mod v04_wire;
 
 fn offline(fixture: &SocketFixture, args: &[&str]) -> Output {
     isgctl()

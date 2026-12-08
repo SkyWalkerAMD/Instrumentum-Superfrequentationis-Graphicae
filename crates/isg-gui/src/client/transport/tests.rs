@@ -158,6 +158,136 @@ async fn write_requires_current_generation_and_selection_after_the_preflight_rep
 }
 
 #[tokio::test]
+async fn standalone_stress_checks_the_filtered_amd_binding_before_sending_the_write() {
+    use crate::state::{GpuMethod, GpuResponse, Store};
+    use isg_protocol::{GpuBinding, GpuVendor, StressPlan, StressStatus, StressWorkload};
+
+    for (generation, change_selection) in [(9, false), (10, false), (9, true)] {
+        let mut store = Store::new(false);
+        store.online(1, Ok(role(true, true)));
+        let binding = GpuBinding {
+            bdf: GPU.parse().unwrap(),
+            uuid: None,
+            generation: 9,
+            vendor: GpuVendor::Amd,
+        };
+        store.select_gpu(Some(&binding));
+        let plan = StressPlan {
+            binding: binding.clone(),
+            workload: StressWorkload::Interconnect,
+            expected_min_work: 100,
+            timeout_ms: 5_000,
+            seed: 7,
+            require_sim: true,
+        };
+        let dispatch = store.request_gpu(GpuRequest::Start(plan.clone())).unwrap();
+        let command = store.next_call(Instant::now()).unwrap();
+        let cancelled = command.cancelled.clone();
+        let (socket, mut peer) = tokio::io::duplex(8192);
+        let client = async {
+            let mut wire = Wire {
+                stream: socket,
+                next_id: 1,
+            };
+            wire.dispatch(&command, Some(&role(true, true)))
+                .await
+                .unwrap()
+        };
+        let daemon =
+            async {
+                let check = request(&mut peer).await;
+                assert_eq!(check.method, "gpu.observations");
+                assert_eq!(check.params, json!({"device": GPU, "require_sim": true}));
+                let observed = GpuBinding {
+                    generation,
+                    ..binding
+                };
+                if change_selection {
+                    cancelled.store(true, Ordering::Release);
+                }
+                write_frame(&mut peer, &Response::ok(check.id, json!({
+                "simulated": true,
+                "devices": [{"binding": observed, "provider": "sim.amd", "readings": []}]
+            }))).await.unwrap();
+                if generation != 9 || change_selection {
+                    assert!(read_frame(&mut peer).await.unwrap().is_none());
+                } else {
+                    let start = request(&mut peer).await;
+                    assert_eq!(start.method, "stress.start");
+                    assert_eq!(start.params, json!(plan));
+                    write_frame(
+                        &mut peer,
+                        &Response::ok(start.id, json!(StressStatus::new(u64::MAX, &plan, true))),
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+        let (reply, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(client, daemon)
+        })
+        .await
+        .unwrap();
+        assert_eq!(dispatch.attempted(), generation == 9 && !change_selection);
+        if generation == 9 && !change_selection {
+            store.complete(command, reply, Instant::now());
+            assert!(
+                matches!(store.take_gpu_reply(GpuMethod::Start), Some(Ok(GpuResponse::Stress(status))) if status.run_id == u64::MAX && status.binding.uuid.is_none())
+            );
+        } else {
+            assert_eq!(
+                reply.unwrap_err().code,
+                if change_selection { -32011 } else { -32010 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_stress_in_the_session_queue_never_attempts_transmission() {
+    use crate::state::Store;
+    use isg_protocol::{GpuBinding, GpuVendor, StressPlan, StressWorkload};
+    let mut store = Store::new(false);
+    store.online(1, Ok(role(true, true)));
+    let binding = GpuBinding {
+        bdf: GPU.parse().unwrap(),
+        uuid: None,
+        generation: 9,
+        vendor: GpuVendor::Amd,
+    };
+    store.select_gpu(Some(&binding));
+    let dispatch = store
+        .request_gpu(GpuRequest::Start(StressPlan {
+            binding,
+            workload: StressWorkload::Vram,
+            expected_min_work: 100,
+            timeout_ms: 1000,
+            seed: 1,
+            require_sim: true,
+        }))
+        .unwrap();
+    let mut queued = store.next_call(Instant::now()).unwrap();
+    queued.queued_at = Instant::now() - QUEUE_WAIT;
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(queued).unwrap();
+    drop(tx);
+    let (out, mut received) = events();
+    let (socket, mut peer) = tokio::io::duplex(8192);
+    let (done, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(session(socket, 1, &mut rx, &out, no_scenario), async {
+            answer(&mut peer, "whoami", json!(role(true, true))).await;
+            assert!(read_frame(&mut peer).await.unwrap().is_none());
+        })
+    })
+    .await
+    .unwrap();
+    done.unwrap();
+    assert!(matches!(received.try_recv(), Ok(Event::Online(..))));
+    assert!(matches!(received.try_recv(), Ok(Event::Reply(_, Err(e), _)) if e.code == -32011));
+    assert!(!dispatch.attempted());
+}
+
+#[tokio::test]
 async fn reconnect_never_replays_unanswered_or_waiting_writes_and_reauthenticates() {
     let (tx, mut rx) = mpsc::channel(8);
     let (out, mut received) = events();

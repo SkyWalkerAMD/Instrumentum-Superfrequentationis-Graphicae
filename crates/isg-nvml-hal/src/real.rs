@@ -301,6 +301,28 @@ fn probe(api: &Api, d: Device, identity: DeviceIdentity, driver: &str) -> Device
     );
     props.insert("power_usage.window".into(), "driver-defined for this SKU; separate fields report 1 s average and instantaneous power when available".into());
     props.insert(
+        "pcie.throughput.source_unit".into(),
+        "nvmlDeviceGetPcieThroughput reports KB/s without a verified byte multiplier".into(),
+    );
+    props.insert(
+        "clock_reason.cumulative_counters".into(),
+        "unavailable: no verified cumulative count or duration source".into(),
+    );
+    props.insert(
+        "gpu_max_temperature".into(),
+        "unavailable: maximum-die sensor is not identified by the verified core-temperature ABI"
+            .into(),
+    );
+    props.insert(
+        "ecc.total_counters".into(),
+        if api.has("nvmlDeviceGetTotalEccErrors") {
+            "query each error kind and counter lifetime on this device"
+        } else {
+            "symbol_missing"
+        }
+        .into(),
+    );
+    props.insert(
         "memory.accounting".into(),
         if api.has("nvmlDeviceGetMemoryInfo_v2") {
             "nvmlDeviceGetMemoryInfo_v2; driver-reported used bytes and separate reserved bytes"
@@ -319,6 +341,16 @@ fn probe(api: &Api, d: Device, identity: DeviceIdentity, driver: &str) -> Device
         "oc_scanner",
     ] {
         props.insert(key.into(), "unsupported".into());
+    }
+    for key in [
+        "vf.graphics.current",
+        "vf.graphics.base",
+        "vf.graphics.write",
+    ] {
+        props.insert(
+            key.into(),
+            "unsupported: this NVML backend has no graphics-domain V/F point table".into(),
+        );
     }
     DeviceCaps {
         identity,
@@ -402,6 +434,36 @@ impl RealGpu {
         self.devices.remove(bdf);
         self.events.remove(bdf);
         self.writes.retain(|(b, _, _), _| b != bdf);
+    }
+
+    fn collect_readings(
+        &mut self,
+        bdf: &PciBdf,
+        bus_epoch: u64,
+        dequeue_xid: bool,
+    ) -> IsgResult<Vec<Reading>> {
+        let d = self.bound(bdf)?;
+        let xid = if dequeue_xid {
+            self.events.get_mut(bdf).and_then(|event| match event {
+                Ok(set) => set.poll(d).transpose(),
+                Err(_) => None,
+            })
+        } else {
+            None
+        };
+        let (samples, lost) = self.sensors.collect(
+            &Api(&self.nvml),
+            d,
+            &self.devices[bdf],
+            bus_epoch,
+            xid,
+            !dequeue_xid,
+        );
+        if let Some(error) = lost {
+            self.forget(bdf);
+            return Err(error);
+        }
+        Ok(samples)
     }
     fn observe_error<T>(&mut self, bdf: &PciBdf, result: IsgResult<T>) -> IsgResult<T> {
         if result
@@ -649,18 +711,18 @@ impl GpuBackend for RealGpu {
         self.observe_error(bdf, result)
     }
     fn readings(&mut self, bdf: &PciBdf, bus_epoch: u64, _now_ns: u64) -> IsgResult<Vec<Reading>> {
-        let d = self.bound(bdf)?;
-        let xid = match self.events.get_mut(bdf) {
-            Some(Ok(set)) => set.poll(d).transpose(),
-            _ => None,
-        };
-        let (samples, lost) =
-            self.sensors
-                .collect(&Api(&self.nvml), d, &self.devices[bdf], bus_epoch, xid);
-        if let Some(error) = lost {
-            self.forget(bdf);
-            return Err(error);
-        }
+        self.collect_readings(bdf, bus_epoch, true)
+    }
+    fn observe_gpu(
+        &mut self,
+        identity: &DeviceIdentity,
+        bus_epoch: u64,
+        _now_ns: u64,
+    ) -> IsgResult<Vec<Reading>> {
+        self.verify_identity(identity)?;
+        let mut samples = self.collect_readings(&identity.bdf, bus_epoch, false)?;
+        self.verify_identity(identity)?;
+        crate::pcie_observations(&mut samples);
         Ok(samples)
     }
     fn transaction_cache(&mut self) -> Option<&mut TransactionCache> {

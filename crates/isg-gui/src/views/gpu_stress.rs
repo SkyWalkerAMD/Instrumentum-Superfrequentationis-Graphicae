@@ -1,0 +1,683 @@
+use super::gpu_observations::show_observation;
+use super::gpu_stress_run::{StressPhase, StressRun, StressTicket};
+use crate::state::{GpuDispatch, GpuMethod, GpuRequest, GpuResponse, Store};
+use egui::{Button, ComboBox, DragValue, Grid, RichText, ScrollArea, Ui};
+use isg_protocol::{
+    BandwidthTimeBasis, ComputeBackend, GpuBinding, GpuObservation, GpuVendor, RpcError, StreamKey,
+    StressPlan, StressWorkload, TerminationReason, MAX_EXPECTED_WORK, MAX_STRESS_TIMEOUT_MS,
+};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod goldens;
+
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(3);
+const TELEMETRY_INTERVAL: Duration = Duration::from_millis(750);
+const STATUS_INTERVAL: Duration = Duration::from_millis(250);
+
+struct SampleTime {
+    bus_epoch: u64,
+    provider_epoch: String,
+    sequence: Option<u64>,
+    collected_ns: Option<u64>,
+    first_seen: Instant,
+}
+
+pub struct GpuPanel {
+    connection: Option<(u64, bool)>,
+    devices: Vec<GpuBinding>,
+    selected: Option<GpuBinding>,
+    initial_selection: bool,
+    verified: bool,
+    observation: Option<(GpuObservation, Instant)>,
+    sample_times: BTreeMap<StreamKey, SampleTime>,
+    inventory_error: Option<String>,
+    observation_error: Option<String>,
+    inventory_due: Option<Instant>,
+    observation_due: Option<Instant>,
+    status_due: Option<Instant>,
+    run: StressRun,
+    tickets: BTreeMap<GpuMethod, (StressTicket, GpuDispatch)>,
+    workload: StressWorkload,
+    minimum: u64,
+    timeout_ms: u64,
+    seed: u32,
+    lookup_id: String,
+    displayed: Option<(u64, GpuBinding, Option<u64>)>,
+}
+
+impl Default for GpuPanel {
+    fn default() -> Self {
+        Self {
+            connection: None,
+            devices: Vec::new(),
+            selected: None,
+            initial_selection: true,
+            verified: false,
+            observation: None,
+            sample_times: BTreeMap::new(),
+            inventory_error: None,
+            observation_error: None,
+            inventory_due: None,
+            observation_due: None,
+            status_due: None,
+            run: StressRun::default(),
+            tickets: BTreeMap::new(),
+            workload: StressWorkload::Vram,
+            minimum: 1_048_576,
+            timeout_ms: 30_000,
+            seed: 0,
+            lookup_id: String::new(),
+            displayed: None,
+        }
+    }
+}
+
+fn vendor(binding: &GpuBinding) -> &'static str {
+    match binding.vendor {
+        GpuVendor::Nvidia => "NVIDIA",
+        GpuVendor::Amd => "AMD",
+    }
+}
+
+fn workload_name(workload: StressWorkload) -> &'static str {
+    match workload {
+        StressWorkload::Vram => "VRAM",
+        StressWorkload::Interconnect => "Interconnect",
+    }
+}
+
+fn reason_name(reason: TerminationReason) -> &'static str {
+    match reason {
+        TerminationReason::Completed => "Completed",
+        TerminationReason::Cancelled => "Cancelled",
+        TerminationReason::TimedOut => "Timed out",
+        TerminationReason::GpuHang => "GPU hang",
+        TerminationReason::DeviceLost => "Device lost",
+        TerminationReason::DriverReset => "Driver reset",
+        TerminationReason::OutOfMemory => "Out of memory",
+        TerminationReason::DataMismatch => "Data mismatch",
+        TerminationReason::WorkerExit => "Worker exited",
+        TerminationReason::ProtocolError => "Worker protocol error",
+        TerminationReason::Unsupported => "Unsupported",
+        TerminationReason::InsufficientWork => "Insufficient verified work",
+    }
+}
+
+fn rpc_message(error: RpcError) -> String {
+    if error.code == -32601 {
+        "This daemon does not provide v0.4 GPU telemetry and stress.".into()
+    } else {
+        error.message
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_receipts_preserve_the_first_seen_time_of_an_unchanged_source_sample() {
+    let mut snapshot: GpuObservation = serde_json::from_value(serde_json::json!({
+        "binding": {"bdf":"0000:08:00.0","uuid":null,"vendor":"amd","generation":2},
+        "provider":"amdgpu",
+        "readings":[{
+            "key":{"provider":"amdgpu","device_id":"0000:08:00.0","channel_id":"gfx","metric":"clock","unit":"MHz"},
+            "bus_epoch":3,"provider_epoch":"driver-4","sample_seq":7,"value":0.0,
+            "collected_at_mono_ns":100,"time_basis":"source_sample","status":"ok","ttl_ns":200
+        }]
+    })).unwrap();
+    let mut panel = GpuPanel::default();
+    let first = Instant::now();
+    let later = first + Duration::from_secs(5);
+    let key = snapshot.readings[0].key.clone();
+    panel.observe(snapshot.clone(), first).unwrap();
+    panel.observe(snapshot.clone(), later).unwrap();
+    assert_eq!(panel.sample_times[&key].first_seen, first);
+    snapshot.readings[0].sample_seq = Some(6);
+    assert!(panel.observe(snapshot.clone(), later).is_err());
+    assert_eq!(panel.sample_times[&key].sequence, Some(7));
+    snapshot.readings[0].sample_seq = Some(8);
+    snapshot.readings[0].collected_at_mono_ns = Some(110);
+    panel.observe(snapshot, later).unwrap();
+    assert_eq!(panel.sample_times[&key].first_seen, later);
+}
+
+impl GpuPanel {
+    pub fn hidden(&mut self) {
+        if self.displayed.take().is_some() {
+            self.inventory_due = None;
+            self.observation_due = None;
+            self.devices.clear();
+            self.verified = false;
+        }
+    }
+
+    fn change_selection(&mut self, store: &mut Store, next: Option<GpuBinding>) {
+        if next != self.selected {
+            self.run.select(next.as_ref(), store.sim_mode());
+            self.tickets.clear();
+            self.observation = None;
+            self.sample_times.clear();
+            self.observation_error = None;
+            self.observation_due = None;
+            self.status_due = None;
+            self.displayed = None;
+            self.lookup_id.clear();
+        }
+        self.selected = next;
+        self.verified = self.selected.is_some();
+        store.select_gpu(self.selected.as_ref());
+    }
+
+    fn lose_connection(&mut self) {
+        for (_, (ticket, dispatch)) in std::mem::take(&mut self.tickets) {
+            if dispatch.attempted() {
+                let _ = self.run.fail(
+                    ticket,
+                    &RpcError::new(-32013, "The daemon connection changed."),
+                );
+            } else {
+                let _ = self
+                    .run
+                    .not_sent(ticket, "The connection changed before transmission.");
+            }
+        }
+        self.devices.clear();
+        self.verified = false;
+        self.observation = None;
+        self.sample_times.clear();
+        self.observation_error = None;
+        self.inventory_error = None;
+        self.inventory_due = None;
+        self.observation_due = None;
+        self.status_due = None;
+        self.displayed = None;
+    }
+
+    fn observe(&mut self, observation: GpuObservation, now: Instant) -> Result<(), String> {
+        let mut times = BTreeMap::new();
+        for reading in &observation.readings {
+            let previous = self.sample_times.get(&reading.key).filter(|sample| {
+                sample.bus_epoch == reading.bus_epoch
+                    && sample.provider_epoch == reading.provider_epoch
+            });
+            if previous.is_some_and(|sample| {
+                sample
+                    .sequence
+                    .zip(reading.sample_seq)
+                    .is_some_and(|(a, b)| b < a)
+                    || sample
+                        .collected_ns
+                        .zip(reading.collected_at_mono_ns)
+                        .is_some_and(|(a, b)| b < a)
+            }) {
+                return Err(format!(
+                    "Out-of-order GPU observation for {}.",
+                    reading.key.metric
+                ));
+            }
+            let first_seen = previous
+                .filter(|sample| {
+                    sample.sequence == reading.sample_seq
+                        && sample.collected_ns == reading.collected_at_mono_ns
+                })
+                .map_or(now, |sample| sample.first_seen);
+            times.insert(
+                reading.key.clone(),
+                SampleTime {
+                    bus_epoch: reading.bus_epoch,
+                    provider_epoch: reading.provider_epoch.clone(),
+                    sequence: reading.sample_seq,
+                    collected_ns: reading.collected_at_mono_ns,
+                    first_seen,
+                },
+            );
+        }
+        self.sample_times = times;
+        self.observation = Some((observation, now));
+        Ok(())
+    }
+
+    fn sync(&mut self, store: &mut Store, now: Instant) {
+        // Accept verified replies before resetting a disconnected selection. Both
+        // the reply and the disconnect can arrive during the same event pump.
+        while let Some(receipt) = store.take_stress_reply() {
+            let Some((ticket, sent)) = self.tickets.get(&receipt.method) else {
+                continue;
+            };
+            if !sent.same_request(&receipt.dispatch) {
+                continue;
+            }
+            let ticket = *ticket;
+            self.tickets.remove(&receipt.method);
+            match receipt.result {
+                Ok(GpuResponse::Stress(status)) => {
+                    let _ = self.run.accept(ticket, status);
+                }
+                Err(error) if !receipt.dispatch.attempted() => {
+                    let _ = self.run.not_sent(ticket, error.message);
+                }
+                Err(error) => {
+                    let _ = self.run.fail(ticket, &error);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let connection = store
+            .identity
+            .as_ref()
+            .filter(|_| store.connected)
+            .map(|id| (store.connection_epoch(), id.sim_mode));
+        if self.connection != connection {
+            self.lose_connection();
+            self.connection = connection;
+        }
+        let Some((_, simulated)) = connection else {
+            return;
+        };
+        if let Some(reply) = store.take_gpu_reply(GpuMethod::Inventory) {
+            match reply {
+                Ok(GpuResponse::Observations(_, received))
+                    if now.saturating_duration_since(received) > INVENTORY_INTERVAL =>
+                {
+                    self.verified = false;
+                    self.devices.clear();
+                    self.inventory_due = None;
+                }
+                Ok(GpuResponse::Observations(inventory, _)) => {
+                    self.inventory_error = None;
+                    self.devices = inventory
+                        .devices
+                        .into_iter()
+                        .map(|obs| obs.binding)
+                        .collect();
+                    let next = if self.initial_selection {
+                        self.devices.first().cloned()
+                    } else {
+                        self.selected
+                            .as_ref()
+                            .filter(|b| self.devices.contains(b))
+                            .cloned()
+                    };
+                    if next.is_some() {
+                        self.initial_selection = false;
+                    }
+                    // An exact binding can still move from a simulated to a hardware connection.
+                    self.run.select(next.as_ref(), simulated);
+                    self.change_selection(store, next);
+                }
+                Err(error) => {
+                    self.verified = false;
+                    self.devices.clear();
+                    self.displayed = None;
+                    self.observation = None;
+                    self.inventory_error = Some(rpc_message(error));
+                }
+                _ => unreachable!(),
+            }
+        }
+        if let Some(reply) = store.take_gpu_reply(GpuMethod::Observation) {
+            match reply {
+                Ok(GpuResponse::Observations(mut result, received)) => {
+                    if let Some(obs) = result.devices.pop() {
+                        self.observation_error = self.observe(obs, received).err();
+                        if self.observation_error.is_some() {
+                            self.observation = None;
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.observation = None;
+                    self.observation_error = Some(rpc_message(error));
+                    self.verified = false;
+                    self.inventory_due = None;
+                }
+                _ => unreachable!(),
+            }
+        }
+        if self.inventory_due.is_none_or(|t| now >= t) && !store.gpu_pending(GpuMethod::Inventory) {
+            self.inventory_due = Some(now + INVENTORY_INTERVAL);
+            if let Err(error) = store.request_gpu(GpuRequest::Inventory) {
+                self.inventory_error = Some(rpc_message(error));
+                self.verified = false;
+            }
+        }
+        let Some(binding) = self.selected.as_ref().filter(|_| self.verified) else {
+            return;
+        };
+        if self.observation_due.is_none_or(|t| now >= t)
+            && !store.gpu_pending(GpuMethod::Observation)
+        {
+            self.observation_due = Some(now + TELEMETRY_INTERVAL);
+            if let Err(error) = store.request_gpu(GpuRequest::Observation(binding.clone())) {
+                self.observation_error = Some(rpc_message(error));
+                self.observation = None;
+            }
+        }
+        if self.run.can_poll() && self.status_due.is_none_or(|t| now >= t) {
+            self.status_due = Some(now + STATUS_INTERVAL);
+            if let Ok((ticket, lookup)) = self.run.begin_status() {
+                self.submit(store, GpuMethod::Status, ticket, GpuRequest::Status(lookup));
+            }
+        }
+    }
+
+    fn submit(
+        &mut self,
+        store: &mut Store,
+        method: GpuMethod,
+        ticket: StressTicket,
+        request: GpuRequest,
+    ) {
+        match store.request_gpu(request) {
+            Ok(dispatch) => {
+                self.tickets.insert(method, (ticket, dispatch));
+            }
+            Err(error) => {
+                let _ = self.run.not_sent(ticket, error.message);
+            }
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, store: &mut Store) {
+        let now = Instant::now();
+        self.sync(store, now);
+        ui.heading("GPU telemetry and stress");
+        if self.connection.is_none() {
+            ui.label(if store.connected {
+                "Waiting for a verified daemon identity."
+            } else {
+                "Connect to isgd to read GPU observations and stress status."
+            });
+            if self.run.phase() != StressPhase::Idle || self.run.error().is_some() {
+                ui.weak("Last known stress state before disconnect");
+                self.show_result(ui);
+            }
+            return;
+        }
+        let mut choice = None;
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.strong("GPU");
+            ComboBox::from_id_salt("gpu-observation-device")
+                .selected_text(self.selected.as_ref().map_or_else(
+                    || "Select GPU".into(),
+                    |b| format!("{} · {}", vendor(b), b.bdf),
+                ))
+                .show_ui(ui, |ui| {
+                    for binding in &self.devices {
+                        if ui
+                            .selectable_label(
+                                self.selected.as_ref() == Some(binding),
+                                format!("{} · {}", vendor(binding), binding.bdf),
+                            )
+                            .clicked()
+                        {
+                            choice = Some(binding.clone());
+                        }
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            ui.label(if store.sim_mode() {
+                "Simulated GPU"
+            } else {
+                "Hardware GPU"
+            });
+        });
+        if let Some(binding) = choice.filter(|_| self.inventory_error.is_none()) {
+            self.change_selection(store, Some(binding));
+        }
+        if let Some(error) = &self.inventory_error {
+            ui.colored_label(ui.visuals().warn_fg_color, error);
+        }
+        let Some(binding) = self.selected.clone().filter(|_| self.verified) else {
+            if self.inventory_error.is_none() {
+                ui.label(if store.gpu_pending(GpuMethod::Inventory) {
+                    "Reading GPU inventory…"
+                } else if self.devices.is_empty() {
+                    "The daemon reported no GPUs."
+                } else {
+                    "Select a GPU from the current inventory."
+                });
+            }
+            if let Some(error) = &self.observation_error {
+                ui.colored_label(ui.visuals().warn_fg_color, error);
+            }
+            return;
+        };
+        let target = (
+            store.connection_epoch(),
+            binding.clone(),
+            self.run.latest().map(|run| run.run_id),
+        );
+        let seen = self.displayed.as_ref() == Some(&target);
+        ui.small(format!(
+            "Generation {} · UUID {}",
+            binding.generation,
+            binding.uuid.as_deref().unwrap_or("unavailable")
+        ));
+        ScrollArea::vertical()
+            .id_salt("gpu-stress-scroll")
+            .show(ui, |ui| {
+                ui.push_id(
+                    (
+                        store.connection_epoch(),
+                        binding.bdf.as_str(),
+                        binding.generation,
+                        binding.uuid.as_deref(),
+                        vendor(&binding),
+                        target.2,
+                    ),
+                    |ui| {
+                        ui.separator();
+                        ui.heading("Standalone stress");
+                        self.controls(ui, store, &binding, seen);
+                        self.show_result(ui);
+                        ui.separator();
+                        ui.heading("GPU observations");
+                        if let Some(error) = &self.observation_error {
+                            ui.colored_label(ui.visuals().warn_fg_color, error);
+                        } else if let Some((observation, received)) = &self.observation {
+                            show_observation(
+                                ui,
+                                observation,
+                                store.sim_mode(),
+                                now.saturating_duration_since(*received),
+                                |reading| {
+                                    self.sample_times.get(&reading.key).map_or(
+                                        now.saturating_duration_since(*received),
+                                        |sample| now.saturating_duration_since(sample.first_seen),
+                                    )
+                                },
+                            );
+                        } else {
+                            ui.weak("Waiting for observations from the selected GPU…");
+                        }
+                    },
+                );
+            });
+        self.displayed = Some(target);
+    }
+
+    fn controls(&mut self, ui: &mut Ui, store: &mut Store, binding: &GpuBinding, seen: bool) {
+        ui.add_enabled_ui(self.run.can_start() && store.can_write(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Workload");
+                ui.selectable_value(&mut self.workload, StressWorkload::Vram, "VRAM");
+                ui.selectable_value(
+                    &mut self.workload,
+                    StressWorkload::Interconnect,
+                    "Interconnect",
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                let min = ui.label("Minimum verified u32 values");
+                ui.add(DragValue::new(&mut self.minimum).range(1..=MAX_EXPECTED_WORK))
+                    .labelled_by(min.id);
+                let timeout = ui.label("Timeout (ms)");
+                ui.add(DragValue::new(&mut self.timeout_ms).range(1..=MAX_STRESS_TIMEOUT_MS))
+                    .labelled_by(timeout.id);
+                let seed = ui.label("Seed");
+                ui.add(DragValue::new(&mut self.seed)).labelled_by(seed.id);
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .push_id("start", |ui| {
+                    ui.add_enabled(
+                        seen && store.can_write() && self.run.can_start(),
+                        Button::new("Start stress"),
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                let plan = StressPlan {
+                    binding: binding.clone(),
+                    workload: self.workload,
+                    expected_min_work: self.minimum,
+                    timeout_ms: self.timeout_ms,
+                    seed: self.seed,
+                    require_sim: store.sim_mode(),
+                };
+                if let Ok(ticket) = self.run.begin_start(&plan) {
+                    self.submit(store, GpuMethod::Start, ticket, GpuRequest::Start(plan));
+                    self.status_due = None;
+                }
+            }
+            if ui
+                .push_id("cancel", |ui| {
+                    ui.add_enabled(
+                        seen && store.can_write() && self.run.can_cancel(),
+                        Button::new("Cancel run"),
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                if let Ok((ticket, lookup)) = self.run.begin_cancel() {
+                    self.submit(store, GpuMethod::Cancel, ticket, GpuRequest::Cancel(lookup));
+                    self.status_due = None;
+                }
+            }
+        });
+        ui.add_enabled_ui(seen && self.run.can_lookup(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("Run ID");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.lookup_id)
+                        .char_limit(20)
+                        .desired_width(155.0),
+                )
+                .labelled_by(label.id);
+                let run_id = self.lookup_id.parse::<u64>().ok().filter(|id| *id != 0);
+                if ui
+                    .add_enabled(run_id.is_some(), Button::new("Monitor run"))
+                    .clicked()
+                {
+                    if let Some(id) = run_id {
+                        if let Ok((ticket, lookup)) = self.run.begin_lookup(id) {
+                            self.submit(
+                                store,
+                                GpuMethod::Status,
+                                ticket,
+                                GpuRequest::Status(lookup),
+                            );
+                            self.status_due = None;
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn show_result(&self, ui: &mut Ui) {
+        let phase = match self.run.phase() {
+            StressPhase::Idle => "No run selected",
+            StressPhase::Starting => "Start pending",
+            StressPhase::LookingUp => "Looking up run",
+            StressPhase::StartUnconfirmed => "Start outcome unconfirmed",
+            StressPhase::Running => "Running",
+            StressPhase::CancelPending => "Cancellation requested · awaiting terminal status",
+            StressPhase::Terminal => "Final status",
+        };
+        ui.label(RichText::new(phase).strong());
+        if let Some(error) = self.run.error() {
+            ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+        }
+        let Some(status) = self.run.latest() else {
+            return;
+        };
+        if self.connection.is_none() {
+            ui.small(format!(
+                "{} · {} · Generation {} · UUID {}",
+                if status.simulated {
+                    "Simulated GPU"
+                } else {
+                    "Hardware GPU"
+                },
+                vendor(&status.binding),
+                status.binding.generation,
+                status.binding.uuid.as_deref().unwrap_or("unavailable")
+            ));
+        }
+        ui.label(format!(
+            "Run {} · {} · {}",
+            status.run_id,
+            status.binding.bdf,
+            workload_name(status.workload)
+        ));
+        let compared = status.completed_work.min(status.expected_min_work);
+        let fraction = compared as f64 / status.expected_min_work as f64;
+        ui.add(egui::ProgressBar::new(fraction as f32).desired_width(260.0))
+            .on_hover_text("Verified u32 comparisons toward the requested minimum");
+        Grid::new("stress-evidence").num_columns(2).show(ui, |ui| {
+            for (name, value) in [
+                (
+                    "Verified u32 values",
+                    format!("{} / {}", status.completed_work, status.expected_min_work),
+                ),
+                ("Data errors", status.data_errors.to_string()),
+            ] {
+                ui.label(name);
+                ui.monospace(value);
+                ui.end_row();
+            }
+            let (name, rate) = match status.workload {
+                StressWorkload::Vram => ("VRAM bandwidth (GiB/s)", status.vram_gib_s),
+                StressWorkload::Interconnect => {
+                    ("Interconnect bandwidth (GB/s)", status.interconnect_gb_s)
+                }
+            };
+            ui.label(name);
+            ui.monospace(rate.map_or_else(|| "Unavailable".into(), |v| v.to_string()));
+            ui.end_row();
+            ui.label("Execution backend");
+            ui.label(match status.backend {
+                Some(ComputeBackend::Simulator) => "Simulator",
+                Some(ComputeBackend::VulkanHardware) => "Vulkan hardware",
+                Some(ComputeBackend::VulkanSoftware) => "Software Vulkan",
+                None => "Unreported",
+            });
+            ui.end_row();
+            if let Some(sample) = &status.measurement {
+                ui.label("Measurement");
+                let basis = match sample.time_basis {
+                    BandwidthTimeBasis::DeviceTimestamp => "device timestamps",
+                    BandwidthTimeBasis::HostRoundTrip => "host round trip",
+                };
+                ui.label(format!(
+                    "{} bytes / {} ns · {basis}",
+                    sample.bytes, sample.elapsed_ns
+                ));
+                ui.end_row();
+            }
+        });
+        if let (Some(reason), Some(passed)) = (status.termination_reason, self.run.passed()) {
+            ui.strong(format!(
+                "{} · {}",
+                reason_name(reason),
+                if passed { "Passed" } else { "Did not pass" }
+            ));
+        }
+    }
+}

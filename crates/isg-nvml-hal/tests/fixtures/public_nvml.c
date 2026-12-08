@@ -76,8 +76,8 @@ rc nvmlDeviceSetClockOffsets(device d,offset *o) {
 rc nvmlDeviceGetTemperatureV(device d,temperature *t) {
     if (!VALID(d) || t->version!=VERSION(temperature,1)) return 25;
     if (t->sensor==0) {t->temperature=45;return 0;}
-    if (BRANCH==620 && t->sensor==1) {t->temperature=62;return 0;}
-    return 3;
+    /* This fixture only defines the core sensor. Catch unverified numeric selectors. */
+    abort();
 }
 rc nvmlDeviceGetFanSpeedRPM(device d,fan *f) {
     if (!VALID(d) || f->version!=VERSION(fan,1) || f->fan>=2) return 2;
@@ -108,6 +108,22 @@ rc nvmlDeviceGetMemoryInfo_v2(device d,mem_v2 *m) {
     m->total=12ULL<<30; m->reserved=1ULL<<30; m->used=3ULL<<30; m->free=9ULL<<30;return 0;
 }
 rc nvmlDeviceGetUtilizationRates(device d, utilization *u) {if(!VALID(d))return 2;u->gpu=70;u->memory=20;return 0;}
+rc nvmlDeviceGetPcieThroughput(device d,unsigned direction,unsigned *rate) {
+    if(!VALID(d)||direction>1)return 2;
+    *rate=direction==0 ? 12345 : 0; return 0;
+}
+rc nvmlDeviceGetEccMode(device d,unsigned *current,unsigned *pending) {
+    if(!VALID(d))return 2;
+    if(BRANCH==535)return 3;
+    *current=1;*pending=0;return 0;
+}
+rc nvmlDeviceGetTotalEccErrors(device d,unsigned kind,unsigned period,unsigned long long *count) {
+    if(!VALID(d)||kind>1||period>1)return 2;
+    if(BRANCH==535)return 3;
+    if(kind==1&&period==1)return 4;
+    *count=kind==1 ? 5 : (period==0 ? 0 : (BRANCH==620 ? (1ULL<<53)+1 : 57));
+    return 0;
+}
 rc nvmlDeviceGetFieldValues(device d,int n,field *f) {
     if (!VALID(d)) return 2;
     struct timeval tv;
@@ -121,6 +137,15 @@ rc nvmlDeviceGetFieldValues(device d,int n,field *f) {
     }
     return 0;
 }
+#if BRANCH == 535
+#define CURRENT_REASONS nvmlDeviceGetCurrentClocksThrottleReasons
+#define SUPPORTED_REASONS nvmlDeviceGetSupportedClocksThrottleReasons
+#else
+#define CURRENT_REASONS nvmlDeviceGetCurrentClocksEventReasons
+#define SUPPORTED_REASONS nvmlDeviceGetSupportedClocksEventReasons
+#endif
+rc CURRENT_REASONS(device d,uint64_t *mask) {if(!VALID(d))return 2;*mask=BRANCH==535 ? 0x04 : 0x01;return 0;}
+rc SUPPORTED_REASONS(device d,uint64_t *mask) {if(!VALID(d))return 2;*mask=0x01|0x04;return 0;}
 rc nvmlDeviceGetSupportedEventTypes(device d,uint64_t *k) {if(!VALID(d))return 2;*k=8;return 0;}
 rc nvmlEventSetCreate(void **s) {*s=&queue;return 0;}
 rc nvmlDeviceRegisterEvents(device d,uint64_t k,void *s) {return VALID(d)&&k==8&&s==&queue ? 0:2;}

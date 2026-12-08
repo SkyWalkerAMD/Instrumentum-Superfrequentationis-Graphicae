@@ -1,0 +1,72 @@
+# GPU 遥测与独立压力测试
+
+## 一条命令验证模拟流程
+
+在已安装 v0.4 核心程序、Bash 和 Python 3 的 Linux 主机上，从仓库根目录运行示例。启动和取消测试需要管理员写权限，请使用已加入 `isg-admin` 并重新登录的账户，或使用 root。
+
+```sh
+bash docs/examples/sim-v04.sh
+```
+
+使用本地构建时，将 `ISG_BINDIR` 指向同时包含 `isgctl`、`isgd`、`isg-sim` 和 `isg-compute-worker` 的受信任目录。若以 root 演练普通用户构建的程序，可将这四件程序安装到 root 持有、仅 root 可写的目录，从那里运行。`TMPDIR` 也应位于模拟器可验证的目录下。服务会检查工作进程和设备状态路径的上级目录，一个组可写的构建目录就可能阻止工作进程启动。
+
+脚本在临时套接字上启动模拟器和控制服务，输出 JSON 报告。它检查 AMD 和 NVIDIA 两类模拟设备的读数归属与单位，在模拟 NVIDIA 卡上完成一项要求比对 4,096 个 32 位结果的显存测试、取消另一项较长的互联测试，并再次查询两项任务的最终结果。脚本还核对所检查的设备设置在测试前后一致，且模拟器写入日志为空。
+
+## 选取设备并读取遥测
+
+`isgctl` 默认连接 `/run/isg/isgd.sock`。设置 `ISG_SOCKET` 可改用其他控制套接字，命令行的 `--socket PATH` 优先。若要逐条操作，请按使用手册启动独立模拟器，然后在同一终端沿用其中的 `$run` 目录。[启动隔离模拟器](USER-GUIDE.md#启动隔离模拟器)
+
+```sh
+export ISG_SOCKET="$run/control.sock"
+isgctl --socket "$ISG_SOCKET" --json whoami
+isgctl --sim telemetry gpu
+```
+
+在运行下面的模拟压力测试前，确认 `whoami` 的 `sim_mode` 和 `can_write` 都为 `true`。遥测和压力测试命令带上 `--sim` 后只接受模拟服务，省略时使用所连接服务的实际模式。遥测的文本标题和 JSON 的 `simulated` 字段都标明模式。读取遥测、查询任务状态只需读权限，启动、取消任务则沿用控制服务现有的写授权，模拟模式也一样。
+
+不带 `--device` 时列出全部 GPU。若多卡遥测超过单个回复的 64 KiB 上限，CLI 会在同一连接上获取设备清单，再按 PCI 地址逐卡读取。全部设备身份和模式核对成功后才输出结果。各条读数保留自己的采样时间。下例从模拟设备列表中选取第一块 NVIDIA 卡的完整 PCI 地址（BDF），再读取该卡。
+
+```sh
+gpu=$(isgctl --sim --json telemetry gpu | python3 -c '
+import json, sys
+cards = json.load(sys.stdin)["devices"]
+print(next(d["binding"]["bdf"] for d in cards if d["binding"]["vendor"] == "nvidia"))')
+isgctl --sim --json telemetry gpu --device "$gpu"
+```
+
+每个 `devices[]` 条目都有提供者 `provider`，以及由 `vendor`、`bdf`、可选的 `uuid` 和服务分配的设备代次 `generation` 组成的设备身份。成功枚举但没有可见 GPU 时，`devices` 为空。若用 `--device` 指定的 BDF 已经消失，服务会返回设备丢失错误（`-32005`）。每条读数用 `key` 中的 `provider`、`device_id`、`channel_id`、`metric`、`unit` 标识。同一卡上可以同时有正常和不可用的读数，请逐条看 `status`。状态为 `ok` 且 `value` 为 `0` 表示测得零值，`value` 为 `null` 表示没有数值，表格中显示为 `-`。采样时间及其依据见 `collected_at_mono_ns`、`time_basis`，有效期见 `ttl_ns`。
+
+## 启动、查询和取消压力测试
+
+保存 `stress start` 返回的完整 `run_id`。它是非零的 64 位无符号整数，最大为 18,446,744,073,709,551,615。下例用 Python 按整数解析 JSON，再把十进制数字原样传给 CLI。若经 JavaScript 的 `Number` 转换，超过 9,007,199,254,740,991 的运行编号可能失去精度。
+
+```sh
+start=$(isgctl --sim --json stress start --device "$gpu" --workload vram \
+    --expected-min-work 4096 --timeout-ms 10000 --seed 42)
+run_id=$(printf '%s\n' "$start" | python3 -c 'import json, sys; print(json.load(sys.stdin)["run_id"])')
+isgctl --sim --json stress status --device "$gpu" --run-id "$run_id"
+```
+
+`--workload` 可选 `vram`（显存）或 `interconnect`（主机与设备互联）。`--expected-min-work` 接受 1 至 1,073,741,824 个字，`--timeout-ms` 接受 1 至 3,600,000 毫秒。可选的 `--seed` 接受 0 至 4,294,967,295，默认 1。每次压力测试命令都会重新解析该 BDF 的当前设备身份，并核对回包中的身份和模式。查询与取消还会核对运行编号。服务重启或设备代次变化后，原绑定和运行编号失效，即使再次看到相同的 BDF 或 UUID，也需要使用新任务的编号。
+
+要中止运行中的任务，用同一编号请求取消，随后查询状态，直到 `termination_reason` 有值。若短任务在取消前已完成，最终结果可能是 `completed`。
+
+```sh
+isgctl --sim --json stress cancel --device "$gpu" --run-id "$run_id"
+isgctl --sim --json stress status --device "$gpu" --run-id "$run_id"
+```
+
+CLI 退出码为 0 表示本次请求收到有效响应。`termination_reason` 为 `null` 表示任务尚未结束，此时 `passed` 为 `false`。在 Vulkan 上，工作进程等待 fence 完成，读回结果并逐个与 CPU 独立计算的参考值比对。`completed_work` 统计已比对的 `u32` 数量，`data_errors` 统计其中的不匹配数。只有终止原因为 `completed`、`completed_work` 达到正数 `expected_min_work` 且 `data_errors` 为零，`passed` 才为 `true`。`cancelled`、`timed_out`、`data_mismatch` 等终态也会保留已比对的数据量。
+
+## 判读带宽和硬件结果
+
+| 负载 | JSON 字段 | Vulkan 工作进程的测量依据 |
+| --- | --- | --- |
+| `vram` | `vram_gib_s`（GiB/s） | 每个已比对的字计 4 字节读和 4 字节写。以 GPU 在计算派发前后记录的时间戳计时，字节数除以秒数再除以 2³⁰。 |
+| `interconnect` | `interconnect_gb_s`（十进制 GB/s） | 每个已比对的字计 4 字节上传和 4 字节下载。主机从提交开始计时，直到 fence 完成并对读回缓冲区执行缓存失效处理。字节数除以往返秒数再除以 10⁹。 |
+
+`measurement` 给出 `bytes`、各批次计时合计 `elapsed_ns`，以及 `time_basis`（`device_timestamp` 或 `host_round_trip`）。另一种负载的带宽字段为 `null`，有效计时缺失时对应的带宽也为 `null`。模拟任务标为 `simulated: true`、`backend: "simulator"`，`measurement` 和两种带宽都为 `null`。
+
+实机验收需要目标显卡、配套驱动与 Vulkan ICD，以及工作进程可访问的渲染节点。在该卡上实际运行后，核对设备身份、`simulated: false`、`backend: "vulkan_hardware"` 和最终判定。单独的软件 Vulkan 自检验证软件 ICD 上的计算与读回。[工作进程配置与验证](V04-PACKAGING.md)
+
+原有的可逆试用验收命令仍须选择一种模式。模拟验收用 `isgctl accept --sim` 或 `isgctl accept --mode sim`，实机验收用 `isgctl accept --hardware` 或 `isgctl accept --mode hardware`。[实机验收步骤](HARDWARE-ACCEPTANCE.md)

@@ -1,5 +1,8 @@
 use super::{Event, Events};
-use crate::state::{classify, fits_frame, write_role, DraftKey, Poll, Queued, Route};
+use crate::state::{
+    classify, fits_frame, write_role, DraftKey, GpuDispatch, GpuRequest, GpuRoute, Poll, Queued,
+    Route,
+};
 use isg_protocol::{
     parse_json, read_frame, write_frame, EffectiveRole, ProbeResult, Request, Response, RpcError,
     WhoAmI,
@@ -114,6 +117,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     async fn rpc(&mut self, method: &str, params: Value, wait: Duration) -> io::Result<Reply> {
+        self.rpc_tracked(method, params, wait, None).await
+    }
+
+    async fn rpc_tracked(
+        &mut self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+        dispatch: Option<&GpuDispatch>,
+    ) -> io::Result<Reply> {
         let id = self.next_id;
         self.next_id = id
             .checked_add(1)
@@ -131,6 +144,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             )));
         }
         timeout(wait, async {
+            if let Some(dispatch) = dispatch {
+                dispatch.mark_sending();
+            }
             write_frame(&mut self.stream, &request).await?;
             let data = read_frame(&mut self.stream).await?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "Daemon closed the socket.")
@@ -176,6 +192,51 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     async fn dispatch(&mut self, work: &Queued, peer: Option<&WhoAmI>) -> io::Result<Reply> {
+        if let Route::Gpu(route) = &work.route {
+            if let Err(error) = route.authorize(&work.call, peer, work.readonly) {
+                return Ok(Err(error));
+            }
+            if work.call.write {
+                let Some(binding) = route.operation.binding() else {
+                    return Ok(Err(RpcError::new(
+                        -32010,
+                        "A stress write requires a GPU binding.",
+                    )));
+                };
+                let check = GpuRoute {
+                    operation: GpuRequest::Observation(binding.clone()),
+                    simulated: route.simulated,
+                    dispatch: GpuDispatch::default(),
+                };
+                let observation = check.call();
+                let reply = self
+                    .rpc(&observation.method, observation.params, READ_WAIT)
+                    .await?;
+                if let Err(error) = reply.and_then(|value| check.decode(value, Instant::now())) {
+                    return Ok(Err(error));
+                }
+            }
+            // Selection can change while the socket is reading the binding preflight.
+            if work.cancelled.load(Ordering::Acquire) || work.queued_at.elapsed() >= QUEUE_WAIT {
+                return Ok(Err(RpcError::new(
+                    -32011,
+                    "GPU request expired before dispatch.",
+                )));
+            }
+            let wait = if work.call.write {
+                WRITE_WAIT
+            } else {
+                READ_WAIT
+            };
+            return self
+                .rpc_tracked(
+                    &work.call.method,
+                    work.call.params.clone(),
+                    wait,
+                    Some(&route.dispatch),
+                )
+                .await;
+        }
         let policy = match classify(&work.call, work.device.as_ref()) {
             Ok(policy) => policy,
             Err(error) => return Ok(Err(error)),

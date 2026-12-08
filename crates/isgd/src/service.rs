@@ -69,6 +69,7 @@ pub(crate) struct Service {
     pub(crate) scan_reports: BTreeMap<PciBdf, scanner::Report>,
     pub(crate) scan_journals: BTreeMap<PciBdf, scanner::journal::Recovery>,
     pub(crate) scan_activity: tokio::sync::watch::Sender<bool>,
+    pub(crate) gpu04: crate::gpu04::GpuState,
 }
 
 impl Service {
@@ -76,6 +77,7 @@ impl Service {
         let epoch = os::instance_id().map_err(os::os_error)?;
         let boot = os::boot_id().map_err(os::os_error)?;
         let scan_journals = scanner::journal::read(&opts.state_dir)?;
+        let gpu04 = crate::gpu04::GpuState::new(epoch, opts.sim);
         let recording = if opts.recover_fans {
             Recording::default()
         } else {
@@ -110,10 +112,12 @@ impl Service {
             scan_reports: BTreeMap::new(),
             scan_journals,
             scan_activity: tokio::sync::watch::channel(false).0,
+            gpu04,
         })
     }
 
     pub(crate) fn connect(&mut self) -> IsgResult<()> {
+        self.gpu04.retire_nv();
         self.backend = None;
         self.scanner = None;
         let opened: IsgResult<Box<dyn GpuBackend>> = if self.opts.sim {
@@ -123,18 +127,7 @@ impl Service {
             })
         } else {
             RealGpu::open().and_then(|b| {
-                let running = self
-                    .opts
-                    .socket
-                    .clone()
-                    .unwrap_or_else(|| self.opts.runtime_dir.join("isgd.sock"));
-                if running != std::path::Path::new(DEFAULT_SOCKET) && self.hardware_lease.is_none()
-                {
-                    self.hardware_lease = Some(
-                        os::socket_lease(std::path::Path::new(DEFAULT_SOCKET))
-                            .map_err(os::os_error)?,
-                    );
-                }
+                self.claim_hardware_controller()?;
                 Ok(Box::new(b) as _)
             })
         };
@@ -155,6 +148,22 @@ impl Service {
                 Err(e)
             }
         }
+    }
+
+    pub(crate) fn claim_hardware_controller(&mut self) -> IsgResult<()> {
+        let running = self
+            .opts
+            .socket
+            .clone()
+            .unwrap_or_else(|| self.opts.runtime_dir.join("isgd.sock"));
+        if !self.opts.sim
+            && running != std::path::Path::new(DEFAULT_SOCKET)
+            && self.hardware_lease.is_none()
+        {
+            self.hardware_lease =
+                Some(os::socket_lease(std::path::Path::new(DEFAULT_SOCKET)).map_err(os::os_error)?);
+        }
+        Ok(())
     }
 
     pub(crate) fn gpu(&mut self) -> IsgResult<&mut (dyn GpuBackend + 'static)> {
@@ -207,6 +216,7 @@ impl Service {
         let mut devices = match self.gpu()?.devices() {
             Ok(devices) => devices,
             Err(e) => {
+                self.gpu04.retire_nv();
                 self.caps.clear();
                 self.backend_error = Some(e.clone());
                 return Err(e);
@@ -236,6 +246,7 @@ impl Service {
                 self.blocked.insert(i.bdf.clone(), e);
             }
         }
+        self.gpu04.retain_nv(&devices);
         self.caps = devices;
         self.backend_error = None;
         Ok(())

@@ -12,6 +12,7 @@ use tempfile::TempDir;
 
 mod desktop;
 mod v03;
+mod v04;
 
 const DEVICE: &str = "0000:21:00.0";
 

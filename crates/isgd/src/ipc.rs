@@ -22,6 +22,7 @@ pub(crate) enum Method {
     Existing(Command),
     Desktop(DesktopCommand),
     V03(V03Command),
+    V04(V04Command),
 }
 
 impl Method {
@@ -30,6 +31,7 @@ impl Method {
             Self::Existing(c) => c.requires_write(),
             Self::Desktop(c) => c.requires_write(),
             Self::V03(c) => c.requires_write(),
+            Self::V04(c) => c.requires_write(),
         }
     }
 }
@@ -99,6 +101,7 @@ fn request(
                     }
                 }
                 Method::Desktop(DesktopCommand::SafeguardAck(_))
+                | Method::V04(V04Command::StressCancel(_))
                 | Method::V03(
                     V03Command::RecordStart(_)
                     | V03Command::RecordStop(_)
@@ -113,6 +116,7 @@ fn request(
     }
     let result = match method {
         Method::Existing(c) => service.dispatch(c),
+        Method::V04(c) => service.dispatch_v04(c),
         Method::V03(c) => match c {
             V03Command::ScanStart(p) => service.scan_start(p).and_then(encode),
             V03Command::ScanStatus(p) => service.scan_status(&p.device).and_then(encode),
@@ -323,6 +327,11 @@ fn decode(bytes: &[u8]) -> Result<(u64, Method), (Option<u64>, RpcError)> {
     let request = serde_json::from_value::<Request>(json)
         .map_err(|e| (id, RpcError::new(-32600, e.to_string())))?;
     let id = request.id;
+    if let Some(decoded) = V04Command::decode(&request) {
+        return decoded
+            .map(|cmd| (id, Method::V04(cmd)))
+            .map_err(|e| (Some(id).filter(|n| *n > 0), e));
+    }
     if let Some(decoded) = V03Command::decode(&request) {
         return decoded
             .map(|cmd| (id, Method::V03(cmd)))
@@ -459,6 +468,7 @@ pub(crate) async fn connection(
         } else {
             None
         };
+        let gpu_observations = matches!(&cmd, Method::V04(V04Command::GpuObservations(_)));
         let (a, b) = oneshot::channel();
         tx.send(Work::Request(Box::new(cmd), admin, a))
             .await
@@ -483,14 +493,14 @@ pub(crate) async fn connection(
                     .len()
                     > MAX_FRAME
                 {
-                    send(
-                        &mut stream,
-                        &Response::error(
-                            Some(id),
-                            RpcError::new(-32603, "result exceeds frame limit; select a device"),
-                        ),
-                    )
-                    .await?;
+                    let mut error =
+                        RpcError::new(-32603, "result exceeds frame limit; select a device");
+                    if gpu_observations {
+                        error.message = "GPU response exceeds frame limit. Use gpu.inventory and query gpu.observations by device.".into();
+                        error.data =
+                            Some(serde_json::json!({"kind":"gpu_observations_frame_limit"}));
+                    }
+                    send(&mut stream, &Response::error(Some(id), error)).await?;
                     continue;
                 }
                 send(&mut stream, &response).await?;

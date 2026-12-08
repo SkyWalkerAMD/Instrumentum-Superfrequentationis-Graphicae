@@ -1,0 +1,19 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Source { uint words[]; } source;
+layout(set = 0, binding = 1, std430) writeonly buffer Destination { uint words[]; } destination;
+layout(push_constant) uniform Batch { uint count; uint workload; } batch;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= batch.count) {
+        return;
+    }
+    if (batch.workload == 0u) {
+        destination.words[i] = ~source.words[i];
+    } else {
+        uint next = (i + 1u == batch.count) ? 0u : i + 1u;
+        destination.words[i] = source.words[next] + (i ^ 0x85ebca6bu);
+    }
+}

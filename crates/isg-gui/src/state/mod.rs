@@ -1,3 +1,4 @@
+mod gpu;
 mod monitor;
 mod request;
 
@@ -13,6 +14,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
+pub(crate) use gpu::{GpuDispatch, GpuMethod, GpuRequest, GpuResponse, GpuRoute};
 pub(crate) use monitor::Poll;
 use monitor::{Clock, Polls};
 pub use request::RpcCall;
@@ -74,6 +76,7 @@ pub struct Store {
     pending: BTreeMap<String, Pending>,
     dirty: BTreeMap<DraftKey, BTreeSet<String>>,
     outgoing: VecDeque<Queued>,
+    gpu: gpu::GpuIo,
     polls: Polls,
     clock: Option<Clock>,
     virtual_clock: bool,
@@ -160,6 +163,7 @@ impl Store {
             return;
         }
         self.clear_selection();
+        self.gpu.reset_connection();
         self.devices.clear();
         self.polls = Polls::default();
         self.connection = connection;
@@ -187,18 +191,30 @@ impl Store {
             return;
         }
         if self.connected {
-            let had_write = self.pending.values().any(|p| p.write);
-            if had_write {
+            let mut uncertain = Vec::new();
+            if self.pending.values().any(|p| p.write) {
                 let target = self
                     .selected
                     .as_ref()
                     .map(ToString::to_string)
                     .unwrap_or_else(|| "the device".into());
-                self.uncertain_write = Some(format!(
+                uncertain.push(format!(
                     "Connection lost. Check {target} for the outcome of pending changes."
                 ));
             }
+            if self.gpu.has_sent_write() {
+                if let Some(binding) = &self.gpu.binding {
+                    uncertain.push(format!(
+                        "The stress request for {} has an unconfirmed outcome.",
+                        binding.bdf
+                    ));
+                }
+            }
+            if !uncertain.is_empty() {
+                self.uncertain_write = Some(uncertain.join(" "));
+            }
             self.clear_selection();
+            self.gpu.reset_connection();
             self.devices.clear();
             self.identity = None;
             self.peer = None;
@@ -305,7 +321,12 @@ impl Store {
         if !self.connected {
             return None;
         }
-        if let Some(mut user) = self.outgoing.pop_front() {
+        if let Some(mut user) = self
+            .gpu
+            .outgoing
+            .pop_front()
+            .or_else(|| self.outgoing.pop_front())
+        {
             user.readonly |= self.readonly || self.readonly_at_start;
             return Some(user);
         }
@@ -318,12 +339,13 @@ impl Store {
     pub(crate) fn complete(&mut self, work: Queued, result: Result<Value, RpcError>, at: Instant) {
         if !self.connected
             || work.connection != self.connection
-            || work.selection != self.selection
             || work.cancelled.load(Ordering::Acquire)
         {
             return;
         }
         match work.route {
+            Route::Gpu(route) => self.gpu.complete(work.selection, *route, result, at),
+            _ if work.selection != self.selection => {}
             Route::Poll(poll, base) => {
                 self.poll_result(poll, base, result, at);
             }
