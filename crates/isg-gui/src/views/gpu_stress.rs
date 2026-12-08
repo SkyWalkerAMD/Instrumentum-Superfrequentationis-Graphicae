@@ -15,6 +15,7 @@ mod goldens;
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(3);
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(750);
 const STATUS_INTERVAL: Duration = Duration::from_millis(250);
+const RUN_ID_DIGITS: usize = 20;
 
 struct SampleTime {
     bus_epoch: u64,
@@ -571,11 +572,16 @@ impl GpuPanel {
                 let label = ui.label("Run ID");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.lookup_id)
-                        .char_limit(20)
+                        // Preserve an overflow character so a long paste cannot select its prefix.
+                        .char_limit(RUN_ID_DIGITS + 1)
                         .desired_width(155.0),
                 )
                 .labelled_by(label.id);
-                let run_id = self.lookup_id.parse::<u64>().ok().filter(|id| *id != 0);
+                let run_id = self
+                    .lookup_id
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|id| *id != 0 && self.lookup_id.len() <= RUN_ID_DIGITS);
                 if ui
                     .add_enabled(run_id.is_some(), Button::new("Monitor run"))
                     .clicked()

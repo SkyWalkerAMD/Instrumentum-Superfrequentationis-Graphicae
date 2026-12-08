@@ -290,7 +290,7 @@ def check(stream, start, end, identity=None, steady=False, lost_start=None, lost
         print("Raw {} {} {}".format(e.kind, utc(e), e.raw))
     denied = sum(bool(re.search(r"\bavc:\s*denied\b", e.body, re.I)) for e in avcs)
     errors, notices, transactions = [], [], []
-    if lost_start != 0 or lost_end != 0:
+    if any(type(value) is not int or value != 0 for value in (lost_start, lost_end)):
         errors.append("invalid kernel audit loss counts {} to {}".format(lost_start, lost_end))
     loads = [e.serial for e in selected if e.kind == "MAC_POLICY_LOAD"]
     if steady and loads:

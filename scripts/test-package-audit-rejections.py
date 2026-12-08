@@ -47,10 +47,10 @@ def receipt(plan=audit.FRESH, start_generation=4, decisions=False, cold=False):
     return data + mark(5 + 10*len(plan), tag+"-end")
 
 
-def check(data, legacy=True, steady=False, lost=0):
+def check(data, legacy=True, steady=False, lost=0, lost_start=0):
     with contextlib.redirect_stdout(io.StringIO()):
         return audit.check(io.StringIO(data), tag+"-begin", tag+"-end", identity if legacy else None,
-                           steady, lost_start=0, lost_end=lost)
+                           steady, lost_start=lost_start, lost_end=lost)
 
 
 def reject(data, **args):
@@ -139,6 +139,9 @@ def main():
         raise AssertionError("accepted a missing or unordered runtime boundary")
     reject(raw, legacy=False)
     reject(strict, legacy=False, lost=1)
+    for invalid in (False, 0.0, "0", None):
+        reject(strict, legacy=False, steady=True, lost_start=invalid)
+        reject(strict, legacy=False, steady=True, lost=invalid)
     reject(raw, legacy=False, steady=True)
     for old, new in (("pid=77 uid=81", "pid=78 uid=81"), ("uid=81 auid=", "uid=22 auid="),
                      ("sauid=81", "sauid=82"), ("system_dbusd_t", "unconfined_t"),

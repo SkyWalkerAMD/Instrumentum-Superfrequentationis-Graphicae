@@ -348,6 +348,34 @@ fn monitor_can_lookup_full_width_run_id_and_sees_completed_zero_work_did_not_pas
 }
 
 #[test]
+fn pasted_run_ids_never_submit_a_truncated_prefix() {
+    for (input, accepted) in [
+        ("18446744073709551615", true),
+        ("18446744073709551616", false),
+        ("184467440737095516159", false),
+        ("000000000000000000001", false),
+    ] {
+        let mut gui = Desktop::new(true, EffectiveRole::Monitor);
+        let form = gui.snapshot();
+        let left = label(&form, "Run ID");
+        let right = label(&form, "Monitor run");
+        let field = egui::pos2((left.right() + right.left()) / 2.0, left.center().y);
+        gui.pointer(field, true);
+        gui.pointer(field, false);
+        gui.frame(vec![Event::Paste(input.into())]);
+        gui.click("Monitor run");
+        assert_eq!(
+            gui.store.gpu_pending(GpuMethod::Status),
+            accepted,
+            "{input}"
+        );
+        if accepted {
+            gui.lookup("stress.status");
+        }
+    }
+}
+
+#[test]
 fn measured_hardware_bandwidth_uses_the_workloads_unit_and_timing_source() {
     for (workload, control, basis, metric, value, interval) in [
         (

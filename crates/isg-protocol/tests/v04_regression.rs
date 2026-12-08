@@ -230,6 +230,28 @@ fn status_rates_must_match_workload_compared_bytes_time_and_backend() {
 }
 
 #[test]
+fn equivalent_decimal_rates_agree_at_the_binary64_tolerance_boundary() {
+    let mut wire = result("interconnect_completed").clone();
+    wire["measurement"]["elapsed_ns"] = wire["measurement"]["bytes"].clone();
+    wire["interconnect_gb_s"] = json!("rate_here");
+    let template = wire.to_string();
+    for (literal, accepted) in [
+        ("0.99999999999999911", true),
+        ("0.999999999999999112", true),
+        ("0.999999999999999", false),
+        ("1.0000000000000009", true),
+        ("1.0000000000000011", false),
+    ] {
+        let input = template.replace("\"rate_here\"", literal);
+        let status = serde_json::from_str::<StressStatus>(&input);
+        assert_eq!(status.is_ok(), accepted, "{literal}");
+        if let Ok(status) = status {
+            assert_eq!(status.interconnect_gb_s, Some(literal.parse().unwrap()));
+        }
+    }
+}
+
+#[test]
 fn vf_accepts_one_through_256_distinct_in_range_indices() {
     let points: Vec<_> = (0..256)
         .map(|index| json!({"index": index, "offset_mhz": -5}))
