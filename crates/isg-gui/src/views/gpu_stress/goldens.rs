@@ -5,8 +5,8 @@ use egui::{
 };
 use isg_protocol::{
     BandwidthSample, BandwidthTimeBasis, ComputeBackend, EffectiveRole, GpuBinding, GpuObservation,
-    GpuObservations, GpuQuery, GpuVendor, StressLookup, StressPlan, StressStatus, StressWorkload,
-    TerminationReason, WhoAmI,
+    GpuObservations, GpuQuery, GpuVendor, Reading, SampleStatus, StreamKey, StressLookup,
+    StressPlan, StressStatus, StressWorkload, TerminationReason, TimeBasis, WhoAmI,
 };
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -21,6 +21,53 @@ fn card() -> GpuBinding {
         generation: 41,
         vendor: GpuVendor::Amd,
     }
+}
+
+#[test]
+fn disappearing_reference_cannot_make_an_unchanged_simulated_sample_fresh() {
+    let mut gui = Desktop::new(true, EffectiveRole::Monitor);
+    gui.snapshot();
+    let sample = Reading {
+        key: StreamKey {
+            provider: "board".into(),
+            device_id: card().bdf.to_string(),
+            channel_id: "rail".into(),
+            metric: "power".into(),
+            unit: "W".into(),
+        },
+        bus_epoch: 4,
+        provider_epoch: "instance".into(),
+        sample_seq: Some(1),
+        value: Some(3.0),
+        collected_at_mono_ns: Some(50),
+        time_basis: TimeBasis::SourceSample,
+        status: SampleStatus::Ok,
+        ttl_ns: 100,
+    };
+    let mut reference = sample.clone();
+    reference.key.channel_id = "reference".into();
+    reference.collected_at_mono_ns = Some(150);
+    let mut observation = GpuObservation {
+        binding: card(),
+        provider: "board".into(),
+        readings: vec![sample, reference],
+    };
+    for count in [2, 1] {
+        observation.readings.truncate(count);
+        gui.panel
+            .observe(observation.clone(), Instant::now())
+            .unwrap();
+        let frame = gui.snapshot();
+        label(&frame, "Last reported 3 W");
+        label(&frame, "Stale");
+    }
+    observation.readings[0].bus_epoch += 1;
+    gui.panel.observe(observation, Instant::now()).unwrap();
+    let fresh = gui.snapshot();
+    label(&fresh, "3 W");
+    assert!(!painted(&fresh).any(|(text, _)| text == "Stale"));
+    gui.panel.change_selection(&mut gui.store, None);
+    assert!(gui.panel.clock_bounds.is_empty());
 }
 
 fn painted(frame: &FullOutput) -> impl Iterator<Item = (&str, Rect)> {

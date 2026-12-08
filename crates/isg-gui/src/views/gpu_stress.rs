@@ -1,4 +1,4 @@
-use super::gpu_observations::show_observation;
+use super::gpu_observations::{show_observation, update_clock_bounds};
 use super::gpu_stress_run::{StressPhase, StressRun, StressTicket};
 use crate::state::{GpuDispatch, GpuMethod, GpuRequest, GpuResponse, Store};
 use egui::{Button, ComboBox, DragValue, Grid, RichText, ScrollArea, Ui};
@@ -32,6 +32,7 @@ pub struct GpuPanel {
     verified: bool,
     observation: Option<(GpuObservation, Instant)>,
     sample_times: BTreeMap<StreamKey, SampleTime>,
+    clock_bounds: BTreeMap<u64, u64>,
     inventory_error: Option<String>,
     observation_error: Option<String>,
     inventory_due: Option<Instant>,
@@ -57,6 +58,7 @@ impl Default for GpuPanel {
             verified: false,
             observation: None,
             sample_times: BTreeMap::new(),
+            clock_bounds: BTreeMap::new(),
             inventory_error: None,
             observation_error: None,
             inventory_due: None,
@@ -157,6 +159,7 @@ impl GpuPanel {
             self.tickets.clear();
             self.observation = None;
             self.sample_times.clear();
+            self.clock_bounds.clear();
             self.observation_error = None;
             self.observation_due = None;
             self.status_due = None;
@@ -185,6 +188,7 @@ impl GpuPanel {
         self.verified = false;
         self.observation = None;
         self.sample_times.clear();
+        self.clock_bounds.clear();
         self.observation_error = None;
         self.inventory_error = None;
         self.inventory_due = None;
@@ -233,6 +237,7 @@ impl GpuPanel {
             );
         }
         self.sample_times = times;
+        update_clock_bounds(&mut self.clock_bounds, &observation.readings);
         self.observation = Some((observation, now));
         Ok(())
     }
@@ -481,6 +486,7 @@ impl GpuPanel {
                                 ui,
                                 observation,
                                 store.sim_mode(),
+                                &self.clock_bounds,
                                 now.saturating_duration_since(*received),
                                 |reading| {
                                     self.sample_times.get(&reading.key).map_or(

@@ -8,6 +8,7 @@ pub(super) fn show_observation(
     ui: &mut Ui,
     observation: &GpuObservation,
     simulated: bool,
+    clock_bounds: &BTreeMap<u64, u64>,
     since_reply: Duration,
     age_since_seen: impl Fn(&Reading) -> Duration,
 ) {
@@ -22,23 +23,13 @@ pub(super) fn show_observation(
         return;
     }
 
-    // The reply has no snapshot timestamp. A later collection in the same bus
-    // epoch establishes a lower bound on age, even when it is on another page.
-    let mut latest = BTreeMap::<u64, u64>::new();
-    for reading in &observation.readings {
-        if let Some(at) = timed_collection(reading) {
-            let stamp = latest.entry(reading.bus_epoch).or_insert(at);
-            *stamp = (*stamp).max(at);
-        }
-    }
-
     let page_id = ui.make_persistent_id(("gpu-reading-page", &observation.binding, simulated));
     let mut index = ui.data(|data| data.get_temp::<usize>(page_id).unwrap_or_default());
     let visible = page(ui, "GPU readings", &mut index, observation.readings.len());
     ui.data_mut(|data| data.insert_temp(page_id, index));
     for reading in &observation.readings[visible] {
         let minimum_age = timed_collection(reading)
-            .and_then(|at| latest.get(&reading.bus_epoch)?.checked_sub(at))
+            .and_then(|at| clock_bounds.get(&reading.bus_epoch)?.checked_sub(at))
             .map(|ns| {
                 let source_age = Duration::from_nanos(ns);
                 if simulated {
@@ -51,6 +42,23 @@ pub(super) fn show_observation(
             });
         show_reading(ui, reading, minimum_age);
     }
+}
+
+pub(super) fn update_clock_bounds(bounds: &mut BTreeMap<u64, u64>, readings: &[Reading]) {
+    if readings.is_empty() {
+        return;
+    }
+    // Each collection bounds the time on its bus, even if that particular
+    // sensor is missing on the next poll. Retire epochs once the bus changes.
+    let mut current = BTreeMap::new();
+    for reading in readings {
+        let seen = bounds.get(&reading.bus_epoch).copied();
+        if let Some(at) = timed_collection(reading).max(seen) {
+            let stamp = current.entry(reading.bus_epoch).or_insert(at);
+            *stamp = (*stamp).max(at);
+        }
+    }
+    *bounds = current;
 }
 
 fn timed_collection(reading: &Reading) -> Option<u64> {
@@ -162,6 +170,8 @@ mod tests {
             provider: "board".into(),
             readings,
         };
+        let mut clocks = BTreeMap::new();
+        update_clock_bounds(&mut clocks, &observation.readings);
         let output = egui::Context::default().run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -172,7 +182,9 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    show_observation(ui, &observation, simulated, since_reply, |_| age_since_seen);
+                    show_observation(ui, &observation, simulated, &clocks, since_reply, |_| {
+                        age_since_seen
+                    });
                 });
             },
         );
