@@ -41,6 +41,9 @@ ReadOnlyPaths=/sys
 # read udev's device database during enumeration.
 TemporaryFileSystem=/run:ro
 BindReadOnlyPaths=-/run/udev/data
+# Mask the socket directories independently of the parent mount. A read-only
+# view of a host socket still permits connect(). Activation uses only fd 3.
+InaccessiblePaths=-/run/isg -/run/isg-compute -/run/isg-sim -/run/dbus
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

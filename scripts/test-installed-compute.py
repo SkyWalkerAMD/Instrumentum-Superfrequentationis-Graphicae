@@ -92,8 +92,12 @@ def worker_snapshot(credentials, identity):
               "render binding differs from its host device")
         nodes.append(node.name)
     for hidden in ("dev/nvidiactl", "dev/kfd", "dev/mem", "dev/port", "run/isg/isgd.sock",
-                   "run/isg-compute/worker.sock", "run/dbus/system_bus_socket"):
-        check(not os.path.lexists(str(root / hidden)), "unexpected private namespace entry " + hidden)
+                   "run/isg-compute/worker.sock", "run/isg-sim/device.sock", "run/dbus/system_bus_socket"):
+        try:
+            (root / hidden).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("unexpected private namespace entry " + hidden)
     return proc, birth, dict(pid=pid, uid=uid, gid=gid, unit=scopes.pop(),
                              selinux=context, visible_render_nodes=sorted(nodes))
 
