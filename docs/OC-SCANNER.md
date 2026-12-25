@@ -99,4 +99,4 @@ isg-sim program --socket "$run/device.sock" --device "$gpu" \
 
 恢复写入、持久化或独立读回失败时，`scan status` 会显示 `restore_failed` 和 `recovery_pending`，候选为空，该设备的常规调参继续闭锁。排除故障后，如果设备处于只读维护，管理员可以结束维护并重试恢复。在本页的隔离演示中执行 `democtl profile maintenance --device "$gpu" --enabled false`，再核对扫描状态和实际功率帽。[扫描恢复实现](../crates/isgd/src/scanner.rs)
 
-申请的温、功、压限额与设备允许上限取较低值，达到任一项即中止。Safeguard+ 触发时优先执行应急功率限制，恢复曲线时保留较低功率帽。未确认的试用、维护或恢复、其他控制者冲突、活跃保护及设备身份变化都会影响能否开始或继续扫描。`probe-caps` 在 0.3.0 公共 NVML 后端返回 `isg.scanner=unsupported`。该后端缺少经过验证的逐点写入、逐点回读与独立负载接口。随包模拟设备返回 `isg.scanner=simulated`，提供可重复的节点读回、负载结果和压力轮次。[保护机制](discovery/deep/05-safeguard-protocol-and-fsm.md) · [实机记录](HARDWARE-ACCEPTANCE.md)
+申请的温、功、压限额与设备允许上限取较低值，达到任一项即中止。Safeguard+ 触发时优先执行应急功率限制，恢复曲线时保留较低功率帽。未确认的试用、维护或恢复、其他控制者冲突、活跃保护及设备身份变化都会影响能否开始或继续扫描。`probe-caps` 在 0.4.0 公共 NVML 后端仍返回 `isg.scanner=unsupported`。该后端缺少经过验证的逐点写入、逐点回读与扫描负载接口（v0.4 新增的独立 GPU 计算压测工作进程不启用实体 GPU 的 OC 扫描）。随包模拟设备返回 `isg.scanner=simulated`，提供可重复的节点读回、负载结果和压力轮次。[保护机制](discovery/deep/05-safeguard-protocol-and-fsm.md) · [实机记录](HARDWARE-ACCEPTANCE.md)

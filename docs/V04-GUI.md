@@ -4,7 +4,7 @@
 
 ## 连接并选卡
 
-`isg-gui` 默认连接 `/run/isg/isgd.sock`。演练时，先启动隔离的 `isgd --sim`。在创建模拟服务的同一终端运行 `isg-gui --socket "$run/control.sock"`，等顶部显示 **Connected**，核对选卡旁为 **Simulated GPU**。只观察时可运行 `isg-gui --readonly --socket "$run/control.sock"`。实体服务在同一位置显示 **Hardware GPU**。[隔离模拟器启动步骤](USER-GUIDE.md#启动隔离模拟器)
+`isg-gui` 默认连接 `/run/isg/isgd.sock`，并拒绝以 `root`、setuid 或 setgid 启动；若要在桌面以 **Administrator** 会话启停压力测试（包括模拟模式），请使用已加入 `isg-admin` 并重新登录的普通用户会话。演练时，先启动隔离的 `isgd --sim`。在创建模拟服务的同一终端运行 `isg-gui --socket "$run/control.sock"`，等顶部显示 **Connected**，核对选卡旁为 **Simulated GPU**。只观察时可运行 `isg-gui --readonly --socket "$run/control.sock"`。实体服务在同一位置显示 **Hardware GPU**。[隔离模拟器启动步骤](USER-GUIDE.md#启动隔离模拟器) · [CLI 与模拟前置条件](V04-CLI.md)
 
 在 **GPU** 下拉框核对厂商和完整 PCI BDF，再核对下方的 **Generation** 和 **UUID**。守护进程将厂商、BDF、代次和可选 UUID 一起绑定到任务，界面还校验模拟模式。AMD 卡可显示 **UUID unavailable**，交接任务时将 UUID 记为缺失。换卡或服务重启后重新核对整组身份，同一 BDF 可以对应新的代次。空清单显示 **The daemon reported no GPUs.**
 

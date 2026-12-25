@@ -2,6 +2,8 @@
 
 ISG 由 Linux 用户态守护进程、CLI、桌面客户端和可独立运行的虚拟设备组成。控制路径以物理卡 UUID 和完整 PCI 地址绑定。每次重新枚举或从睡眠恢复后更新代次并重新确认绑定。驱动版本只作记录，能力取决于实际可解析的入口及其在指定卡、时钟域、P-state、方向和权限下的返回。[逐项能力与实机验收矩阵](discovery/deep/15-revised-linux-feasibility.md)
 
+本文记录 v0.1／v0.2 基线控制与遥测规范；后续版本的协议增量另见：[0.2 CLI 与桌面协议](V02-CLI-GUI-SPEC.md) · [0.3 扫描、插件和验机协议](V03-SCANNER-PLUGINS-SPEC.md) · [0.4 GPU 遥测、调参与计算任务协议](V04-GPU-COMPUTE-SPEC.md)
+
 ## 进程与套接字
 
 `isgd` 默认用动态 NVML，服务地址为 `/run/isg/isgd.sock`，状态目录为 `/var/lib/isg`。命令行支持 `--socket PATH` 和 `--state-dir DIR`。显式 `--sim` 改连 `--sim-socket PATH`，默认 `/run/isg-sim/device.sock`。`isgd --recover-fans` 可由 systemd 在独立进程中执行，使用同样的运行模式、状态目录与后端路径，检查遗留风扇和试用所有权。受信任的配置决定硬件后端。设备观察接口只在测试侧使用。

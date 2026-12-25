@@ -3,7 +3,7 @@
 在 Rocky Linux 8 x86_64 上打包。构建脚本核对五个 ELF 的源码摘要、SHA-256、CPU 与 glibc 要求。`rpmbuild` 用本机的 `checkmodule` 和 `semodule_package` 编译策略，逐字节比较安装树里的程序、四份 systemd unit、策略模块及模拟示例。生成 RPM 后，脚本检查核心包和桌面包的文件归属及依赖。构建主机还需要 rpm-build、redhat-rpm-config、bash、binutils、coreutils、diffutils、util-linux、python3 和 GNU tar。
 
 ```sh
-out=$(realpath -m ../.tmp-codex/isg-rpm)
+out=$(realpath -m ../out/isg-rpm)
 mkdir -p "$out/tmp"
 export TMPDIR="$out/tmp"
 bash scripts/verify-reproducible.sh "$out/release"

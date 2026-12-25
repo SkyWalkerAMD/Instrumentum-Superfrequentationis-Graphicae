@@ -1,6 +1,6 @@
 # Linux 验收
 
-普通回归使用 Bash、Python 3.6 或更高版本，以及目录中的 `isgd`、`isgctl`、`isg-sim`。以 root 或具备 ISG 调参权限的测试账户执行。脚本在各自的临时目录新建设备状态和守护进程状态，通过三个独立进程的 Unix 套接字验证回读。模拟设备的时间只随场景事件推进。
+普通回归使用 Bash、Python 3.6 或更高版本，以及目录中的 `isgd`、`isgctl`、`isg-sim` 与 `isg-compute-worker`。以 root 或具备 ISG 调参权限的测试账户执行。脚本在各自的临时目录新建设备状态和守护进程状态，通过独立进程的 Unix 套接字（v0.4 计算测试另经私有管道激活工作进程）验证回读。模拟设备的时间只随场景事件推进。
 
 ```sh
 sudo env ISG_BINDIR=/path/to/bin bash tests/run-e2e.sh
@@ -15,7 +15,10 @@ sudo env ISG_BINDIR=/path/to/bin bash tests/run-e2e.sh six-pin-board-floor withd
 | `run-systemd-e2e.sh` | PID 1 启动临时设备与控制单元，真实 SIGKILL 后等待清理屏障，核对恢复 PID 与二次零写。在专用系统 D-Bus 上验证具名 login1、可传递的 delay inhibitor 文件描述符、成对及重复的睡眠／唤醒、GPU 与 PSU 分阶段恢复。 |
 | `run-installed-unit-e2e.sh` | 用于一次性包验收主机。要求正式 `isgd.service`、`isg-sim.service` 已经通过包附带的模拟后端配置启动。核对两个运行映像后向控制服务发送 SIGKILL，从独立设备记录检查正式 `ExecStopPost` 的 PID、两项写入、逐项回读和自动重启。 |
 | `run-golden.sh [SOURCE_ROOT]` | 对有 Rust 源码的工作区，调用五套既有 Rust 测试并逐一匹配 89 个公开向量 ID。Cargo 使用锁文件和离线依赖缓存。每组输出已实跑的 ID 并按组计数。 |
-| `run-gui-e2e.sh RELEASE_DIRECTORY` | 使用发布目录中的四个程序，逐项检查补全、JSON 和交互终端 watch、V/F 分组编辑及服务端预测、实际风扇写入、六针限功率、事务确认和到期恢复。在真实 X11 窗口核对三种会话的帧、像素、渲染器、设备与权限，并向窗口发送鼠标和键盘事件。 |
+| `run-gui-e2e.sh RELEASE_DIRECTORY` | 使用发布目录中的五个程序（`isgd`、`isgctl`、`isg-sim`、`isg-gui`、`isg-compute-worker`，本入口驱动 CLI 与桌面端到端流程），逐项检查补全、JSON 和交互终端 watch、V/F 分组编辑及服务端预测、实际风扇写入、六针限功率、事务确认和到期恢复。在真实 X11 窗口核对三种会话的帧、像素、渲染器、设备与权限，并向窗口发送鼠标和键盘事件。 |
+| `v03_e2e.py` | 需以 root 配合 `ISG_BINDIR` 及旧版客户端变量 `ISGCTL_V01`（官方 0.1.0 `isgctl`）、`ISGCTL_V02`（官方 0.2.0 `isgctl`）运行。覆盖 OC Scanner 四锚点求解／重试／取消／基线恢复、Safeguard+ 中断与离线回放、有界录制、受管 v2 提供者断连与定时 HID 隔离、离线 HID 场景、`accept` 模拟与硬件失配保护，以及已核验摘要的 0.1.0／0.2.0 客户端兼容。 |
+| `v04_e2e.py` | 配合 `ISG_BINDIR`（含同目录的 `isg-compute-worker`）运行；可选设置 `ISG_V03_CTL`（官方 0.3.0 `isgctl`，核验 SHA-256 后附加旧版客户端兼容用例）。覆盖模拟 NVIDIA 与 AMD 绑定清单及逐卡遥测、`vram`／`interconnect` 压测完成与提前取消（保留部分已完成工作量且零误差）、模拟调参契约及 0.3.0 客户端 `probe-caps`／`status` 兼容。 |
+| `installed_provider_stop.py` | 由 `scripts/test-installed-provider.sh` 在已安装包的 Rocky 8 Enforcing 主机上通过 `observe`／`exercise` 子命令调用（需 `python3-dbus`、`dbus-monitor`、`stdbuf`）。核对停止 `isgd.service` 时通过系统 D-Bus 向 PID 1 发出 `StopUnit` 停止受管合成提供者（`isg-plugin-labpsu.service`）及 `JobRemoved`（`done`）证据。 |
 
 systemd 两个入口均须以 root 在 systemd 为 PID 1 的已启动 Linux 上执行。私有总线夹具另需 `dbus-daemon`、系统解释器 `/usr/bin/python3` 的 dbus-python 和 PyGObject；Rocky 8 对应 `dbus-daemon`、`python3-dbus` 和 `python3-gobject-base`。信号源与连接地址均限于临时私有总线。夹具会移除临时单元和运行目录。在 SELinux 主机上，私有夹具使用系统的通用服务域；正式包入口在标准路径核对已安装 `isgd_t`、`isg_sim_t` 的 Enforcing 运行。
 

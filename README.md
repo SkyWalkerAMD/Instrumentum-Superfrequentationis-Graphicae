@@ -2,7 +2,7 @@
 
 ISG 是 Linux 上的 GPU 监控与控制工具。普通用户可以从桌面或终端查看多张卡的温度、频率、功率、风扇和供电告警。管理员可通过同一守护进程试用设置、确认结果或回滚。可用的调节范围取决于当前 GPU 与驱动实际提供的接口。
 
-当前开发分支为 **0.4.0 本地候选版**。新版按设备绑定读取 GPU 遥测，使用独立计算进程做可取消的压力测试。每次测试均记录计划最小工作量、完成量、数据差异和终止原因。安装本地候选包后，可在源码根目录运行 `bash docs/examples/sim-v04.sh` 体验模拟设备上的完整与提前取消两条路径。[0.4 GPU 接口](docs/V04-GPU-COMPUTE-SPEC.md) · [无卡演示](docs/examples/sim-v04.sh)
+最新正式版本为 **[v0.4.0](https://github.com/SkyWalkerAMD/Instrumentum-Superfrequentationis-Graphicae/releases/tag/v0.4.0)**（当前发布后分支仅整理文档修订、审计记录、四机复验与实机验收方案及整改设计，不引入未发布的运行时代码改动）。0.4.0 按设备绑定读取 GPU 遥测，使用独立计算进程做可取消的压力测试，每次测试均记录计划最小工作量、完成量、数据差异和终止原因。安装 0.4.0 核心包后，可在源码根目录运行 `bash docs/examples/sim-v04.sh` 体验模拟设备上的完整与提前取消两条路径。[0.4 GPU 接口](docs/V04-GPU-COMPUTE-SPEC.md) · [无卡演示](docs/examples/sim-v04.sh)
 
 0.3.0 支持四锚点 OC Scanner、外部遥测插件、被动 HID 输入和 JSONL 录制回放。没有 NVIDIA 显卡或数字电源也可以使用随包模拟器跑完整扫描、验机和告警回放。当前公共 NVML 后端的扫描能力为 `unsupported`。实体 HID 接入需要绑定具体设备，由 systemd 限定设备权限和系统调用。实体 GPU 的可逆调参和具体电源型号的被动输入需分别现场验收。[无卡演示](#无卡体验) · [实体 HID 接入条件](docs/PLUGINS.md#实体-hid-的接入条件) · [实机验收](docs/HARDWARE-ACCEPTANCE.md)
 
@@ -19,8 +19,8 @@ Ubuntu 在下载目录执行，按需选择无头或桌面安装命令。
 
 ```sh
 . /etc/os-release
-core="./isg_0.3.0-1_ubuntu${VERSION_ID}_amd64.deb"
-gui="./isg-gui_0.3.0-1_ubuntu${VERSION_ID}_amd64.deb"
+core="./isg_0.4.0-1_ubuntu${VERSION_ID}_amd64.deb"
+gui="./isg-gui_0.4.0-1_ubuntu${VERSION_ID}_amd64.deb"
 
 sha256sum --check --ignore-missing SHA256SUMS
 sudo apt install "$core"          # 无头
@@ -30,15 +30,15 @@ sudo apt install "$core" "$gui"   # 桌面
 Rocky Linux 或已配置发行版依赖仓的 RHEL 可使用 DNF。如果升级前仍要运行旧版 0.2 读取基线，或准备回退到 0.2，请先核对主机的 NSS 配置和旧版兼容策略。[EL 的 NSS 兼容策略](docs/USER-GUIDE.md#el-的-nss-兼容策略)
 
 ```sh
-core=./isg-0.3.0-1.el8.x86_64.rpm
-gui=./isg-gui-0.3.0-1.el8.x86_64.rpm
+core=./isg-0.4.0-1.el8.x86_64.rpm
+gui=./isg-gui-0.4.0-1.el8.x86_64.rpm
 
 sha256sum --check --ignore-missing SHA256SUMS
 sudo dnf install "$core"          # 无头
 sudo dnf install "$core" "$gui"   # 桌面
 ```
 
-**从 0.2.0 升级**时，先用 `isgctl --json status` 核对各卡，结束未确认的试用，记录服务使用的套接字、后端及 `whoami` 返回的权限。然后执行上面的安装命令。已安装 `isg-gui` 的主机应在同一包管理器事务中升级两个包，桌面包精确依赖同版核心。安装完成后，可用以下命令核对版本、连接身份、设备与服务恢复情况。
+**从 0.3.0 升级**时，先用 `isgctl --json status` 核对各卡，结束未确认的试用，记录服务使用的套接字、后端及 `whoami` 返回的权限。然后执行上面的安装命令。已安装 `isg-gui` 的主机应在同一包管理器事务中升级两个包，桌面包精确依赖同版核心。若需在运行中的主机手动降级回 `0.3.0`，须在包管理器事务开始前先停止 `isg-compute.socket` 并确认所有 `isg-compute@*.service` 实例已退出（详见[打包与验收](docs/V04-PACKAGING.md)）。安装完成后，可用以下命令核对版本、连接身份、设备与服务恢复情况。
 
 ```sh
 isgctl --version
@@ -48,14 +48,15 @@ isgctl --json probe-caps
 isgctl --json status
 ```
 
-核对 `sim_mode`、设备身份、已有配置槽位和设置回读与升级前一致。0.1／0.2 客户端可继续连接 0.3 守护进程。扫描、v2 插件和录制命令需要 0.3 客户端。升级保留 `isg-admin` 组、设备数据 `/var/lib/isg` 和模拟设备数据 `/var/lib/isg-sim`。单独移除桌面使用 `sudo apt purge isg-gui` 或 `sudo dnf remove isg-gui`。[打包及状态目录说明](scripts/README.md)
+核对 `sim_mode`、设备身份、已有配置槽位和设置回读与升级前一致。0.1／0.2／0.3 客户端可继续连接 0.4 守护进程使用既有功能；扫描、v2 插件和录制命令需要 0.3 及以上客户端，0.4 的按设备绑定 GPU 遥测与独立压测命令需要 0.4 客户端。安装与升级保留 `isg-admin` 组、专用计算系统账户及主组 `isg-compute`、设备数据 `/var/lib/isg` 和模拟设备数据 `/var/lib/isg-sim`。单独移除桌面使用 `sudo apt purge isg-gui` 或 `sudo dnf remove isg-gui`。[打包及状态目录说明](scripts/README.md)
 
 ## 无卡体验
 
-在 Linux 安装核心包和 Python 3，使用已经重新登录的 `isg-admin` 账户。在 **0.3.0 源码目录**运行下面一行，可在私有套接字启动模拟设备和 `isgd --sim`，扫描四个电压锚点、保存录制文件、验机并验证合成 HID 帧。脚本完成后会退出两个进程，打印输出目录，供离线复查。
+在 Linux 安装 **0.4.0** 核心包和 Python 3，使用已经重新登录的 `isg-admin` 账户。在 **0.4.0 源码目录**运行下面第一条命令，可在私有套接字启动模拟设备和 `isgd --sim`，完成按设备绑定的 NVIDIA／AMD 模拟遥测读回，并运行独立计算压测的完整完成与提前取消两条路径；第二条命令则覆盖四锚点 OC Scanner、JSONL 录制、`accept --sim` 与合成 HID 帧验证并打印离线输出目录。若通过 `ISG_BINDIR` 使用本地源码构建的二进制，请在拉取或构建前设置 `umask 022`（确保工作目录、父目录及 `isg-compute-worker` 均不可被同组或其他用户写入），且不要以 root 直接运行普通用户可写的构建产物。[0.4 命令行用法](docs/V04-CLI.md) · [0.4 守护进程运行说明](docs/V04-DAEMON.md)
 
 ```sh
-bash docs/examples/sim-v03.sh
+bash docs/examples/sim-v04.sh
+bash docs/examples/sim-v03.sh   # 可选：体验 0.3 起支持的扫描、录制与合成 HID 流程
 ```
 
 使用已运行的隔离模拟服务时，在同一终端设置 `ISG_SOCKET="$run/control.sock"` 并导出，随后可直接运行以下两条。验机报告的 `passed` 和每一步的 `outcome` 给出本次结果。HID 管道可单独运行，只需核心包。
@@ -70,7 +71,7 @@ isg-sim hid-replay --scenario six-pin-imbalance | isgctl --json plugin verify-hi
 
 ## 首次连接
 
-在装好 NVIDIA 驱动的主机启动服务。只读查询和桌面启动均在普通账户下执行。无卡主机可以直接运行[隔离模拟演示](docs/USER-GUIDE.md#启动隔离模拟器)。
+在装好 NVIDIA 驱动，或启用 Linux `amdgpu` 内核驱动的 AMD GPU 主机启动服务（0.4 起支持通过 `amdgpu-sysfs` 进行无 NVML 依赖的只读 GPU 遥测，并按驱动实际暴露提供只读调参回读；实体 AMD 写入仍为 `unsupported`）。只读查询和桌面启动均在普通账户下执行。无卡主机可以直接运行[隔离模拟演示](docs/USER-GUIDE.md#启动隔离模拟器)。
 
 ```sh
 sudo systemctl start isgd.service
@@ -84,15 +85,17 @@ isgctl watch --live
 
 ## 从源码运行
 
-Linux 上安装 Rust GNU 工具链和原生链接器。只构建无头工具时指定三个包。构建桌面需要 X11、Wayland、XKB 与 GL 的开发库，可参照工作流中的 Ubuntu 或 Rocky 安装清单。
+Linux 上安装 Rust GNU 工具链和原生链接器。只构建无头工具时指定四个包（包含独立的计算压测工作进程 `isg-compute-worker`）。构建桌面需要 X11、Wayland、XKB 与 GL 的开发库，可参照工作流中的 Ubuntu 或 Rocky 安装清单。
 
 ```sh
-cargo build --locked -p isgd -p isgctl -p isg-sim
+cargo build --locked -p isgd -p isgctl -p isg-sim -p isg-compute-worker
 cargo build --locked -p isg-gui
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
 [CLI、桌面与模拟演示](docs/USER-GUIDE.md) · [版本变更](CHANGELOG.md) · [控制协议](docs/SPEC.md) · [0.2 桌面协议](docs/V02-CLI-GUI-SPEC.md) · [0.3 扫描、插件和验机协议](docs/V03-SCANNER-PLUGINS-SPEC.md) · [RPM、DEB 与离线构建](scripts/README.md) · [黄金用例](docs/discovery/deep/13-golden-test-vectors.md)
+
+[0.4 GPU 与计算协议](docs/V04-GPU-COMPUTE-SPEC.md) · [0.4 守护进程](docs/V04-DAEMON.md) · [0.4 CLI](docs/V04-CLI.md) · [0.4 桌面](docs/V04-GUI.md) · [0.4 NVIDIA](docs/V04-NVIDIA.md) · [0.4 AMD](docs/V04-AMD.md) · [0.4 计算工作进程](docs/V04-COMPUTE-WORKER.md) · [0.4 打包与验收](docs/V04-PACKAGING.md) · [0.4 四机最终产物复验](docs/V04-FOUR-MACHINE-REVERIFICATION.md) · [0.4 实体 GPU 验收方案](docs/V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md) · [0.4 发布后整改设计](docs/V04-POST-RELEASE-REMEDIATION-DESIGN.md) · [0.4 交接与净室审计](docs/audits/10-v04-handoff-and-cleanroom-audit.md)
 
 ISG 原创代码、桌面设计和图标使用 MIT 许可证。发行包保留第三方代码、协议数据和内置字体各自的许可与版权声明。[项目许可证](LICENSE) · [核心包第三方声明](licenses/CORE-NOTICES.txt) · [桌面包第三方声明](licenses/GUI-NOTICES.txt) · [Rust 标准库声明](licenses/RUST-LIBRARY-NOTICES.txt)

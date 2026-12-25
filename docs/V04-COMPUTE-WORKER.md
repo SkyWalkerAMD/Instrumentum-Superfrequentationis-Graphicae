@@ -59,7 +59,7 @@ A separate watchdog covers blocking driver calls, terminal writes and teardown. 
 /usr/libexec/isg/isg-compute-worker --self-check-vulkan-software
 ```
 
-From a source checkout, use `cargo run -p isg-compute-worker -- --self-check-vulkan-software`. With a CPU Vulkan implementation installed, this command runs both workloads using 65,539 words each. Each workload exercises two dispatches, a full 65,536-word batch and a three-word tail, with a fence and independent CPU comparison for each. Its result describes the selected software implementation. Physical hardware qualification requires a separate run on the identified GPU.
+From a source checkout, use `cargo run --locked -p isg-compute-worker -- --self-check-vulkan-software`. With a CPU Vulkan implementation installed, this command runs both workloads using 65,539 words each. Each workload exercises two dispatches, a full 65,536-word batch and a three-word tail, with a fence and independent CPU comparison for each. Its result describes the selected software implementation. Physical hardware qualification requires a separate run on the identified GPU.
 
 Rocky Linux 8's Mesa 23.1.4 package requires an explicit software-driver opt-in. Scope it to the diagnostic process.
 

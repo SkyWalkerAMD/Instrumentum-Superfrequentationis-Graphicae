@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 在 systemd 上注册参考回放提供者
 
-下面的 Linux 示例使用已安装的 0.3.0 核心包、系统 `isgd.service`、专用本地用户与组 `isg-labpsu`、合成设备名 `lab-psu`。先建立无登录 shell 的专用系统账户及同名主组，确认它没有额外组且该组只有它使用。包内 `/usr/libexec/isg/plugins/isgctl` 负责运行受监管的提供者。把示例从项目源码目录安装到对应位置。
+下面的 Linux 示例使用已安装的 0.4.0 核心包、系统 `isgd.service`、专用本地用户与组 `isg-labpsu`、合成设备名 `lab-psu`。先建立无登录 shell 的专用系统账户及同名主组，确认它没有额外组且该组只有它使用。包内 `/usr/libexec/isg/plugins/isgctl` 负责运行受监管的提供者。把示例从项目源码目录安装到对应位置。
 
 ```sh
 sudo groupadd --system isg-labpsu

@@ -12,7 +12,7 @@
 
 ## 设备与运行依赖
 
-硬件计算实例使用专用系统账户 `isg-compute`，主组为 `isg-compute`，通过 `render` 组访问主机已授权的 DRM 渲染节点。模板清空 Linux capabilities，启用 `NoNewPrivileges`、独立设备和网络命名空间、只读系统目录和设备 cgroup 白名单。每个设备路径单独同时列入挂载和访问规则。当前默认范围是 `/dev/dri/renderD128` 至 `renderD191`。对没有可用渲染节点或需要其他控制节点的驱动，硬件工作负载应报告不可用。安装不修改主机 GPU 节点的属组或权限。
+硬件计算实例使用专用系统账户 `isg-compute`，主组为 `isg-compute`，通过 `render` 组访问主机已授权的 DRM 渲染节点。模板清空 Linux capabilities，启用 `NoNewPrivileges`、独立设备和网络命名空间、只读系统目录和设备 cgroup 白名单。模板使用 `TemporaryFileSystem=/run:ro`（仅按需只读绑定 `BindReadOnlyPaths=-/run/udev/data` 供 DRM 枚举读取 udev 设备库），并在其上通过 `InaccessiblePaths=-/run/isg -/run/isg-compute -/run/isg-sim -/run/dbus` 独立屏蔽四个套接字目录（正式发布提交 `d1ff6b9` 引入）：宿主套接字的只读视图仍允许 `connect()`，独立屏蔽可确保工作进程仅通过继承的 fd 3 通信。每个设备路径单独同时列入挂载和访问规则。当前默认范围是 `/dev/dri/renderD128` 至 `renderD191`。对没有可用渲染节点或需要其他控制节点的驱动，硬件工作负载应报告不可用。安装不修改主机 GPU 节点的属组或权限。
 
 工作进程在硬件路径按需加载系统 Vulkan loader 和适配设备的 ICD。核心包的 ELF 装载检查与软件包依赖检查均可在没有 Vulkan 的主机上执行。观察数据和模拟模式可独立使用。EL 的 targeted 策略在 EL8 原生编译。它为硬件工作进程分配 `isg_compute_t`，为控制器通过私有标准输入输出通道启动的模拟工作进程分配 `isg_compute_sim_t`。在 Rocky 8 上，主节点和渲染节点均使用 `dri_device_t` 标签，区别由 systemd 的逐路径设备挂载与 cgroup 规则实施。
 
@@ -33,8 +33,8 @@ RH_SW_VULKAN=1 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
     "$ISG_BINDIR/isg-compute-worker" --self-check-vulkan-software
 ```
 
-本地预演的四种目标为 Rocky Linux 8、9、10 和 Ubuntu 24.04。生命周期检查先安装正式 v0.3.0 核心包与桌面包，升级到候选 v0.4.0，再降回原发行包。检查覆盖已有配置和模拟状态、活动服务、旧版提供者入口、工作进程和注册单元清理，以及重新安装后的专用 UID/GID。Enforcing 检查使用宿主实际策略、内核审计记录和进程安全上下文。用于核对旧发行文件的 `SHA256SUMS` 自身 SHA-256 为 `90c79c03d5a743181828b6ae36e4e97e34bf2ac6b40a7dc5972a962035d057c0`。[生命周期入口](../scripts/test-package.sh)
+本地预演的四种目标为 Rocky Linux 8、9、10 和 Ubuntu 24.04。生命周期检查先安装正式 v0.3.0 核心包与桌面包，升级到正式 v0.4.0 核心包与桌面包，再降回原 v0.3.0 发行包。检查覆盖已有配置和模拟状态、活动服务、旧版提供者入口、工作进程和注册单元清理，以及重新安装后的专用 UID/GID。其中 Rocky Linux 8、9、10 以 `--enforcing` 运行，使用宿主实际策略、内核审计记录和进程安全上下文；Ubuntu 24.04 以 `--systemd` 运行（不在脚本内启用 `--enforcing` 或 `auditd` 门禁）。用于核对旧发行文件的 v0.3.0 `SHA256SUMS` 自身 SHA-256 为 `90c79c03d5a743181828b6ae36e4e97e34bf2ac6b40a7dc5972a962035d057c0`。[生命周期入口](../scripts/test-package.sh)
 
 在运行中的主机降级，先按站点服务策略停止 `isg-compute.socket`，确认所有 `isg-compute@*.service` 实例已退出，再调用包管理器。任一步未成功就应在包事务开始前停下。隔离事务试验中，Rocky 8 的 RPM 4.14 会在已装包的 `%triggerprein` 返回失败后继续运行旧包的安装脚本。Ubuntu 24.04 的 dpkg 在站点拒绝停止活动监听器时，可以转调已发行 v0.3 的 `prerm failed-upgrade` 并继续降级。
 
-在源码根目录运行 `python3 -B scripts/rehearse-v04.py --plan` 可查看各目标命令。提供候选发布目录、RPM 和 DEB 目录及旧版发行件目录后，可在启动来宾前运行离线预检。独立 v0.4 集成检查使用本机根账户拥有的候选 ELF 目录和从已核对旧包提取的 v0.3 客户端。[预演入口](../scripts/rehearse-v04.py)
+在源码根目录运行 `python3 -B scripts/rehearse-v04.py --plan` 可查看各目标命令。提供 v0.4.0 发布目录、RPM 和 DEB 目录及正式 v0.3.0 发行件目录后，可在启动来宾前运行离线预检。`--release-dir` 所需的五个发布 ELF、`BUILD-INFO` 与 6 行 `SHA256SUMS` 不在 GitHub Release 附件中，必须取自 `d1ff6b9` 对应 Actions 产物 `rocky8-release-and-rpm`，或在 Rocky Linux 8 上按 `d1ff6b9` 精确复现构建。执行 `--run` 前，务必先对照正式 v0.4.0 `SHA256SUMS` 核验暂存的 RPM 和 DEB 整包 SHA-256，防止混入修复前包件。独立 v0.4 集成检查使用本机根账户拥有的 v0.4.0 发布 ELF 目录和从已核对旧包提取的 v0.3.0 客户端。[预演入口](../scripts/rehearse-v04.py) · [四机最终资产复验手册](V04-FOUR-MACHINE-REVERIFICATION.md)

@@ -177,6 +177,7 @@ isg-gui --replay "$run/session.jsonl"
 6. **模拟面板**。连接到 `isgd --sim` 时可见。管理员可选上表中的场景，监控用户可观察其结果。
 7. **OC Scanner**。观察锚点、量子、测试置信度及取消后的恢复。候选可与当前 V/F 草稿对比，确认导入后仍要单独试用。[扫描操作](OC-SCANNER.md)
 8. **Plugins**。选择提供者可查看版本、轮询延迟、连接状态及各测点的时效。只读 PSU 输入区按所选 GPU 和插口展示。[提供者和 HID 读数](PLUGINS.md)
+9. **GPU stress**。v0.4 新增的独立 GPU 观测与计算压测页，支持按设备绑定读取 NVIDIA 与 AMD 遥测，并由管理员启动或取消独立的 `VRAM`／`Interconnect` 压测（只读会话可按完整十进制 `Run ID` 轮询状态）。该页独立选卡且不修改频率、功率、风扇或 V/F 设置，并刻意屏蔽 `Ctrl+F`、`Ctrl+Enter`、`Ctrl+R` 等全局快捷键以免误触提交压测。[v0.4 桌面 GPU 观测与压测](V04-GUI.md)
 
 实时桌面在会话 D-Bus 有 `org.freedesktop.Notifications` 服务时，向所选 GPU 的 Safeguard+ 应急动作、待确认试用和扫描终态发出通知。看门狗在剩余时间进入 10 秒及 3 秒区间时分别提醒，同一事务在同一区间只提醒一次。扫描完成、取消、中止或恢复失败按任务去重。用 `--no-notifications` 关闭。通知服务缺席时仍可从窗口读取同一状态，独立离线回放期间只在时间轴显示历史事件。自行构建时可用 `cargo build --locked -p isg-gui --no-default-features` 关闭 `desktop-notifications` 特性。
 
@@ -192,7 +193,7 @@ isg-gui --replay "$run/session.jsonl"
 | 看到的状态 | 核对方法 |
 |---|---|
 | 套接字连接失败 | 确认客户端和守护进程使用相同的 `--socket`。系统服务可用 `systemctl status isgd.service` 和 `journalctl -u isgd.service -b` 检查本次启动。隔离演示的日志在 `$run/daemon.log` 和 `$run/sim.log`。 |
-| 私有模拟服务报告套接字目录不受信 | 检查路径各级所有者及组写权限。使用当前账户的私有运行时目录，或从源码根目录运行 `XDG_RUNTIME_DIR=/tmp bash docs/examples/sim-v03.sh`，让演示在带 sticky 位的系统 `/tmp` 下创建专用的 0700 子目录。 |
+| 私有模拟服务报告套接字目录不受信 | 检查路径各级所有者及组／其他写权限（本地源码构建还须确保 `isg-compute-worker` 及其上级目录无组／其他写权限）。使用当前账户的私有运行时目录，或从源码根目录运行 `TMPDIR=/tmp bash docs/examples/sim-v04.sh`（v0.3 扫描／录制演示用 `XDG_RUNTIME_DIR=/tmp bash docs/examples/sim-v03.sh`），让演示在带 sticky 位的系统 `/tmp` 下创建专用的 0700 子目录。[v0.4 模拟脚本](examples/sim-v04.sh) · [v0.3 模拟脚本](examples/sim-v03.sh) |
 | 已连接但写控件不可用 | 在同一桌面用户会话执行 `isgctl --json whoami`，自定义套接字需加相同的 `--socket`。核对组是否已随新登录生效、GUI 是否设置 `--readonly`，再查看选卡能力、维护状态和未决事务。 |
 | 读数缺失或变为 stale | 在 `status` 或逐帧 `watch --json` 中核对同一流键的提供者、采集时间与 TTL。连接中断时先恢复服务，再等待该源产生新样本。 |
 | 窗口未能打开 | 从普通用户已登录的桌面终端启动 `isg-gui`，查看错误输出，核对 X11 或 Wayland 会话和 GL 驱动。SSH 无头会话仍可用 `isgctl`。 |
@@ -200,12 +201,12 @@ isg-gui --replay "$run/session.jsonl"
 
 ## EL 的 NSS 兼容策略
 
-Rocky 9 的默认 `passwd` 和 `group` 查找顺序可为 `sss files systemd`。在 SELinux Enforcing 主机的实包升级中，即使 SSSD 已停止，原版 0.2 的 `isgd_t` 在查询身份时仍尝试遍历标记为 `sssd_var_lib_t` 的目录，产生了 `dir { search }` 拒绝。0.3 的主策略随核心 RPM 在优先级 200 安装，可独立处理该默认 NSS 配置。只有在安装 0.3 前仍需运行旧服务，或有意回退至 0.2 时，才需要评估附带的 0.2 兼容模块。这个模块只授予 `isgd_t` 对 `sssd_var_lib_t`、`sssd_public_t` 两类目录的 `search` 权限。[兼容规则](../packaging/selinux/v02-nss.inc)
+Rocky 9 的默认 `passwd` 和 `group` 查找顺序可为 `sss files systemd`。在 SELinux Enforcing 主机的实包升级中，即使 SSSD 已停止，原版 0.2 的 `isgd_t` 在查询身份时仍尝试遍历标记为 `sssd_var_lib_t` 的目录，产生了 `dir { search }` 拒绝。0.3 起（含 0.4.0）的主策略随核心 RPM 在优先级 200 安装，可独立处理该默认 NSS 配置；`0.4.0` 核心 RPM 仍继续附带 `isg_v02_nss.pp` 与 `v02-nss.sh`。只有在升级前仍需运行 0.2 旧服务，或有意回退至 0.2 时，才需要评估附带的 0.2 兼容模块。这个模块只授予 `isgd_t` 对 `sssd_var_lib_t`、`sssd_public_t` 两类目录的 `search` 权限。[兼容规则](../packaging/selinux/v02-nss.inc)
 
-先用 `getenforce` 和 `grep -E '^(passwd|group):' /etc/nsswitch.conf` 核对现场配置。需要运行 0.2 时，在启动旧 `isgd` 或回退软件包**之前**加载兼容模块。以下命令在 Bash 和 0.3.0 发布下载目录执行。准备核心 RPM 和同一发布页的 `SHA256SUMS`。精简 EL 主机在升级核心包前就需要助手的 `flock`（util-linux 工具，Rocky 9 由 `util-linux-core` 提供）和 `cmp`（`diffutils`），缺少时先执行 `sudo dnf install util-linux diffutils`。示例核对必需命令和核心 RPM 的摘要，再把包中的两个文件提取到 root 专用目录，以便旧包运行期间仍可使用。
+先用 `getenforce` 和 `grep -E '^(passwd|group):' /etc/nsswitch.conf` 核对现场配置。需要运行 0.2 时，在启动旧 `isgd` 或回退软件包**之前**加载兼容模块。以下命令在 Bash 和 0.4.0 发布下载目录执行。准备核心 RPM 和同一发布页的 `SHA256SUMS`。精简 EL 主机在升级核心包前就需要助手的 `flock`（util-linux 工具，Rocky 9 由 `util-linux-core` 提供）和 `cmp`（`diffutils`），缺少时先执行 `sudo dnf install util-linux diffutils`。示例核对必需命令和核心 RPM 的摘要，再把包中的两个文件提取到 root 专用目录，以便旧包运行期间仍可使用。
 
 ```bash
-rpm03=isg-0.3.0-1.el8.x86_64.rpm
+core_rpm=isg-0.4.0-1.el8.x86_64.rpm
 keep=$(sudo mktemp -d /root/isg-v02-nss.XXXXXXXX)
 helper="$keep/usr/share/isg/v02-nss.sh"
 module="$keep/usr/share/selinux/packages/isg_v02_nss.pp"
@@ -216,13 +217,13 @@ module="$keep/usr/share/selinux/packages/isg_v02_nss.pp"
             command -v "$tool" >/dev/null || { printf "缺少命令 %s\n" "$tool" >&2; exit 1; }
         done
     '
-    core_line=$(sha256sum -- "$rpm03")
+    core_line=$(sha256sum -- "$core_rpm")
     grep -Fx -- "$core_line" SHA256SUMS
     sudo bash -e -o pipefail -c '
         cd -- "$1"
         rpm2cpio "$2" | cpio -id --quiet --no-absolute-filenames \
             ./usr/share/isg/v02-nss.sh ./usr/share/selinux/packages/isg_v02_nss.pp
-    ' sh "$keep" "$(realpath -- "$rpm03")"
+    ' sh "$keep" "$(realpath -- "$core_rpm")"
     sudo test -s "$helper"
     sudo test -s "$module"
     sudo sh "$helper" install "$module"
@@ -236,12 +237,12 @@ RPM 中的助手先用构建时写入的 SHA-256 核对 `.pp`，再以优先级 
 sudo semodule -s targeted -lfull | awk '$2 == "isg" || $2 == "isg_v02_nss"'
 ```
 
-**升级到 0.3。** 完成旧版基线读取后，用 DNF 在同一事务中升级核心包和已安装的桌面包。0.3 主策略已装入后，用保留的助手撤下这次兼容模块。若已换终端，把 `helper` 设为安装时打印的完整路径。只有同名模块仅在优先级 210，且导出的当前模块与保存的原件逐字节相同，助手才会移除它。有其他优先级或内容变化时，保留现场策略并核对归属。重新启动原先活动的服务，在正常运行的服务上重新查询身份与设备。以实际升级和服务重启时间区分审计窗口，已发生的 AVC 保留其原始时间。[核心与桌面升级命令](../README.md#安装与升级)
+**升级到 0.4.0。** 完成旧版基线读取后，用 DNF 在同一事务中升级核心包和已安装的桌面包（0.4.0 经 CI 验证的直接升级基线为 0.3.0；从 0.2.0 迁移时建议先经已校验的 0.3.0 过渡，再升至 0.4.0）。0.4.0 主策略（优先级 200）已装入后，用保留的助手撤下这次兼容模块。若已换终端，把 `helper` 设为安装时打印的完整路径。只有同名模块仅在优先级 210，且导出的当前模块与保存的原件逐字节相同，助手才会移除它。有其他优先级或内容变化时，保留现场策略并核对归属。重新启动原先活动的服务，在正常运行的服务上重新查询身份与设备。以实际升级和服务重启时间区分审计窗口，已发生的 AVC 保留其原始时间。[核心与桌面升级命令](../README.md#安装与升级)
 
 ```sh
 (
     set -e
-    rpm -q --qf '%{NAME} %{VERSION}\n' isg | grep -Fx 'isg 0.3.0'
+    rpm -q --qf '%{NAME} %{VERSION}\n' isg | grep -Fx 'isg 0.4.0'
     sudo sh "$helper" remove
     sudo systemctl try-restart isg-sim.service isgd.service
     isgctl --socket /run/isg/isgd.sock --json whoami
@@ -249,7 +250,7 @@ sudo semodule -s targeted -lfull | awk '$2 == "isg" || $2 == "isg_v02_nss"'
 )
 ```
 
-**有意回退到 0.2。** 先按上面的步骤用已校验的 0.3 核心 RPM 启用兼容模块，再到已核对 `SHA256SUMS` 的 0.2.0 发布包目录运行下列命令。旧服务仍需运行期间，保留兼容模块及提取的管理脚本。以后重新升级至 0.3 或移除 0.2 后，用该脚本的 `remove` 命令结束这次兼容窗口。
+**有意回退到 0.2。** 先按上面的步骤用已校验的 0.4.0 核心 RPM（仍附带 `isg_v02_nss.pp` 与 `v02-nss.sh`）启用兼容模块；若当前主机正在运行 0.4.0，请先按[打包与降级说明](V04-PACKAGING.md)停止 `isg-compute.socket` 并确认 `isg-compute@*.service` 已退出，再到已核对 `SHA256SUMS` 的 0.2.0 发布包目录运行下列命令。旧服务仍需运行期间，保留兼容模块及提取的管理脚本。以后重新升级至 0.3／0.4 或移除 0.2 后，用该脚本的 `remove` 命令结束这次兼容窗口。
 
 ```bash
 packages=(./isg-0.2.0-1.el8.x86_64.rpm)
@@ -269,10 +270,10 @@ sudo dnf downgrade "${packages[@]}"
 
 | 验收环境 | 覆盖范围 |
 |---|---|
-| Rocky 8 原生用户态、Nehalem-v1 完整客体 | 预取锁定依赖后断网编译，检查四个 ELF 的加载器、GLIBC 符号上限和 CPU 基线，在真实 v2 指令集条件下执行程序。 |
-| Ubuntu 22.04、24.04、26.04 完整 VM | 每版构建核心／桌面 DEB，检查已安装包升级、systemd 及卸载。0.3 的直接升级路径从同发行版 0.2.0 包开始。 |
+| Rocky 8 原生用户态、Nehalem-v1 完整客体 | 预取锁定依赖后断网编译，检查五个 ELF（`isgd`、`isgctl`、`isg-sim`、`isg-gui`、`isg-compute-worker`）的加载器、GLIBC 符号上限和 CPU 基线，在真实 v2 指令集条件下执行程序。 |
+| Ubuntu 22.04、24.04、26.04 完整 VM | 每版构建核心／桌面 DEB，检查已安装包升级、systemd 及卸载。0.4.0 的直接升级路径从同发行版 0.3.0 包开始。 |
 | Rocky 8、9、10 官方容器 | 对同一套 EL8 RPM 做软件包安装、旧版升级和卸载检查。SELinux 执行效果需在启用 Enforcing 的完整客体测量。 |
 | UBI 8、9、10 公开容器 | 核心升级、已安装程序和策略注册必须通过。桌面 RPM 核对元数据及内容，查询当前公开仓能否解析所需能力。遇到缺少 `libxkbcommon-x11.so.0()(64bit)` 等依赖时记录受限项。完整桌面另在具备依赖的发行版验收。 |
-| 已注册的完整 RHEL 8、9、10 | 手动工作流选择 `full_rhel`，在启用 SELinux Enforcing 的可丢弃主机检查安装、服务域、模拟服务及卸载。 |
+| 已注册的完整 RHEL 8、9、10 | 手动工作流选择 `full_rhel`，在启用 SELinux Enforcing 的可丢弃主机检查安装、服务域、模拟服务及卸载（`v0.4.0` 默认保持自托管 `full_rhel` 关闭，改用离线四台一次性虚拟机复验 Rocky 8／9／10 Enforcing 与 Ubuntu 24.04，见[四机终稿复验手册](V04-FOUR-MACHINE-REVERIFICATION.md)）。 |
 
-main 工作流汇总两份 RPM、六份 DEB、一份源码和 `SHA256SUMS`。版本标签发布流程核对提交、检查结果和 main／tag 的四个 ELF 摘要后创建 GitHub Release。可以在源码目录用 `bash scripts/verify-reproducible.sh OUTPUT_DIRECTORY` 运行独立双构建校验，输出目录选在检出目录外。[CI 工作流](../.github/workflows/linux.yml) · [标签发布工作流](../.github/workflows/release.yml) · [硬件验收表](HARDWARE-ACCEPTANCE.md)
+main 工作流汇总两份 RPM、六份 DEB、一份源码和 `SHA256SUMS`。版本标签发布流程核对提交、检查结果和 main／tag 的五个 ELF（`isgd`、`isgctl`、`isg-sim`、`isg-gui`、`isg-compute-worker`）摘要后创建 GitHub Release。可以在源码目录用 `bash scripts/verify-reproducible.sh OUTPUT_DIRECTORY` 运行独立双构建校验，输出目录选在检出目录外。[CI 工作流](../.github/workflows/linux.yml) · [标签发布工作流](../.github/workflows/release.yml) · [硬件验收表](HARDWARE-ACCEPTANCE.md) · [v0.4 打包与运行单元](V04-PACKAGING.md)

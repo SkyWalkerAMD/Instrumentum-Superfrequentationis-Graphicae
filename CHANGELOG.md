@@ -1,11 +1,22 @@
 # 版本变更
 
-## 0.4.0 本地候选版
+## Unreleased (2026-12-25 JST)
+
+本批次仅包含 `v0.4.0` 发布后的文档修订、审计记录、复验与验收方案及工程整改设计，未修改 `v0.4.0` 已发布的运行时代码或打包脚本。
+
+- 文档同步与纠偏：移除 `README.md`、`CHANGELOG.md`、`docs/V04-PACKAGING.md` 与 `scripts/README.md` 中残留的候选版表述；将安装命令、升级基线（含手动降级回 `0.3.0` 前先停 `isg-compute.socket` 提示）、无头四包构建示例、五件发布 ELF 数量及无卡演示（`sim-v04.sh`、`isg-admin` 与 `umask 022` 要求）更新为 `0.4.0` 正式口径；修正 `docs/V04-AMD.md` 中关于实体 `amd.tuning.read` 与实际只读实现相冲突的描述；清理 `packaging/rpm/README.md` 的临时构建输出路径示例，并补齐各文档交叉链接。
+- 新增 `v0.4.0` 交接与净室审计记录：核对 `v0.4.0`（`d1ff6b9`）源码归档（378 文件、16 个 workspace crate、唯一非 UTF-8 文件 `stress.spv` 为无调试信息的 SPIR-V 1.3 编译产物）及第三方许可声明，并明确区分三类验证范围（托管 CI 已通过的正式提交 `d1ff6b9`、修复前候选提交 `42792ff` 的本地四机矩阵，以及尚未执行的实体 GPU 验收）。[0.4 交接与净室审计](docs/audits/10-v04-handoff-and-cleanroom-audit.md)
+- 新增四机最终产物复验手册：面向一次性虚拟机上的 Rocky Linux 8／9／10（SELinux Enforcing + `auditd`）与 Ubuntu 24.04，固化 `v0.4.0`（`d1ff6b9`）正式发布件 SHA-256 校验、离线依赖清单、审计窗口判定标准与回执归档步骤（四机最终产物实机复验尚未执行）。[0.4 四机最终产物复验](docs/V04-FOUR-MACHINE-REVERIFICATION.md)
+- 新增实体 NVIDIA 与 AMD GPU 验收方案（先基线采证、后代码整改）：在未修改 `v0.4.0` 代码的基线上，按只读遥测、受控计算基线采证、以及持卡者授权与回退保护下的可逆写入顺序组织验收，并定义脱敏的标准化回执格式 `physical-gpu-receipt.v1`（实体 GPU 现场测试尚未执行）。[0.4 实体 GPU 验收方案](docs/V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md)
+- 新增发布后问题整改设计（仅设计，尚未实施代码改动）：系统梳理待实机基线采证后择期推进的修复与变异测试方案，涵盖 SELinux `RefUnit` 与 `isg_compute_t` Vulkan ICD 策略边界、实体 NVIDIA `RealGpu` 缺失量化步长（`step=None`）引发的 `trials.rs` 回滚拒收问题、NVIDIA 专有 Vulkan ICD 沙箱与工作进程资源配额、GPU 失联后压测状态查询及 Vulkan 计时／尾批／退出宽限边界、以及 AMD 实机 `accept` 自动化、安全校验对齐与 CI 覆盖补齐。[0.4 发布后整改设计](docs/V04-POST-RELEASE-REMEDIATION-DESIGN.md)
+
+## 0.4.0 (2026-12-23)
 
 - 增加按设备绑定的 GPU 遥测。每块卡使用 PCI 地址和实例代次，能取得 UUID 时也核对 UUID。NVML、amdgpu 与 DRM 连接器各自提供读数、单位、有效性和采集时间。多卡响应超过 64 KiB 时，CLI 按设备清单逐卡读取并核验绑定。[NVIDIA](docs/V04-NVIDIA.md) · [AMD](docs/V04-AMD.md)
 - 增加独立计算压测进程。任务按运行 ID 查询或取消，保留已完成工作量、数据差异及终止原因。只有已验证工作量达到请求下限、正常完成且零差异的任务才通过。显存和互联吞吐分别以 GiB/s 和 GB/s 表示。
 - NVIDIA 当前曲线的短期缓存区分设备与代次，支持写入的后端在提交后立即失效。AMD 的频率限制、电压偏移和五点风扇模型使用独立的范围及校验规则。
 - CLI 和桌面可按 GPU 跟踪压测进度、终止原因与已完成工作量。核心软件包包含独立工作进程和受限的 systemd 模板。[命令行用法](docs/V04-CLI.md) · [桌面操作](docs/V04-GUI.md) · [打包与验收](docs/V04-PACKAGING.md)
+- 2026-12-23 正式发布 `v0.4.0`（发布提交 `d1ff6b9`）。发行流程在 Rocky Linux 8 断网构建并通过双构建逐字节核对五个 ELF（`isgd`、`isgctl`、`isg-sim`、`isg-gui`、`isg-compute-worker`），生成两份 EL8 RPM、六份 Ubuntu 22.04／24.04／26.04 DEB、源码归档及 `SHA256SUMS`，核心工作进程模板 `isg-compute@.service` 通过 `InaccessiblePaths` 遮蔽四个宿主套接字目录。实体 NVIDIA／AMD GPU 现场验收仍待持卡主机执行。[v0.4.0 发布件](https://github.com/SkyWalkerAMD/Instrumentum-Superfrequentationis-Graphicae/releases/tag/v0.4.0)
 
 ## 0.3.0
 

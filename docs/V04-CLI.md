@@ -2,15 +2,17 @@
 
 ## 一条命令验证模拟流程
 
-在已安装 v0.4 核心程序、Bash 和 Python 3 的 Linux 主机上，从仓库根目录运行示例。启动和取消测试需要管理员写权限，请使用已加入 `isg-admin` 并重新登录的账户，或使用 root。
+在已安装 v0.4 核心包、Bash 和 Python 3 的 Linux 主机上，从仓库根目录（或已安装文档路径 `bash /usr/share/doc/isg/examples/sim-v04.sh`）运行示例。`isgd --sim` 仍沿用控制服务内核凭证写授权（仅允许 `root` 或会话已持有 `isg-admin` 组的账户，不以“客户端与服务同 UID”放行），因此启动和取消压测前须确保已加入 `isg-admin` 并**重新登录**使补充组生效（推荐在安装 v0.4 核心包后使用 `isg-admin` 账户；切勿直接以 `root` 运行普通用户可写的本地构建目录）。
 
 ```sh
 bash docs/examples/sim-v04.sh
 ```
 
-使用本地构建时，将 `ISG_BINDIR` 指向同时包含 `isgctl`、`isgd`、`isg-sim` 和 `isg-compute-worker` 的受信任目录。若以 root 演练普通用户构建的程序，可将这四件程序安装到 root 持有、仅 root 可写的目录，从那里运行。`TMPDIR` 也应位于模拟器可验证的目录下。服务会检查工作进程和设备状态路径的上级目录，一个组可写的构建目录就可能阻止工作进程启动。
+未设置 `ISG_BINDIR`（安装态）时，脚本从 `PATH` 解析 `isg-sim`、`isgd`、`isgctl`（回退到 `/usr/bin/isg-sim`、`/usr/sbin/isgd`、`/usr/bin/isgctl`），不单独预检工作进程；运行期由 `/usr/sbin/isgd` 或 `/usr/bin/isgd` 固定解析并校验核心包安装的 `/usr/libexec/isg/isg-compute-worker`（root 持有、`0755`）。
 
-脚本在临时套接字上启动模拟器和控制服务，输出 JSON 报告。它检查 AMD 和 NVIDIA 两类模拟设备的读数归属与单位，在模拟 NVIDIA 卡上完成一项要求比对 4,096 个 32 位结果的显存测试、取消另一项较长的互联测试，并再次查询两项任务的最终结果。脚本还核对所检查的设备设置在测试前后一致，且模拟器写入日志为空。
+使用本地源码构建时，将 `ISG_BINDIR` 指向同时包含 `isgctl`、`isgd`、`isg-sim` 和 `isg-compute-worker` 的受信任目录（开发态的 `isgd` 解析同目录下的 `isg-compute-worker`）。服务会**有意强制**路径与可执行文件权限检查：工作进程与套接字/状态路径的每一级非 root-sticky 上级目录均须归 `root` 或当前有效 UID 持有且不可组写/他写（`mode & 0o022 == 0`），`isg-compute-worker` 还须为常规可执行文件且无组写/他写或 setuid/setgid 位（`mode & 0o6022 == 0`）。在默认使用用户私有组（UPG）`umask 0002` 的发行版（如 Ubuntu 24.04）上，`git clone` 与 `cargo build` 生成的 `0775` 目录和二进制文件会被上述安全检查拒绝（导致模拟压测以 `worker_exit` 终止）。从源码检出构建前请先执行 `umask 022` 再克隆和构建，或对已有检出路径、上级构建目录、`target` 目录及 `isg-compute-worker` 执行 `chmod go-w`；`TMPDIR` 也须位于满足同样检查的目录下（例如默认的 `/tmp` 或 `/run/user/$UID`）。若确需以 `root` 演练本地构建程序，切勿直接指向用户目录，须先将四件程序以 `0755` 安装到 root 持有且仅 root 可写的目录后再运行。
+
+脚本在临时套接字上启动 `isg-sim serve --family modern-pair --driver 570`（提供两张模拟 NVIDIA 卡：`0000:21:00.0` 与 `0000:42:00.0`）和 `isgd --sim`（进程内另枚举一张模拟 AMD 卡 `0000:7e:00.0`），输出 JSON 报告。它核对模拟 AMD 与双模拟 NVIDIA 设备同时被枚举且读数归属与单位完整，在模拟 NVIDIA 卡上完成一项要求比对 4,096 个 32 位结果的显存测试、取消另一项较长的互联测试，并再次查询两项任务的最终结果；最后通过 `isg-sim inspect` 核对所检查的两张模拟 NVIDIA 设备设置在测试前后一致，且模拟器写入日志为空。
 
 ## 选取设备并读取遥测
 

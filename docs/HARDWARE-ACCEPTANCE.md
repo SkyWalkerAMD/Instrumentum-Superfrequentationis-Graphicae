@@ -1,6 +1,6 @@
-# RTX 40／50 与数字电源实机验收
+# 实体 GPU（NVIDIA / AMD）与数字电源实机验收
 
-`isgctl accept --hardware` 在选定实体 GPU 上进行一次限时、向下调节的真实试用，等看门狗到期，再核对设置恢复及外部风扇所有权。每次只签收实际测过的 GPU、驱动、固件、权限及连接器。0.3.0 开发期间没有实体 NVIDIA 显卡或数字电源，下面给出现场操作及判定标准。模拟报告中的 `mode` 为 `sim`。[无卡复现](../README.md#无卡体验) · [32 项硬件能力判定表](discovery/deep/15-revised-linux-feasibility.md)
+`isgctl accept --hardware` 目前面向 NVML（NVIDIA）后端，在选定实体 GPU 上进行一次限时、向下调节的真实试用，等看门狗到期，再核对设置恢复及外部风扇所有权。每次只签收实际测过的 GPU、驱动、固件、权限及连接器。`0.4.0` 发布前没有实体 NVIDIA／AMD 显卡或数字电源实测记录，下面保留原有 NVML 可逆试用与电源签收标准；完整的 `v0.4.0` 分阶段 NVIDIA 与 AMD 实体 GPU 验收规程（先只读遥测与原版计算基线采证，再按护栏执行可逆写入）见 [v0.4 实体 GPU 验收方案](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md)。模拟报告中的 `mode` 为 `sim`。[无卡复现](../README.md#无卡体验) · [AMD 遥测与只读基线](V04-AMD.md) · [32 项硬件能力判定表](discovery/deep/15-revised-linux-feasibility.md)
 
 ## 首次枚举与基线
 
@@ -16,7 +16,16 @@ run=$(python3 -c 'import json; print(json.load(open("job.json"))["run_id"])')
 isgctl --json stress status --device "$bdf" --run-id "$run"
 ```
 
-重复查询到 `termination_reason` 有值。实体通过记录须同时具备所选绑定、`simulated=false`、硬件 Vulkan 后端、`completed`、零数据错误，以及达到请求下限的已比对工作量。将负载改为 `interconnect` 可独立验收往返传输。显存时间戳计量及主机往返计量分别记录 GiB/s 和 GB/s，原始字节数和时间构成复算依据。取消运行使用 `isgctl --json stress cancel --device "$bdf" --run-id "$run"`，保存终止原因及部分工作量。[工作进程与设备匹配](V04-COMPUTE-WORKER.md) · [CLI](V04-CLI.md)
+重复查询到 `termination_reason` 有值。实体通过记录须同时具备所选绑定、`simulated=false`、硬件 Vulkan 后端、`completed`、零数据错误，以及达到请求下限的已比对工作量。将负载改为 `interconnect` 可独立验收往返传输。显存时间戳计量及主机往返计量分别记录 GiB/s 和 GB/s，原始字节数和时间构成复算依据。取消运行使用 `isgctl --json stress cancel --device "$bdf" --run-id "$run"`，保存终止原因及部分工作量。实体 NVIDIA 与 AMD 主机在原版 `v0.4.0` 上采集 `65536`／`65539` 尾批对比、SELinux `ausearch` 审计、Vulkan ICD 沙箱与工作进程内存／线程占用基线的完整步骤见 [v0.4 实体 GPU 验收方案](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md)。[工作进程与设备匹配](V04-COMPUTE-WORKER.md) · [CLI](V04-CLI.md)
+
+### AMD 实体卡只读与 RADV 计算验收基线
+
+AMD 实体卡在 `v0.4.0` 上采用**只读 `amdgpu-sysfs` 遥测 / OverDrive 回读 + `drm-sysfs` 连接器观测 + 独立 RADV / Vulkan 计算压测**路径，与 NVIDIA NVML 路径分开签收。纯 AMD 宿主机上 `isgctl accept --hardware` 目前要求 NVML 后端（`crates/isgctl/src/accept.rs`），记为 **N/A**，不得以该命令失败代替 AMD 实机验收。完整分阶段规程（Phase A0–A2、原始 sysfs 对照、帧式 JSON-RPC 核验与 SELinux/systemd 诊断采集）见 [v0.4 实体 GPU 验收方案](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md) 与 [AMD 说明](V04-AMD.md)。
+
+1. **前置核查（Phase A0）**：确认已装正式 `v0.4.0` 包 SHA-256，记录内核、Mesa / RADV / AMDVLK 版本、`/sys/module/amdgpu/parameters/ppfeaturemask`（核查 `0x4000` OverDrive 位）、`/dev/dri/renderD*` 属组（`render` vs `video`；打包脚本禁止将 `isg-compute` 加入 `video` 组）、Vulkan ICD 清单（排查 RADV + AMDVLK 双 ICD 导致同 BDF 重复匹配而报 `unsupported`）及 SELinux 模式。
+2. **只读遥测与 OverDrive 回读（Phase A1，零写入）**：执行 `isgctl --json whoami`、`isgctl --json telemetry gpu --device "$bdf"`，核对 `simulated=false`、`vendor="amd"`、`uuid=null`、hwmon 传感器单位、`gpu_metrics_payload=unsupported`、无读数通道不填 `0` 及 `drm-sysfs` 连接器归属。通过 `/run/isg/isgd.sock` 帧式 JSON-RPC 调用 `amd.tuning.read`（完整 OD + 5 点风扇曲线返回 `simulated=false`，缺失或旧式 P-state 表返回 `-32004` `unsupported`，并与 `<= 4 KiB` 原始 sysfs 对照）及 `amd.tuning.write`（授权账号亦必须返回 `-32004` 硬拒，零 sysfs 改动），同时确认 `isgd_t` 在 SELinux Enforcing 下触发 0 条 AVC。
+3. **授权 RADV 计算基线（Phase A2）**：获设备所有者授权后，分别用 `--expected-min-work 65536` 与 `65539` 运行 `vram`（GiB/s，2³⁰）和 `interconnect`（GB/s，10⁹），并验收 `stress cancel`、超时恢复与实测工作进程 `VmHWM`/`VmRSS`/`Threads`；同步归档 SELinux Enforcing 审计（含 `RefUnit` `USER_AVC` 与 `isg_compute_t` 审计项）、`MemoryDenyWriteExecute=yes` 及 `SystemCallFilter=~@debug`（`kcmp`）表现。
+4. **写入红线**：`v0.4.0` 发布证据包中的源码覆盖对照表（`evidence/coverage-136.json`）所列的 6 项 AMD `simulated_control`（规格序号 `7, 31, 32, 34, 35, 36`）在物理硬件上保持 `unsupported`，待具备实卡验证回读与回退后再另行评估。
 
 ### 已发布版本的设备与权限基线
 
@@ -45,7 +54,7 @@ isgctl --json watch --device "$bdf" --count 5 | tee isg-watch.jsonl
 
 ## 运行自动验机
 
-在已获写权限的同一账户执行。`--mode hardware` 与 `--hardware` 等价。缺省试用期为 15 秒。把 stdout 直接写入报告文件，命令结束后仍可保留退出状态。模拟器命令为 `isgctl --json accept --sim`，须连接到 `isgd --sim`。默认双卡夹具可自动识别主卡，其他多卡模拟拓扑用 `--device` 指定。
+在已获写权限的同一账户执行（`accept --hardware` 在 `v0.4.0` 中仅支持 NVML 后端，纯 AMD 主机请按 [v0.4 实体 GPU 验收方案](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md) 执行只读与计算验收）。`--mode hardware` 与 `--hardware` 等价。缺省试用期为 15 秒。在原版 `v0.4.0` 上执行实体写入前，请先阅读 [v0.4 实体 GPU 验收方案](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md) 中的量化步进回滚风险警示并预录 `nvidia-smi` 基线与人工恢复命令。把 stdout 直接写入报告文件，命令结束后仍可保留退出状态。模拟器命令为 `isgctl --json accept --sim`，须连接到 `isgd --sim`。默认双卡夹具可自动识别主卡，其他多卡模拟拓扑用 `--device` 指定。
 
 ```sh
 (
@@ -126,5 +135,7 @@ sudo isgctl --json confirm --device "$bdf" --transaction "$restore"
 | 配置与启动 | 在当前卡捕获、导出、导入一个可恢复的配置；将同一文件尝试导入另一张卡，记录身份拒绝。记录启动槽位、维护状态、确认与回退。重启验收同时保留服务日志和驱动读数。 |
 | 实体 PSU | 记录 PSU 型号、序列号、连接器与 GPU 的绑定、固件告警、各针 mA、样本年龄和独立仪器。只有具备对应型号的只读 HID 适配器和现场条件时才签收该行。确认告警后再次核对实际保护上限。 |
 | 录制与桌面事件 | 保存一份现场 JSONL，记录实际环境中的 Safeguard+、看门狗或扫描事件及会话通知。用 `isg-gui --replay FILE` 在离线时间轴定位同一时刻，核对来源、时效与丢帧标记。[录制与离线回放](USER-GUIDE.md#录制与离线回放) |
+| AMD 只读与 OverDrive 回读 | 记录内核、Mesa/RADV 版本、`ppfeaturemask`、完整 BDF、`uuid=null`、hwmon 温度/功耗/风扇/PCIe 读数、`gpu_metrics_payload=unsupported`、`drm-sysfs` 多卡/MST/无头连接器状态、`amd.tuning.read`（`simulated=false` 或 `unsupported`）与 `amd.tuning.write` 硬拒 `-32004`（零写入证明）及 `isgd_t` 0 AVC 审计记录。 |
+| AMD RADV 计算基线 | 记录单/多 ICD 清单、`/dev/dri/renderD*` 权限与属组、`vram`（GiB/s，2³⁰）及 `interconnect`（GB/s，10⁹）在 `65536`/`65539` 下的 `backend=vulkan_hardware`、`completed_work`、`data_errors=0`、`stress cancel`、超时恢复、工作进程 `VmHWM`/`VmRSS`/`Threads` 与 Enforcing 审计原始记录（RDNA2/3/4、CDNA、APU 分别签收）。 |
 
 记录可按“时间、设备、操作、请求值、回执、配置回读、独立观测、恢复值、结论”逐行保存。Xvfb／llvmpipe 的真实窗口和模拟器日志用于签收桌面渲染及协议；实体 GPU、真实显示负载、风扇 RPM 和 PSU 仍按本表分别签收。[桌面与模拟演示](USER-GUIDE.md)
