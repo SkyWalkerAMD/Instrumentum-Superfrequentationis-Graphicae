@@ -28,7 +28,7 @@ SERVICE_IFACE = "org.freedesktop.systemd1.Service"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 DIRECT_START_PROBE = "isg-compute@direct-start-probe.service"
 IPC_RUN_DIRS = ("/run/isg", "/run/isg-compute", "/run/isg-sim", "/run/dbus")
-SYSTEMD_HELPER_RUN_MOUNTS = ("/run/credentials", "/run/host/incoming", "/run/systemd/incoming")
+INCOMING_RUN_MOUNTS = ("/run/systemd/incoming", "/run/host/incoming")
 Mount = collections.namedtuple("Mount", "mount_id parent_id dev mount_root mount_point opts fstype")
 
 
@@ -117,18 +117,22 @@ def is_ipc_run_path(mount_point):
     return False
 
 
-def is_private_systemd_helper_mount(entry, init_run_dev):
-    allowed_point = (
-        entry.mount_point in SYSTEMD_HELPER_RUN_MOUNTS
-        or entry.mount_point.startswith("/run/credentials/")
-    )
-    return (
-        allowed_point
-        and not is_ipc_run_path(entry.mount_point)
-        and entry.fstype == "tmpfs"
-        and "ro" in entry.opts
-        and entry.dev != init_run_dev
-    )
+def is_private_systemd_helper_mount(entry, init_run_dev, unit_name=None):
+    if is_ipc_run_path(entry.mount_point) or entry.fstype != "tmpfs" or "ro" not in entry.opts:
+        return False
+    if entry.mount_point in INCOMING_RUN_MOUNTS:
+        if entry.dev != init_run_dev:
+            return True
+        if unit_name is not None:
+            return entry.mount_root == "/systemd/propagate/" + unit_name
+        return entry.mount_root.startswith("/systemd/propagate/isg-compute@")
+    if entry.mount_point == "/run/credentials" or entry.mount_point.startswith("/run/credentials/"):
+        return (
+            entry.dev != init_run_dev
+            or entry.mount_root.startswith("/systemd/credentials/")
+            or entry.mount_root.startswith("/systemd/inaccessible/")
+        )
+    return False
 
 
 def parse_mountinfo(path, label):
@@ -162,7 +166,7 @@ def active_run_mount(mounts, label):
     return active_runs[0], bool(shadowed)
 
 
-def check_namespace_isolation(proc, host_root=Path("/"), init_proc=Path("/proc/1")):
+def check_namespace_isolation(proc, host_root=Path("/"), init_proc=Path("/proc/1"), unit_name=None):
     for ns in ("mnt", "net"):
         worker_ns = os.readlink(str(proc / "ns" / ns))
         init_ns = os.readlink(str(init_proc / "ns" / ns))
@@ -202,7 +206,7 @@ def check_namespace_isolation(proc, host_root=Path("/"), init_proc=Path("/proc/1
                 check("ro" in entry.opts, "worker /run/udev/data mount is not read-only")
             elif is_inaccessible_ro(entry):
                 pass
-            elif is_private_systemd_helper_mount(entry, init_run_dev):
+            elif is_private_systemd_helper_mount(entry, init_run_dev, unit_name):
                 pass
             else:
                 raise ValueError("unexpected worker mount under /run: {} ({}, dev={}, fstype={})".format(
@@ -257,7 +261,8 @@ def worker_snapshot(credentials, identity, allow_video_group=False):
     scopes = {part for line in (proc / "cgroup").read_text().splitlines()
               for part in line.split(":", 2)[2].split("/") if re.fullmatch(r"isg-compute@.+\.service", part)}
     check(len(scopes) == 1, "worker has no unique systemd instance")
-    namespaces = check_namespace_isolation(proc)
+    unit_name = scopes.pop()
+    namespaces = check_namespace_isolation(proc, unit_name=unit_name)
     context = None
     enforce = Path("/sys/fs/selinux/enforce")
     if enforce.exists() and enforce.read_text().strip() == "1":
@@ -282,7 +287,7 @@ def worker_snapshot(credentials, identity, allow_video_group=False):
         except FileNotFoundError:
             continue
         raise ValueError("unexpected private namespace entry " + hidden)
-    return proc, birth, dict(pid=pid, uid=uid, gid=gid, unit=scopes.pop(),
+    return proc, birth, dict(pid=pid, uid=uid, gid=gid, unit=unit_name,
                              selinux=context, visible_render_nodes=sorted(nodes),
                              namespace_isolation=namespaces)
 
