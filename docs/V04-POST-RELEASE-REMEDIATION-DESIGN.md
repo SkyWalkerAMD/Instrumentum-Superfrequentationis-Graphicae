@@ -549,13 +549,13 @@ u64::from(difference) * 2 <= u64::from(quantum.unwrap_or(0)) // L208
    - 强制 **`observed != &before`**（杜绝 `-1 MHz` 舍入回 `0 MHz` 假通过）且 **`cap.matches_readback(&requested, observed)`**（`step == None` 时仍等价 `observed == &requested`；`step == Some(q)` 时与 `isgd` 完全一致）；
    - 独立 `snapshot()`（`accept.rs:531-536`）将 `expected.insert(requested.field(), observed.clone())` 与 `fresh.settings` 比对（对齐 `trials.rs:422-429`）；
    - `rollback()`（`accept.rs:658`）保持严格 `fresh.settings == base.snapshot.settings` 不变。
-3. **用有界、纯向下候选步长梯队替换 `-1 MHz` 单发猜测（`accept.rs:424-484`），并打通 `verify()` 事务 ID 传递（`accept.rs:146-196`）**：
+3. **用有界、纯向下候选步长梯队替换 `-1 MHz` 单发猜测（`accept.rs:424-484`），并打通 `verify()` 事务 ID 传递（`accept.rs:147-198`）**：
    - 当 `power.step_mw == Some(s)` / `offset.step_mhz == Some(s)` 时，保持单一候选 `baseline - s`（现有 `sim` 行为 100% 不变）。
    - 当 `step == None`（物理 `RealGpu`）时，构建严格有界、仅向下调节的候选列表（全部要求 `candidate >= min` 且 `candidate < baseline`，绝不抬高功率或频率）：
      - **PowerLimit 梯队**：`[1_000, 5_000, 10_000] mW`（分别覆盖 1 mW/100 mW/250 mW/500 mW/1 W、5 W、2.5 W/10 W 常见板卡步长，单步上限受 `min_mw` 约束）；
      - **Graphics ClockOffset 梯队**：`[15, 30] MHz`（`15 MHz` 同时是 `1 / 3 / 5 / 15 MHz` 的公倍数，对 1 MHz 无量化驱动与 5/15 MHz 量化驱动均可首轮 `diff == 0` 命中；仅当 `baseline - min_mhz < 15` 时才回退 `1 MHz`）。
-   - **严格中止不变量与 `verify()` 事务 ID 贯通（`accept.rs:146-196`, Fail-Closed Ladder Gate）**：
-     - 将 `transaction_id()` 生成下沉到 `start_trial()` 的梯队循环内，每次候选生成独立唯一 `transaction_id`，并修改 `verify()`（`accept.rs:146-196`）与 `start_trial()` 签名，使 `start_trial()` 同时在成功路径（返回 `Ok(TrialObservation { transaction, deadline })`）和失败路径（返回 `(Option<String>, Issue)` 携带最后一次实际尝试的 `transaction_id`）向 `verify()` 回传**当前激活或最后一次尝试的 `transaction_id`**；`verify()` 随后用该精确 `transaction_id` 执行失败后 `watchdog()` 巡检（`accept.rs:165-186`）与 `TrialObservation` -> `rollback()`（`accept.rs:188-196`），消除原 `L146` 单次预生成 ID 与多候选梯队脱节的缺口；
+   - **严格中止不变量与 `verify()` 事务 ID 贯通（`accept.rs:147-198`, Fail-Closed Ladder Gate）**：
+     - 将 `transaction_id()` 生成下沉到 `start_trial()` 的梯队循环内，每次候选生成独立唯一 `transaction_id`，并修改 `verify()`（`accept.rs:147-198`）与 `start_trial()` 签名，使 `start_trial()` 同时在成功路径（返回 `Ok(TrialObservation { transaction, deadline })`）和失败路径（返回 `(Option<String>, Issue)` 携带最后一次实际尝试的 `transaction_id`）向 `verify()` 回传**当前激活或最后一次尝试的 `transaction_id`**；`verify()` 随后用该精确 `transaction_id` 执行失败后 `watchdog()` 巡检（`accept.rs:165-186`）与 `TrialObservation` -> `rollback()`（`accept.rs:188-198`），消除原 `L147` 单次预生成 ID 与多候选梯队脱节的缺口；
      - **仅当**上一候选返回 `ApplyOutcome::Restored`（Part 1 已把硬件完整恢复回 `baseline`）且重新调用 `snapshot()` 确认 `fresh.pending.is_none() && fresh.settings == base.snapshot.settings` 时，才允许尝试梯队下一候选（总尝试次数上限 ≤ 3 次功率 + 2 次时钟，且优先只测首类可用字段）；
      - 若任一次返回 `ApplyOutcome::Partial`、`ApplyOutcome::Unknown`、权限拒绝、设备丢失或基线漂移，**立即终止并报错**，同时向 `verify()` 回传该次 `transaction_id` 供 `watchdog()` 确认恢复状态，绝不继续探测！
    - 公开 `AcceptanceReport` 仍仅输出固定 `&'static str` 原因码（遵守 `accept.rs:31` 脱敏契约）；量化探测明细仅在 `isgd` 日志及本地现场回执中记录。

@@ -414,51 +414,90 @@ for k in ("vf.graphics.current", "vf.graphics.base", "vf.graphics.write"):
 #### N2.2 执行 `vram`（`65536` 与 `65539`）、`interconnect` 与 `cancel` 基线采证
 
 ```bash
+start_stress() {
+    local label="$1" wl="$2" work="$3" timeout_ms="$4" seed="$5"
+    local start_out="stress-${label}-start.json"
+    if ! isgctl --json stress start --device "$bdf" --workload "$wl" \
+        --expected-min-work "$work" --timeout-ms "$timeout_ms" --seed "$seed" > "$start_out"; then
+        echo "ERROR: stress start failed for ${label}:" >&2
+        cat "$start_out" >&2
+        return 1
+    fi
+    python3 -B -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if not isinstance(d, dict) or "error" in d or type(d.get("run_id")) is not int:
+    sys.stderr.write(f"ERROR: invalid stress start payload: {d}\n")
+    raise SystemExit(2)
+print(d["run_id"])
+' "$start_out"
+}
+
 poll_stress() {
     local label="$1"
     local run_id="$2"
+    local max_polls="${3:-600}"   # 600 * 0.1s = 60s 上限（大于 30s timeout_ms）
     local out="stress-${label}-final.json"
-    while true; do
-        isgctl --json stress status --device "$bdf" --run-id "$run_id" > "$out"
-        done_flag=$(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print("1" if d.get("termination_reason") is not None else "0")' "$out")
-        [ "$done_flag" = "1" ] && break
+    local i done_flag
+    for ((i = 1; i <= max_polls; i++)); do
+        if ! isgctl --json stress status --device "$bdf" --run-id "$run_id" > "$out"; then
+            echo "ERROR: stress status failed for ${label} (run_id=${run_id}):" >&2
+            cat "$out" >&2
+            return 1
+        fi
+        if ! done_flag=$(python3 -B -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if not isinstance(d, dict) or "error" in d or "termination_reason" not in d:
+    sys.stderr.write(f"ERROR: invalid stress status payload: {d}\n")
+    raise SystemExit(2)
+print("1" if d["termination_reason"] is not None else "0")
+' "$out"); then
+            return 1
+        fi
+        if [ "$done_flag" = "1" ]; then
+            cat "$out"
+            return 0
+        fi
         sleep 0.1
     done
-    cat "$out"
+    echo "ERROR: poll_stress timed out after ${max_polls} polls for ${label} (run_id=${run_id})" >&2
+    cat "$out" >&2
+    return 1
 }
 
-# 1) VRAM 精确单批倍数（65536 = MAX_BATCH_WORDS，无 3-word 尾批，验证 GiB/s 2^30）
-isgctl --json stress start --device "$bdf" --workload vram \
-    --expected-min-work 65536 --timeout-ms 30000 --seed 17 > stress-vram-65536-start.json
-run_v65536=$(python3 -B -c 'import json; print(json.load(open("stress-vram-65536-start.json", encoding="utf-8"))["run_id"])')
-poll_stress "vram-65536" "$run_v65536"
+(
+    set -euo pipefail
 
-# 2) VRAM 含 3-word 尾批（65539 = 65536 + 3，对比观察 vram_gib_s 是否为 null 或出现尾批耗时偏斜）
-isgctl --json stress start --device "$bdf" --workload vram \
-    --expected-min-work 65539 --timeout-ms 30000 --seed 17 > stress-vram-65539-start.json
-run_v65539=$(python3 -B -c 'import json; print(json.load(open("stress-vram-65539-start.json", encoding="utf-8"))["run_id"])')
-poll_stress "vram-65539" "$run_v65539"
+    # 1) VRAM 精确单批倍数（65536 = MAX_BATCH_WORDS，无 3-word 尾批，验证 GiB/s 2^30）
+    run_v65536=$(start_stress "vram-65536" vram 65536 30000 17)
+    poll_stress "vram-65536" "$run_v65536"
 
-# 3) Interconnect（65536 与 65539，验证十进制 GB/s 10^9 与 host_round_trip）
-isgctl --json stress start --device "$bdf" --workload interconnect \
-    --expected-min-work 65536 --timeout-ms 30000 --seed 19 > stress-ic-65536-start.json
-run_ic65536=$(python3 -B -c 'import json; print(json.load(open("stress-ic-65536-start.json", encoding="utf-8"))["run_id"])')
-poll_stress "ic-65536" "$run_ic65536"
+    # 2) VRAM 含 3-word 尾批（65539 = 65536 + 3，对比观察 vram_gib_s 是否为 null 或出现尾批耗时偏斜）
+    run_v65539=$(start_stress "vram-65539" vram 65539 30000 17)
+    poll_stress "vram-65539" "$run_v65539"
 
-isgctl --json stress start --device "$bdf" --workload interconnect \
-    --expected-min-work 65539 --timeout-ms 30000 --seed 19 > stress-ic-65539-start.json
-run_ic65539=$(python3 -B -c 'import json; print(json.load(open("stress-ic-65539-start.json", encoding="utf-8"))["run_id"])')
-poll_stress "ic-65539" "$run_ic65539"
+    # 3) Interconnect（65536 与 65539，验证十进制 GB/s 10^9 与 host_round_trip）
+    run_ic65536=$(start_stress "ic-65536" interconnect 65536 30000 19)
+    poll_stress "ic-65536" "$run_ic65536"
 
-# 4) 取消与“关闭 CLI 不等于取消任务”验证（若前面因沙箱阻断立即终止，同样完整记录返回）
-isgctl --json stress start --device "$bdf" --workload interconnect \
-    --expected-min-work 67108864 --timeout-ms 30000 --seed 23 > stress-cancel-start.json
-run_cancel=$(python3 -B -c 'import json; print(json.load(open("stress-cancel-start.json", encoding="utf-8"))["run_id"])')
-sleep 0.2
-# 启动命令对应的 CLI 进程早已退出，使用新进程查询并请求取消
-isgctl --json stress status --device "$bdf" --run-id "$run_cancel" > stress-cancel-mid.json
-isgctl --json stress cancel --device "$bdf" --run-id "$run_cancel" > stress-cancel-req.json
-poll_stress "cancel" "$run_cancel"
+    run_ic65539=$(start_stress "ic-65539" interconnect 65539 30000 19)
+    poll_stress "ic-65539" "$run_ic65539"
+
+    # 4) 取消与“关闭 CLI 不等于取消任务”验证（若前面因沙箱阻断立即终止，同样完整记录返回）
+    run_cancel=$(start_stress "cancel" interconnect 67108864 30000 23)
+    sleep 0.2
+    # 启动命令对应的 CLI 进程早已退出，使用新进程查询并请求取消
+    if ! isgctl --json stress status --device "$bdf" --run-id "$run_cancel" > stress-cancel-mid.json; then
+        cat stress-cancel-mid.json >&2
+        exit 1
+    fi
+    if ! isgctl --json stress cancel --device "$bdf" --run-id "$run_cancel" > stress-cancel-req.json; then
+        cat stress-cancel-req.json >&2
+        exit 1
+    fi
+    poll_stress "cancel" "$run_cancel"
+)
 ```
 
 #### N2.3 必采的四项原版 `v0.4.0` 基线诊断与判定标准
@@ -495,7 +534,7 @@ PY
 | 观测维度 | 关联原版 `v0.4.0` 位置 | 现场必须记录并证明的内容 |
 | --- | --- | --- |
 | **1. SELinux Enforcing `RefUnit` `USER_AVC`** | `crates/isgd/src/stress_physical04.rs:296-299` vs `packaging/selinux/isg.te:243` | 检查审计窗口是否出现 `scontext=...:isgd_t` 对 `tcontext=...:isg_compute_unit_t`、`tclass=service`、操作 **`start`** 的 `USER_AVC` 拒绝（`isg.te:243` 仅授予 `{ status stop }`，而 systemd `RefUnit` 检查 `start` 权限）；同时记录任何 `isg_compute_t` AVC（如 `xserver_misc_device_t`、`tmp_t`/`tmpfs_t`、`etc_t:lnk_file`、`proc_t`、`self:process setsched`）及 `audit_lost=0`。 |
-| **2. NVIDIA 专有 Vulkan ICD 与 `renderD*` + MDWE 沙箱行为** | `packaging/systemd/isg-compute@.service:11,31,51,59-190`、`crates/isg-compute-worker/src/{device.rs:168-199,fence.rs:8-21}` | 专有 `nvidia_icd.json` 通常需要 `/dev/nvidiactl`、`/dev/nvidia<N>`、`/dev/nvidia-uvm`（均被 `PrivateDevices=yes` + `DevicePolicy=closed` + 仅放行 `renderD128..191` 屏蔽）且可能受 `MemoryDenyWriteExecute=yes` 或缺失 `__GL_SHADER_DISK_CACHE=0` 影响。精确记录回执究竟落入 **`termination_reason: "unsupported"`**（0 匹配设备／`VK_ERROR_INCOMPATIBLE_DRIVER`／`RefUnit` 失败且 `backend: null`，见 `crates/isgd/src/stress_transport04.rs:103-114`）还是 **`"worker_exit"`**（`VK_ERROR_INITIALIZATION_FAILED`／MDWE 失败／500 ms `EXIT_GRACE` 回收超时），并保留 `n2-journal.txt` 原文。若主机使用 Mesa NVK（经由 `renderD*`），须同时注明实际生效 ICD。 |
+| **2. NVIDIA 专有 Vulkan ICD 与 `renderD*` + MDWE 沙箱行为** | `packaging/systemd/isg-compute@.service:11,31,51,59-190`、`crates/isg-compute-worker/src/{device.rs:168-199,fence.rs:8-21}` | 专有 `nvidia_icd.json` 通常需要 `/dev/nvidiactl`、`/dev/nvidia<N>`、`/dev/nvidia-uvm`（均被 `PrivateDevices=yes` + `DevicePolicy=closed` + 仅放行 `renderD128..191` 屏蔽）且可能受 `MemoryDenyWriteExecute=yes` 或缺失 `__GL_SHADER_DISK_CACHE=0` 影响。精确记录回执究竟落入 **`termination_reason: "unsupported"`**（0 匹配设备／`VK_ERROR_INCOMPATIBLE_DRIVER`／`RefUnit` 失败且 `backend: null`，见 `crates/isgd/src/stress_transport04.rs:107-119`，其中 `L117` 将未知 I/O 错误映射为 `TerminationReason::Unsupported`）还是 **`"worker_exit"`**（`VK_ERROR_INITIALIZATION_FAILED`／MDWE 失败／500 ms `EXIT_GRACE` 回收超时），并保留 `n2-journal.txt` 原文。若主机使用 Mesa NVK（经由 `renderD*`），须同时注明实际生效 ICD。 |
 | **3. Worker 真实内存、线程占用与退出延迟** | `crates/isg-compute-worker/src/buffers.rs:12`、`device.rs:147-164`、`isg-compute@.service`（当前无 `MemoryMax=`/`TasksMax=`） | 由 [第 6.2 节采样器](#62-只读工作进程资源与退出延迟采样器) 登记 `vm_hwm_kib`、`vm_rss_kib`、`threads`、`exit_latency_ms` 与 `cgroup_memory_peak_kib`，作为后续在 [发布后整改设计](V04-POST-RELEASE-REMEDIATION-DESIGN.md) 中设定 `MemoryHigh=`/`MemoryMax=`/`TasksMax=` 的实测依据。 |
 | **4. `65539`（3-word 尾批）vs `65536`（精确单批）`vram_gib_s: null` 对比** | `crates/isg-compute-worker/src/vulkan.rs:20,279-295,313-325,447-460` | 若 `vulkan_hardware` 跑通，对比 `vram-65536` 与 `vram-65539` 的 `vram_gib_s` 与 `measurement.elapsed_ns`：`65539 = 65536 + 3` 会多执行一次 3 字（1 workgroup）派发；因 `vulkan.rs:283` 未传 `VK_QUERY_RESULT_WAIT_BIT`（`NOT_READY -> Ok(None)`）且任一批次 0 tick（`ticks[1] == ticks[0]`）会经 `measured.zip(duration)` 将整次 `vram_gib_s` 置为 `null`，实测对比可直接验证是否存在 `vram_gib_s: null` 或小尾批固定开销偏斜。 |
 
@@ -588,11 +627,14 @@ PY
 ```sh
 (
     rc=0
-    isgctl --json accept --hardware --device "$bdf" --reversible-trial-secs 15 > isg-accept-nv.json || rc=$?
-    cat isg-accept-nv.json
-    echo "accept_exit_code=$rc" >&2
+    isgctl --json accept --hardware --device "$bdf" --reversible-trial-secs 15 > isg-accept-nv.json 2> n3-accept-run.log || rc=$?
+    {
+        cat isg-accept-nv.json
+        echo "accept_exit_code=$rc"
+    } >> n3-accept-run.log
+    cat n3-accept-run.log
     exit "$rc"
-) 2>&1 | tee n3-accept-run.log
+)
 
 # 无论通过或失败，立即双边核对事后硬件状态
 isgctl --json status --device "$bdf" > n3-status-after.json
@@ -651,7 +693,7 @@ NVIDIA 精确逐点 V/F 写入（`vf.write`，对应 `evidence/coverage-136.json
 ### 4.1 纯 AMD 宿主机兼容性与 34 项能力边界
 
 > **重要范围声明（`v0.4.0` 实卡边界）**
-> - `isgd` 在无 NVIDIA 驱动的纯 AMD 宿主机上可正常启动（`crates/isgd/src/ipc.rs:155-162`、`service.rs:145-149`、`main.rs:148-178`：NVML 初始化失败仅记警告并清空 NV 设备清单，不影响 `amdgpu-sysfs`、`drm-sysfs` 与 Vulkan 计算调度）；`packaging/udev/70-isg.rules:3` 仅标记 `0x10de` 显示设备，不影响 `amdgpu-sysfs` 直接枚举 `/sys/bus/pci/devices`。
+> - `isgd` 在无 NVIDIA 驱动的纯 AMD 宿主机上可正常启动（`crates/isgd/src/ipc.rs:165-170`、`service.rs:145-149`、`main.rs:148-178`：NVML 初始化失败仅记警告并清空 NV 设备清单，不影响 `amdgpu-sysfs`、`drm-sysfs` 与 Vulkan 计算调度）；`packaging/udev/70-isg.rules:3` 仅标记 `0x10de` 显示设备，不影响 `amdgpu-sysfs` 直接枚举 `/sys/bus/pci/devices`。
 > - 原版 `v0.4.0` 的 `isgctl accept --hardware` 硬编码要求 `"nvml"` 后端（`crates/isgctl/src/accept.rs:209-214`），在纯 AMD 主机上记为 **N/A**，不得以该命令失败代替 AMD 实机验收。
 > - `evidence/coverage-136.json` 中的全部 **6 项 AMD `simulated_control` 写入能力**在实体硬件上保持强硬 `unsupported`（`-32004`）。
 
@@ -935,25 +977,62 @@ done | tee a1-raw-overdrive-after.txt
 export ISG_SOCKET=/run/isg/isgd.sock
 
 run_stress_case() {
-    local wl="$1" work="$2" timeout_ms="$3" tag="$4"
-    isgctl --json stress start --device "$bdf" --workload "$wl" \
-        --expected-min-work "$work" --timeout-ms "$timeout_ms" --seed 17 > "a2-${tag}-start.json"
-    local rid
-    rid=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["run_id"])' "a2-${tag}-start.json")
-    while :; do
-        isgctl --json stress status --device "$bdf" --run-id "$rid" > "a2-${tag}-final.json"
-        local done_flag
-        done_flag=$(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print("1" if d["termination_reason"] is not None else "0")' "a2-${tag}-final.json")
-        [ "$done_flag" = "1" ] && break
+    local wl="$1" work="$2" timeout_ms="$3" tag="$4" max_polls="${5:-300}"   # 300 * 0.2s = 60s 上限
+    local start_out="a2-${tag}-start.json"
+    local final_out="a2-${tag}-final.json"
+    local rid i done_flag
+
+    if ! isgctl --json stress start --device "$bdf" --workload "$wl" \
+        --expected-min-work "$work" --timeout-ms "$timeout_ms" --seed 17 > "$start_out"; then
+        echo "ERROR: stress start failed for ${tag}:" >&2
+        cat "$start_out" >&2
+        return 1
+    fi
+    if ! rid=$(python3 -B -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if not isinstance(d, dict) or "error" in d or type(d.get("run_id")) is not int:
+    sys.stderr.write(f"ERROR: invalid stress start payload: {d}\n")
+    raise SystemExit(2)
+print(d["run_id"])
+' "$start_out"); then
+        return 1
+    fi
+
+    for ((i = 1; i <= max_polls; i++)); do
+        if ! isgctl --json stress status --device "$bdf" --run-id "$rid" > "$final_out"; then
+            echo "ERROR: stress status failed for ${tag} (run_id=${rid}):" >&2
+            cat "$final_out" >&2
+            return 1
+        fi
+        if ! done_flag=$(python3 -B -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if not isinstance(d, dict) or "error" in d or "termination_reason" not in d:
+    sys.stderr.write(f"ERROR: invalid stress status payload: {d}\n")
+    raise SystemExit(2)
+print("1" if d["termination_reason"] is not None else "0")
+' "$final_out"); then
+            return 1
+        fi
+        if [ "$done_flag" = "1" ]; then
+            cat "$final_out"
+            return 0
+        fi
         sleep 0.2
     done
-    cat "a2-${tag}-final.json"
+    echo "ERROR: run_stress_case timed out after ${max_polls} polls for ${tag} (run_id=${rid})" >&2
+    cat "$final_out" >&2
+    return 1
 }
 
-run_stress_case vram 65536 30000 vram-65536
-run_stress_case vram 65539 30000 vram-65539
-run_stress_case interconnect 65536 30000 ic-65536
-run_stress_case interconnect 65539 30000 ic-65539
+(
+    set -euo pipefail
+    run_stress_case vram 65536 30000 vram-65536
+    run_stress_case vram 65539 30000 vram-65539
+    run_stress_case interconnect 65536 30000 ic-65536
+    run_stress_case interconnect 65539 30000 ic-65539
+)
 ```
 
 **单位与通过判据自动复算**：
@@ -993,43 +1072,82 @@ PY
 在单次较长任务运行期间（按实卡速度将 `--expected-min-work` 设为 `67108864` 至 `268435456` 字，使运行时长约 2–5 秒，且在 `MAX_EXPECTED_WORK = 1,073,741,824` 以内），配合 [第 6.2 节采样器](#62-只读工作进程资源与退出延迟采样器) 采集 `isg-compute-worker` 真实 `VmHWM`/`VmRSS`/`Threads` 与 `exit_latency_ms`，并依次验证持续完成（关闭 CLI 不等于取消）、主动取消与超时释放：
 
 ```bash
-# 1) 先在独立终端运行第 6.2 节只读采样器（输出至 a2-worker-resources.json），随后启动持续负载
-isgctl --json stress start --device "$bdf" --workload vram \
-    --expected-min-work 134217728 --timeout-ms 60000 --seed 23 > a2-sustained-start.json
-rid_sus=$(python3 -B -c 'import json; print(json.load(open("a2-sustained-start.json", encoding="utf-8"))["run_id"])')
-while :; do
-    isgctl --json stress status --device "$bdf" --run-id "$rid_sus" > a2-sustained-final.json
-    [ "$(python3 -B -c 'import json; print(json.load(open("a2-sustained-final.json", encoding="utf-8"))["termination_reason"] is not None)')" = "True" ] && break
-    sleep 0.2
-done
-cat a2-sustained-final.json
+(
+    set -euo pipefail
 
-# 2) 主动取消测试（stress cancel）
-isgctl --json stress start --device "$bdf" --workload interconnect \
-    --expected-min-work 268435456 --timeout-ms 60000 --seed 29 > a2-cancel-start.json
-rid_can=$(python3 -B -c 'import json; print(json.load(open("a2-cancel-start.json", encoding="utf-8"))["run_id"])')
-sleep 0.3
-isgctl --json stress cancel --device "$bdf" --run-id "$rid_can" | tee a2-cancel-req.json
-while :; do
-    isgctl --json stress status --device "$bdf" --run-id "$rid_can" > a2-cancel-final.json
-    [ "$(python3 -B -c 'import json; print(json.load(open("a2-cancel-final.json", encoding="utf-8"))["termination_reason"] is not None)')" = "True" ] && break
-    sleep 0.2
-done
-cat a2-cancel-final.json
-# 核对: termination_reason == "cancelled", passed == false, data_errors == 0, measurement == null, 保留部分 completed_work
+    a2_start() {
+        local wl="$1" work="$2" timeout_ms="$3" seed="$4" tag="$5"
+        local start_out="a2-${tag}-start.json"
+        if ! isgctl --json stress start --device "$bdf" --workload "$wl" \
+            --expected-min-work "$work" --timeout-ms "$timeout_ms" --seed "$seed" > "$start_out"; then
+            echo "ERROR: stress start failed for ${tag}:" >&2
+            cat "$start_out" >&2
+            return 1
+        fi
+        python3 -B -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if not isinstance(d, dict) or "error" in d or type(d.get("run_id")) is not int:
+    sys.stderr.write(f"ERROR: invalid stress start payload: {d}\n")
+    raise SystemExit(2)
+print(d["run_id"])
+' "$start_out"
+    }
 
-# 3) 超时终止与设备释放复测（timeout_ms 设短于实际执行耗时）
-isgctl --json stress start --device "$bdf" --workload interconnect \
-    --expected-min-work 268435456 --timeout-ms 100 --seed 31 > a2-timeout-start.json
-rid_to=$(python3 -B -c 'import json; print(json.load(open("a2-timeout-start.json", encoding="utf-8"))["run_id"])')
-while :; do
-    isgctl --json stress status --device "$bdf" --run-id "$rid_to" > a2-timeout-final.json
-    [ "$(python3 -B -c 'import json; print(json.load(open("a2-timeout-final.json", encoding="utf-8"))["termination_reason"] is not None)')" = "True" ] && break
-    sleep 0.2
-done
-cat a2-timeout-final.json
-# 核对: termination_reason == "timed_out", passed == false，随后发起一次 65536 短任务确认设备与 cgroup 已彻底释放
-run_stress_case vram 65536 30000 post-timeout-recovery
+    a2_poll() {
+        local tag="$1" rid="$2" max_polls="${3:-450}"   # 450 * 0.2s = 90s 上限（大于 60s timeout_ms）
+        local final_out="a2-${tag}-final.json"
+        local i done_flag
+        for ((i = 1; i <= max_polls; i++)); do
+            if ! isgctl --json stress status --device "$bdf" --run-id "$rid" > "$final_out"; then
+                echo "ERROR: stress status failed for ${tag} (run_id=${rid}):" >&2
+                cat "$final_out" >&2
+                return 1
+            fi
+            if ! done_flag=$(python3 -B -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if not isinstance(d, dict) or "error" in d or "termination_reason" not in d:
+    sys.stderr.write(f"ERROR: invalid stress status payload: {d}\n")
+    raise SystemExit(2)
+print("1" if d["termination_reason"] is not None else "0")
+' "$final_out"); then
+                return 1
+            fi
+            if [ "$done_flag" = "1" ]; then
+                cat "$final_out"
+                return 0
+            fi
+            sleep 0.2
+        done
+        echo "ERROR: a2_poll timed out after ${max_polls} polls for ${tag} (run_id=${rid})" >&2
+        cat "$final_out" >&2
+        return 1
+    }
+
+    # 1) 先在独立终端运行第 6.2 节只读采样器（输出至 a2-worker-resources.json），随后启动持续负载
+    rid_sus=$(a2_start vram 134217728 60000 23 sustained)
+    a2_poll sustained "$rid_sus" 450
+
+    # 2) 主动取消测试（stress cancel）
+    rid_can=$(a2_start interconnect 268435456 60000 29 cancel)
+    sleep 0.3
+    if ! isgctl --json stress cancel --device "$bdf" --run-id "$rid_can" > a2-cancel-req.json; then
+        echo "ERROR: stress cancel failed for cancel (run_id=${rid_can}):" >&2
+        cat a2-cancel-req.json >&2
+        exit 1
+    fi
+    cat a2-cancel-req.json
+    a2_poll cancel "$rid_can" 450
+    # 核对: termination_reason == "cancelled", passed == false, data_errors == 0, measurement == null, 保留部分 completed_work
+
+    # 3) 超时终止与设备释放复测（timeout_ms 设短于实际执行耗时）
+    rid_to=$(a2_start interconnect 268435456 100 31 timeout)
+    a2_poll timeout "$rid_to" 300
+    # 核对: termination_reason == "timed_out", passed == false，随后发起一次 65536 短任务确认设备与 cgroup 已彻底释放
+    rid_rec=$(a2_start vram 65536 30000 17 post-timeout-recovery)
+    a2_poll post-timeout-recovery "$rid_rec" 300
+)
 ```
 
 #### A2.3 原版 `v0.4.0` 必采诊断项（6 维实证清单）
@@ -1592,12 +1710,12 @@ PY
 
 ### 6.3 只读 SELinux ausearch 与 auditctl 审计窗口采集器
 
-本工具使用与 `scripts/test-package.sh` 一致的 `LC_TIME=C` 时间格式，并在 `sudo` 调用中显式传递 `env LC_TIME=C` 以防 `env_reset` 影响时间解析；全程不调用 `auditctl -m` 注入标记，并在提取阻断标签前剥离行首 `node=<host>` 等主机元数据：
+本工具使用与 `scripts/test-package.sh:4`（`export LC_ALL=C`）一致的 `LC_ALL=C` 时间格式，并在 `sudo` 调用中显式传递 `env LC_ALL=C` 以防宿主机已有 `LC_ALL` 环境变量覆盖或 `sudo` `env_reset` 影响时间解析；全程不调用 `auditctl -m` 注入标记，并在提取阻断标签前剥离行首 `node=<host>` 等主机元数据：
 
 ```sh
 # --- 阶段前：记录只读审计起始锚点 ---
 WINDOW_START_JST=$(TZ=Asia/Tokyo date -Iseconds)
-AUDIT_START=$(LC_TIME=C date '+%x %T')
+AUDIT_START=$(LC_ALL=C date '+%x %T')
 AUDIT_START_DATE=${AUDIT_START%% *}
 AUDIT_START_TIME=${AUDIT_START#* }
 LOST_START=$(sudo auditctl -s 2>/dev/null | awk '$1 == "lost" {print $2}' || true)
@@ -1607,7 +1725,7 @@ LOST_START=$(sudo auditctl -s 2>/dev/null | awk '$1 == "lost" {print $2}' || tru
 # --- 阶段后：等待 1 秒让 auditd 落盘并输出脱敏审计 JSON ---
 sleep 1
 WINDOW_END_JST=$(TZ=Asia/Tokyo date -Iseconds)
-AUDIT_END=$(LC_TIME=C date '+%x %T')
+AUDIT_END=$(LC_ALL=C date '+%x %T')
 AUDIT_END_DATE=${AUDIT_END%% *}
 AUDIT_END_TIME=${AUDIT_END#* }
 LOST_END=$(sudo auditctl -s 2>/dev/null | awk '$1 == "lost" {print $2}' || true)
@@ -1633,7 +1751,7 @@ if selinux_mode == "Unavailable" or not shutil.which("ausearch"):
     sys.exit(0)
 
 proc = subprocess.run(
-    ["sudo", "env", "LC_TIME=C", "ausearch", "--input-logs", "--raw",
+    ["sudo", "env", "LC_ALL=C", "ausearch", "--input-logs", "--raw",
      "--start", sd, st, "--end", ed, et, "-m", "AVC,USER_AVC"],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
 )

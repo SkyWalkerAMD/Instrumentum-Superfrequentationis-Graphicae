@@ -265,24 +265,38 @@ GATE
 进入每台干净来宾 VM 后，先核对以下前置条件：
 
 ```bash
+(
+set -euo pipefail
+
 # 1. 必须为完整 x86_64 虚拟机且 PID 1 为 booted systemd（非容器、非 chroot）
-uname -m | grep -Fx x86_64
-systemd-detect-virt --quiet --vm && echo "OK: full VM"
-! systemd-detect-virt --quiet --container && echo "OK: not container"
-test "$(cat /proc/1/comm)" = "systemd" && echo "OK: PID 1 systemd"
+uname -m | grep -Fx x86_64 || { echo "FAIL: arch is not x86_64" >&2; exit 1; }
+systemd-detect-virt --quiet --vm || { echo "FAIL: not a full VM" >&2; exit 1; }
+echo "OK: full VM"
+! systemd-detect-virt --quiet --container || { echo "FAIL: running inside container" >&2; exit 1; }
+echo "OK: not container"
+test "$(cat /proc/1/comm)" = "systemd" || { echo "FAIL: PID 1 is not systemd" >&2; exit 1; }
+echo "OK: PID 1 systemd"
 
 # 2. 确认零 ISG 历史包与文件残留
-! test -e /usr/sbin/isgd && ! test -e /usr/bin/isgctl && ! test -e /usr/bin/isg-sim \
-    && ! test -e /usr/bin/isg-gui && ! test -e /usr/libexec/isg/isg-compute-worker \
-    && ! test -e /usr/libexec/isg/plugins/isgctl && ! test -e /run/isg-compute/worker.sock
+for p in /usr/sbin/isgd /usr/bin/isgctl /usr/bin/isg-sim \
+         /usr/bin/isg-gui /usr/libexec/isg/isg-compute-worker \
+         /usr/libexec/isg/plugins/isgctl /run/isg-compute/worker.sock; do
+    [[ ! -e "$p" && ! -L "$p" ]] || { echo "FAIL: residual ISG path exists: $p" >&2; exit 1; }
+done
 for d in /var/lib/isg /var/lib/isg-sim; do
-    if [[ -e "$d" ]]; then test -z "$(find "$d" -mindepth 1 -maxdepth 1 -print -quit)"; fi
+    if [[ -e "$d" || -L "$d" ]]; then
+        [[ -d "$d" && ! -L "$d" ]] && test -z "$(find "$d" -mindepth 1 -maxdepth 1 -print -quit)" \
+            || { echo "FAIL: non-empty or invalid residual state path: $d" >&2; exit 1; }
+    fi
 done
 for prefix in /etc/systemd/system /run/systemd/system; do
     for u in isgd.service isg-sim.service isg-compute.socket isg-compute@.service; do
-        ! test -e "$prefix/$u" && ! test -e "$prefix/$u.d"
+        [[ ! -e "$prefix/$u" && ! -L "$prefix/$u" && ! -e "$prefix/$u.d" && ! -L "$prefix/$u.d" ]] \
+            || { echo "FAIL: residual systemd unit or drop-in exists: $prefix/$u" >&2; exit 1; }
     done
 done
+echo "OK: VM preconditions passed"
+)
 ```
 
 ### 3.2 经源码核实的离线 OS 依赖总表（`ISG_PACKAGE_OFFLINE=1`）
@@ -324,11 +338,16 @@ reboot
 
 > **Rocky 8.10 专有重启红线**：若 `dnf install` 过程更新了 `dbus-daemon` 软件包，正在运行的 `dbus.service` 的 `/proc/<MainPID>/exe` 会指向已删除的旧文件（`(deleted)`），导致 `test-package-audit.py --snapshot-rocky8-dbus` 的 `os.path.samefile` 校验失败。**在 Rocky 8.10 完成依赖安装后务必重启一次虚拟机**，重启后再执行以下核对：
 > ```bash
-> ! rpm -q isg >/dev/null 2>&1 && ! rpm -q isg-gui >/dev/null 2>&1
-> test "$(getenforce)" = "Enforcing"
-> systemctl is-active --quiet auditd.service
-> auditctl -s | awk '$1 == "enabled" && ($2 == 1 || $2 == 2) {ok=1} $1 == "lost" && $2 == 0 {zero=1} END {exit !(ok && zero)}'
+> (
+> set -euo pipefail
+> ! rpm -q isg >/dev/null 2>&1 && ! rpm -q isg-gui >/dev/null 2>&1 \
+>     || { echo "FAIL: residual isg or isg-gui RPM installed" >&2; exit 1; }
+> test "$(getenforce)" = "Enforcing" || { echo "FAIL: SELinux is not Enforcing" >&2; exit 1; }
+> systemctl is-active --quiet auditd.service || { echo "FAIL: auditd.service is not active" >&2; exit 1; }
+> auditctl -s | awk '$1 == "enabled" && ($2 == 1 || $2 == 2) {ok=1} $1 == "lost" && $2 == 0 {zero=1} END {exit !(ok && zero)}' \
+>     || { echo "FAIL: kernel auditing disabled or lost != 0" >&2; exit 1; }
 > sudo python3 -B /mnt/isg-v04-rehearsal/src/scripts/test-package-audit.py --snapshot-rocky8-dbus
+> )
 > ```
 > 确认输出完整 `isg_rocky8_distribution_dbus_identity` JSON 且退出码为 `0` 后，再拍干净快照并开始复验。
 
@@ -355,12 +374,19 @@ reboot
 重启后核对：
 
 ```bash
-! rpm -q isg >/dev/null 2>&1 && ! rpm -q isg-gui >/dev/null 2>&1
-test "$(getenforce)" = "Enforcing"
-test "$(systemctl show -p Id --value dbus.service)" = "dbus-broker.service"
-command -v dbus-daemon >/dev/null
-systemctl is-active --quiet auditd.service
-auditctl -s | awk '$1 == "enabled" && ($2 == 1 || $2 == 2) {ok=1} $1 == "lost" && $2 == 0 {zero=1} END {exit !(ok && zero)}'
+(
+set -euo pipefail
+! rpm -q isg >/dev/null 2>&1 && ! rpm -q isg-gui >/dev/null 2>&1 \
+    || { echo "FAIL: residual isg or isg-gui RPM installed" >&2; exit 1; }
+test "$(getenforce)" = "Enforcing" || { echo "FAIL: SELinux is not Enforcing" >&2; exit 1; }
+test "$(systemctl show -p Id --value dbus.service)" = "dbus-broker.service" \
+    || { echo "FAIL: system dbus.service is not dbus-broker.service" >&2; exit 1; }
+command -v dbus-daemon >/dev/null || { echo "FAIL: dbus-daemon binary missing" >&2; exit 1; }
+systemctl is-active --quiet auditd.service || { echo "FAIL: auditd.service is not active" >&2; exit 1; }
+auditctl -s | awk '$1 == "enabled" && ($2 == 1 || $2 == 2) {ok=1} $1 == "lost" && $2 == 0 {zero=1} END {exit !(ok && zero)}' \
+    || { echo "FAIL: kernel auditing disabled or lost != 0" >&2; exit 1; }
+echo "OK: Rocky 9/10 preconditions passed"
+)
 ```
 
 #### Ubuntu 24.04 预装命令（root）
