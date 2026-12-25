@@ -28,7 +28,8 @@ SERVICE_IFACE = "org.freedesktop.systemd1.Service"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 DIRECT_START_PROBE = "isg-compute@direct-start-probe.service"
 IPC_RUN_DIRS = ("/run/isg", "/run/isg-compute", "/run/isg-sim", "/run/dbus")
-Mount = collections.namedtuple("Mount", "mount_id parent_id mount_root mount_point opts fstype")
+SYSTEMD_HELPER_RUN_MOUNTS = ("/run/credentials", "/run/host/incoming", "/run/systemd/incoming")
+Mount = collections.namedtuple("Mount", "mount_id parent_id dev mount_root mount_point opts fstype")
 
 
 def check(condition, message):
@@ -116,36 +117,64 @@ def is_ipc_run_path(mount_point):
     return False
 
 
-def check_namespace_isolation(proc, host_root=Path("/")):
-    for ns in ("mnt", "net"):
-        worker_ns = os.readlink(str(proc / "ns" / ns))
-        init_ns = os.readlink("/proc/1/ns/" + ns)
-        check(worker_ns != init_ns, "worker shares PID 1 " + ns + " namespace")
+def is_private_systemd_helper_mount(entry, init_run_dev):
+    allowed_point = (
+        entry.mount_point in SYSTEMD_HELPER_RUN_MOUNTS
+        or entry.mount_point.startswith("/run/credentials/")
+    )
+    return (
+        allowed_point
+        and not is_ipc_run_path(entry.mount_point)
+        and entry.fstype == "tmpfs"
+        and "ro" in entry.opts
+        and entry.dev != init_run_dev
+    )
+
+
+def parse_mountinfo(path, label):
     mounts = []
-    for line in (proc / "mountinfo").read_text().splitlines():
+    for line in path.read_text().splitlines():
         left, sep, right = line.partition(" - ")
-        check(sep == " - ", "malformed worker mountinfo line")
+        check(sep == " - ", "malformed {} mountinfo line".format(label))
         left_fields = left.split()
         right_fields = right.split()
-        check(len(left_fields) >= 6 and len(right_fields) >= 1, "incomplete worker mountinfo line")
+        check(len(left_fields) >= 6 and len(right_fields) >= 1,
+              "incomplete {} mountinfo line".format(label))
         mounts.append(Mount(
             int(left_fields[0]),
             int(left_fields[1]),
+            left_fields[2],
             left_fields[3],
             left_fields[4],
             left_fields[5].split(","),
             right_fields[0],
         ))
+    return mounts
+
+
+def active_run_mount(mounts, label):
     run_mounts = [m for m in mounts if m.mount_point == "/run"]
-    check(bool(run_mounts), "missing /run mount in worker mountinfo")
+    check(bool(run_mounts), "missing /run mount in {} mountinfo".format(label))
     run_ids = {m.mount_id for m in run_mounts}
     shadowed = {m.parent_id for m in run_mounts if m.parent_id in run_ids}
     active_runs = [m for m in run_mounts if m.mount_id not in shadowed]
-    check(len(active_runs) == 1, "ambiguous active /run mount in worker mountinfo")
-    run_mount = active_runs[0]
+    check(len(active_runs) == 1, "ambiguous active /run mount in {} mountinfo".format(label))
+    return active_runs[0], bool(shadowed)
+
+
+def check_namespace_isolation(proc, host_root=Path("/"), init_proc=Path("/proc/1")):
+    for ns in ("mnt", "net"):
+        worker_ns = os.readlink(str(proc / "ns" / ns))
+        init_ns = os.readlink(str(init_proc / "ns" / ns))
+        check(worker_ns != init_ns, "worker shares PID 1 " + ns + " namespace")
+    init_mounts = parse_mountinfo(init_proc / "mountinfo", "PID 1")
+    init_run_mount, _ = active_run_mount(init_mounts, "PID 1")
+    init_run_dev = init_run_mount.dev
+    mounts = parse_mountinfo(proc / "mountinfo", "worker")
+    run_mount, has_shadowed_run = active_run_mount(mounts, "worker")
     check(run_mount.fstype == "tmpfs" and "ro" in run_mount.opts,
           "worker /run is not a read-only tmpfs mount: {!r}".format(run_mount))
-    overmounted_run = bool(shadowed)
+    overmounted_run = has_shadowed_run or (run_mount.dev != init_run_dev)
     by_id = {m.mount_id: m for m in mounts}
 
     def under_active_run(entry):
@@ -163,14 +192,21 @@ def check_namespace_isolation(proc, host_root=Path("/")):
     masked_ipc = set()
     if overmounted_run:
         for entry in active_children:
-            if entry.mount_point == "/run/udev/data":
-                check("ro" in entry.opts, "worker /run/udev/data mount is not read-only")
-            elif is_inaccessible_ro(entry):
+            if is_ipc_run_path(entry.mount_point):
+                check(is_inaccessible_ro(entry),
+                      "non-inaccessible worker mount at IPC path: {} ({})".format(
+                          entry.mount_point, entry.mount_root))
                 if entry.mount_point in IPC_RUN_DIRS:
                     masked_ipc.add(entry.mount_point)
+            elif entry.mount_point == "/run/udev/data":
+                check("ro" in entry.opts, "worker /run/udev/data mount is not read-only")
+            elif is_inaccessible_ro(entry):
+                pass
+            elif is_private_systemd_helper_mount(entry, init_run_dev):
+                pass
             else:
-                raise ValueError("unexpected worker mount under /run: {} ({})".format(
-                    entry.mount_point, entry.mount_root))
+                raise ValueError("unexpected worker mount under /run: {} ({}, dev={}, fstype={})".format(
+                    entry.mount_point, entry.mount_root, entry.dev, entry.fstype))
     else:
         for entry in active_children:
             if entry.mount_point == "/run/udev/data":
@@ -191,6 +227,8 @@ def check_namespace_isolation(proc, host_root=Path("/")):
         "mount_isolated": True,
         "net_isolated": True,
         "overmounted_run": overmounted_run,
+        "worker_run_dev": run_mount.dev,
+        "init_run_dev": init_run_dev,
         "run_fstype": run_mount.fstype,
         "run_children": sorted(entry.mount_point for entry in active_children),
         "masked_ipc_dirs": sorted(masked_ipc),
