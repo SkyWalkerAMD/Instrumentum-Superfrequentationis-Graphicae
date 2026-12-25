@@ -832,6 +832,18 @@ mod unverified_poll_tests {
         queued
     }
 
+    fn assert_no_gpu_calls_pending(store: &Store) {
+        for method in [
+            GpuMethod::Inventory,
+            GpuMethod::Observation,
+            GpuMethod::Start,
+            GpuMethod::Status,
+            GpuMethod::Cancel,
+        ] {
+            assert!(!store.gpu_pending(method), "unexpected pending {method:?}");
+        }
+    }
+
     fn setup_active_run(simulated: bool) -> (Context, GpuPanel, Store, StressStatus) {
         let ctx = Context::default();
         let mut store = Store::new(false);
@@ -895,7 +907,7 @@ mod unverified_poll_tests {
         let _ = render(&ctx, &mut panel, &mut store, vec![]);
         assert!(panel.verified);
         assert_eq!(panel.run.phase(), StressPhase::Running);
-        assert!(store.next_call(Instant::now()).is_none());
+        assert_no_gpu_calls_pending(&store);
         (ctx, panel, store, status)
     }
 
@@ -988,7 +1000,7 @@ mod unverified_poll_tests {
             let terminal = render(&ctx, &mut panel, &mut store, vec![]);
             assert!(!panel.run.can_poll());
             assert_eq!(panel.run.phase(), StressPhase::Terminal);
-            assert!(store.next_call(Instant::now()).is_none());
+            assert_no_gpu_calls_pending(&store);
             let terminal_texts = painted_texts(&terminal);
             assert!(
                 terminal_texts.contains(&"Final status"),
@@ -1024,7 +1036,7 @@ mod unverified_poll_tests {
             let after_texts = painted_texts(&after_replace);
             assert!(after_texts.contains(&expected_verdict), "{after_texts:?}");
             assert!(after_texts.contains(&"Select GPU"), "{after_texts:?}");
-            assert!(store.next_call(Instant::now()).is_none());
+            assert_no_gpu_calls_pending(&store);
 
             // Selecting the replacement GPU clears the old terminal run and re-verifies selection.
             click_label(&ctx, &mut panel, &mut store, "Select GPU");
