@@ -152,10 +152,9 @@ fn snapshot_and_staging_substitution_preserve_the_previous_committed_state() {
 }
 
 #[test]
+#[ignore = "requires root to test foreign UID/GID storage ownership"]
 fn foreign_owned_synthetic_entries_are_refused_when_run_as_root() {
-    if unsafe { libc::geteuid() } != 0 {
-        return;
-    }
+    assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
     let tmp = common::private_dir();
     let dir = tmp.path().join("state");
     mkdir(&dir);

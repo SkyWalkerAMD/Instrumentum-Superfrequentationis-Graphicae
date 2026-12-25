@@ -5,7 +5,7 @@ use isg_nvml_hal::{
     LEGACY_GLOBAL_PSTATE,
 };
 use isg_protocol::*;
-use std::{env, fs, process::Command};
+use std::{env, fs, path::Path, process::Command};
 
 fn boot_ns() -> u64 {
     let mut ts = libc::timespec {
@@ -432,6 +432,46 @@ fn fixture(branch: u32) {
     assert_ne!(replacement.identity.generation, cap.identity.generation);
 }
 
+fn compile_fixture(source: &Path, so: &Path, branch: u32, readonly: u32) {
+    let compile = Command::new("cc")
+        .args(["-std=c11", "-shared", "-fPIC", "-O0", "-Wall", "-Wextra"])
+        .arg(format!("-DBRANCH={branch}"))
+        .arg(format!("-DHIDE_MODERN_SETTER={readonly}"))
+        .arg(source)
+        .arg("-o")
+        .arg(so)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    assert!(
+        compile.stderr.is_empty(),
+        "unexpected C compiler warnings for branch {branch} readonly {readonly}: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+}
+
+fn clear_fixture_env(cmd: &mut Command) {
+    for key in [
+        "ISG_FIXTURE_REPLACED",
+        "ISG_FIXTURE_LOST",
+        "ISG_FIXTURE_P0_GET_DENIED",
+        "ISG_FIXTURE_P0_SET_DENIED",
+        "ISG_FIXTURE_POWER_STEP_MW",
+        "ISG_FIXTURE_CLOCK_STEP_MHZ",
+        "ISG_FIXTURE_QUANTIZE_MODE",
+        "ISG_FIXTURE_ENFORCED_POWER_MW",
+        "ISG_FIXTURE_EXTERNAL_POWER_MW",
+        "ISG_FIXTURE_EXTERNAL_CLOCK_MHZ",
+        "ISG_FIXTURE_EXTERNAL_AFTER_READS",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
 // Load the synthetic SONAME in fresh subprocesses. The parent never changes a host
 // driver, device, loader path, or process environment.
 #[test]
@@ -446,34 +486,231 @@ fn public_nvml_abi() {
     for (branch, readonly) in [(535, 0), (570, 0), (570, 1), (620, 0)] {
         let root = tempfile::tempdir().unwrap();
         let so = root.path().join("libnvidia-ml.so.1");
-        let compile = Command::new("cc")
-            .args(["-std=c11", "-shared", "-fPIC", "-O0"])
-            .arg(format!("-DBRANCH={branch}"))
-            .arg(format!("-DHIDE_MODERN_SETTER={readonly}"))
-            .arg(&source)
-            .arg("-o")
-            .arg(&so)
-            .output()
-            .unwrap();
-        assert!(
-            compile.status.success(),
-            "{}",
-            String::from_utf8_lossy(&compile.stderr)
-        );
-        let child = Command::new(env::current_exe().unwrap())
-            .args(["--exact", "public_nvml_abi", "--nocapture"])
+        compile_fixture(&source, &so, branch, readonly);
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args(["--exact", "public_nvml_abi", "--nocapture"])
             .env("LD_LIBRARY_PATH", root.path())
-            .env_remove("ISG_FIXTURE_REPLACED")
-            .env_remove("ISG_FIXTURE_LOST")
-            .env_remove("ISG_FIXTURE_P0_GET_DENIED")
-            .env_remove("ISG_FIXTURE_P0_SET_DENIED")
             .env("ISG_PUBLIC_ABI_FIXTURE", branch.to_string())
-            .env("ISG_FIXTURE_READ_ONLY", readonly.to_string())
-            .output()
-            .unwrap();
+            .env("ISG_FIXTURE_READ_ONLY", readonly.to_string());
+        clear_fixture_env(&mut cmd);
+        let child = cmd.output().unwrap();
         assert!(
             child.status.success(),
             "synthetic branch {branch}: {} {}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+}
+
+fn quantized_fixture(branch: u32) {
+    let mut gpu = RealGpu::open().unwrap();
+    let cap = gpu.devices().unwrap().remove(0);
+    let bdf = cap.identity.bdf.clone();
+    assert_eq!(cap.power.as_ref().unwrap().step_mw, None);
+    assert!(cap.offsets.iter().all(|o| o.step_mhz.is_none()));
+    assert_eq!(cap.locked_clock_step_mhz, None);
+
+    let pstate = if branch == 535 {
+        LEGACY_GLOBAL_PSTATE
+    } else {
+        0
+    };
+    let offset_key = if branch == 535 {
+        "offset.graphics.global.write"
+    } else {
+        "offset.graphics.p0.write"
+    };
+    let gfx = |mhz| Setting::ClockOffset {
+        domain: ClockDomain::Graphics,
+        pstate,
+        mhz,
+    };
+
+    // 1. Raw quantized writes BEFORE apply_transaction() verify readback_mismatch
+    //    and non-Verified support, plus guard against disabled fixture quantization.
+    gpu.write(&bdf, &gfx(-1)).unwrap();
+    let got_clock = gpu.read(&bdf, &gfx(-1).field()).unwrap();
+    assert_eq!(got_clock, gfx(-15));
+    assert_ne!(got_clock, gfx(-1));
+    let caps = gpu.devices().unwrap().remove(0);
+    let gfx_cap = caps
+        .offsets
+        .iter()
+        .find(|o| o.domain == ClockDomain::Graphics && o.pstate == pstate)
+        .unwrap();
+    assert_ne!(gfx_cap.write_support, WriteSupport::Verified);
+    assert!(
+        caps.capabilities[offset_key].starts_with("readback_mismatch:"),
+        "unexpected offset capability: {}",
+        caps.capabilities[offset_key]
+    );
+    gpu.write(&bdf, &gfx(0)).unwrap();
+    assert_eq!(gpu.read(&bdf, &gfx(0).field()).unwrap(), gfx(0));
+
+    gpu.write(&bdf, &Setting::PowerLimit { mw: 239_500 })
+        .unwrap();
+    let got_power = gpu.read(&bdf, &Field::PowerLimit).unwrap();
+    assert_eq!(got_power, Setting::PowerLimit { mw: 239_000 });
+    assert_ne!(got_power, Setting::PowerLimit { mw: 239_500 });
+    let caps = gpu.devices().unwrap().remove(0);
+    assert!(
+        caps.capabilities["power.write"].starts_with("readback_mismatch:"),
+        "unexpected power capability: {}",
+        caps.capabilities["power.write"]
+    );
+    gpu.write(&bdf, &Setting::PowerLimit { mw: 240_000 })
+        .unwrap();
+    assert_eq!(
+        gpu.read(&bdf, &Field::PowerLimit).unwrap(),
+        Setting::PowerLimit { mw: 240_000 }
+    );
+
+    // 2. Non-aligned apply_transaction rolls back cleanly to exact baseline.
+    let clock_tx = ApplyParams {
+        device: bdf.clone(),
+        settings: vec![gfx(-1)],
+        transaction: "quant-clock-floor".into(),
+        timeout_s: 30,
+    };
+    let report = apply_transaction(&mut gpu, &clock_tx).unwrap();
+    assert_eq!(report.outcome, ApplyOutcome::Restored);
+    assert_eq!((report.restored, report.required), (1, 1));
+    assert!(report.steps[0].detail.contains("forward_readback="));
+    assert_eq!(gpu.read(&bdf, &gfx(0).field()).unwrap(), gfx(0));
+
+    let power_tx = ApplyParams {
+        device: bdf.clone(),
+        settings: vec![Setting::PowerLimit { mw: 239_500 }],
+        transaction: "quant-power-1w".into(),
+        timeout_s: 30,
+    };
+    let report = apply_transaction(&mut gpu, &power_tx).unwrap();
+    assert_eq!(report.outcome, ApplyOutcome::Restored);
+    assert_eq!((report.restored, report.required), (1, 1));
+    assert_eq!(
+        gpu.read(&bdf, &Field::PowerLimit).unwrap(),
+        Setting::PowerLimit { mw: 240_000 }
+    );
+
+    env::set_var("ISG_FIXTURE_POWER_STEP_MW", "5000");
+    let power_5w_tx = ApplyParams {
+        device: bdf.clone(),
+        settings: vec![Setting::PowerLimit { mw: 239_000 }],
+        transaction: "quant-power-5w".into(),
+        timeout_s: 30,
+    };
+    let report = apply_transaction(&mut gpu, &power_5w_tx).unwrap();
+    assert_eq!(report.outcome, ApplyOutcome::Restored);
+    assert_eq!((report.restored, report.required), (1, 1));
+    assert_eq!(
+        gpu.read(&bdf, &Field::PowerLimit).unwrap(),
+        Setting::PowerLimit { mw: 240_000 }
+    );
+    env::set_var("ISG_FIXTURE_POWER_STEP_MW", "1000");
+
+    // 3. Grid-aligned writes apply cleanly and mark capabilities verified.
+    let aligned_tx = ApplyParams {
+        device: bdf.clone(),
+        settings: vec![Setting::PowerLimit { mw: 239_000 }, gfx(-15)],
+        transaction: "quant-aligned".into(),
+        timeout_s: 30,
+    };
+    let report = apply_transaction(&mut gpu, &aligned_tx).unwrap();
+    assert_eq!(report.outcome, ApplyOutcome::Applied);
+    assert_eq!(
+        gpu.read(&bdf, &Field::PowerLimit).unwrap(),
+        Setting::PowerLimit { mw: 239_000 }
+    );
+    assert_eq!(gpu.read(&bdf, &gfx(0).field()).unwrap(), gfx(-15));
+    let caps = gpu.devices().unwrap().remove(0);
+    let gfx_cap = caps
+        .offsets
+        .iter()
+        .find(|o| o.domain == ClockDomain::Graphics && o.pstate == pstate)
+        .unwrap();
+    assert_eq!(gfx_cap.write_support, WriteSupport::Verified);
+    assert!(caps.capabilities[offset_key].starts_with("verified:"));
+    assert!(caps.capabilities["power.write"].starts_with("verified:"));
+
+    let restore_tx = ApplyParams {
+        device: bdf.clone(),
+        settings: vec![Setting::PowerLimit { mw: 240_000 }, gfx(0)],
+        transaction: "quant-reset-baseline".into(),
+        timeout_s: 30,
+    };
+    assert_eq!(
+        apply_transaction(&mut gpu, &restore_tx).unwrap().outcome,
+        ApplyOutcome::Applied
+    );
+
+    // 4. External modification after quantized write aborts rollback and preserves external value.
+    env::set_var("ISG_FIXTURE_EXTERNAL_CLOCK_MHZ", "-30");
+    env::set_var("ISG_FIXTURE_EXTERNAL_AFTER_READS", "1");
+    let ext_clock_tx = ApplyParams {
+        device: bdf.clone(),
+        settings: vec![gfx(-1)],
+        transaction: "quant-ext-clock".into(),
+        timeout_s: 30,
+    };
+    let report = apply_transaction(&mut gpu, &ext_clock_tx).unwrap();
+    assert_eq!(report.outcome, ApplyOutcome::Partial);
+    assert_eq!((report.restored, report.required), (0, 1));
+    assert_eq!(gpu.read(&bdf, &gfx(0).field()).unwrap(), gfx(-30));
+    env::remove_var("ISG_FIXTURE_EXTERNAL_CLOCK_MHZ");
+    env::remove_var("ISG_FIXTURE_EXTERNAL_AFTER_READS");
+
+    env::set_var("ISG_FIXTURE_EXTERNAL_POWER_MW", "225000");
+    env::set_var("ISG_FIXTURE_EXTERNAL_AFTER_READS", "1");
+    let ext_power_tx = ApplyParams {
+        device: bdf.clone(),
+        settings: vec![Setting::PowerLimit { mw: 239_500 }],
+        transaction: "quant-ext-power".into(),
+        timeout_s: 30,
+    };
+    let report = apply_transaction(&mut gpu, &ext_power_tx).unwrap();
+    assert_eq!(report.outcome, ApplyOutcome::Partial);
+    assert_eq!((report.restored, report.required), (0, 1));
+    assert_eq!(
+        gpu.read(&bdf, &Field::PowerLimit).unwrap(),
+        Setting::PowerLimit { mw: 225_000 }
+    );
+    env::remove_var("ISG_FIXTURE_EXTERNAL_POWER_MW");
+    env::remove_var("ISG_FIXTURE_EXTERNAL_AFTER_READS");
+}
+
+#[test]
+fn public_nvml_quantized_write_and_rollback() {
+    if let Ok(branch) = env::var("ISG_PUBLIC_ABI_QUANTIZED_FIXTURE") {
+        quantized_fixture(branch.parse().unwrap());
+        return;
+    }
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("public_nvml.c");
+    fs::write(&source, include_bytes!("fixtures/public_nvml.c")).unwrap();
+    for branch in [535, 570, 620] {
+        let root = tempfile::tempdir().unwrap();
+        let so = root.path().join("libnvidia-ml.so.1");
+        compile_fixture(&source, &so, branch, 0);
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "public_nvml_quantized_write_and_rollback",
+            "--nocapture",
+        ])
+        .env("LD_LIBRARY_PATH", root.path())
+        .env("ISG_PUBLIC_ABI_QUANTIZED_FIXTURE", branch.to_string())
+        .env_remove("ISG_PUBLIC_ABI_FIXTURE")
+        .env_remove("ISG_FIXTURE_READ_ONLY");
+        clear_fixture_env(&mut cmd);
+        cmd.env("ISG_FIXTURE_CLOCK_STEP_MHZ", "15")
+            .env("ISG_FIXTURE_POWER_STEP_MW", "1000")
+            .env("ISG_FIXTURE_QUANTIZE_MODE", "floor")
+            .env("ISG_FIXTURE_ENFORCED_POWER_MW", "240000");
+        let child = cmd.output().unwrap();
+        assert!(
+            child.status.success(),
+            "quantized synthetic branch {branch}: {} {}",
             String::from_utf8_lossy(&child.stdout),
             String::from_utf8_lossy(&child.stderr)
         );

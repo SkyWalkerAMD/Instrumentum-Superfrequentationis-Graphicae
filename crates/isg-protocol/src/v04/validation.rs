@@ -123,12 +123,25 @@ impl StressStatus {
                     "bandwidth measurement requires a Vulkan backend",
                 ));
             }
+            if self.completed_work == 0 || sample.bytes == 0 {
+                return Err(IsgError::invalid(
+                    "bandwidth measurement requires compared work",
+                ));
+            }
             if self.workload.bytes_for_work(self.completed_work) != Some(sample.bytes) {
                 return Err(IsgError::invalid(
                     "bandwidth bytes disagree with compared work",
                 ));
             }
-            sample.rate(self.workload)
+            let computed = sample
+                .rate(self.workload)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| {
+                    IsgError::invalid(
+                        "bandwidth measurement requires positive duration and matching time basis",
+                    )
+                })?;
+            Some(computed)
         } else {
             None
         };

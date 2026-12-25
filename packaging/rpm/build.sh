@@ -38,10 +38,10 @@ mkdir -p -- "$work"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS,tmp} \
     "$payload"/{bin,desktop,examples,licenses,scripts,selinux,systemd,udev}
 install -m 0755 -- "$bindir"/{isgd,isgctl,isg-sim,isg-gui,isg-compute-worker} "$payload/bin/"
 install -m 0644 -- "$bindir"/{BUILD-INFO,SHA256SUMS} "$payload/bin/"
-install -m 0644 -- "$root"/scripts/{check-elf.sh,inspect-elf.py} "$payload/scripts/"
+install -m 0644 -- "$root"/scripts/{check-elf.sh,inspect-elf.py,check-systemd-units.py,check-udev-rules.py} "$payload/scripts/"
 install -m 0644 -- "$root"/packaging/desktop/{check.py,isg-gui.desktop,isg-gui.svg,io.github.skywalkeramd.isg.metainfo.xml} "$payload/desktop/"
 install -m 0644 -- "$root"/packaging/selinux/{build.sh,isg.te,isg.fc,isg.if,v02-nss.inc,v02-nss.sh} "$payload/selinux/"
-install -m 0644 -- "$root"/packaging/systemd/{isgd.service,isg-sim.service,isg-compute.socket,isg-compute@.service,sim.conf} "$payload/systemd/"
+install -m 0644 -- "$root"/packaging/systemd/{isgd.service,isg-sim.service,isg-compute.socket,isg-compute@.service,sim.conf,compute-video-group.conf} "$payload/systemd/"
 install -m 0644 -- "$root/docs/examples/sim-v04.sh" "$payload/examples/"
 install -m 0644 -- "$root/packaging/udev/70-isg.rules" "$payload/udev/"
 install -m 0644 -- "$root"/licenses/{CORE-NOTICES,GUI-NOTICES,RUST-LIBRARY-NOTICES}.txt "$payload/licenses/"

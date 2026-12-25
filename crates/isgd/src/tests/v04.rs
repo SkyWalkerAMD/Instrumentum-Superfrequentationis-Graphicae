@@ -39,6 +39,17 @@ impl RpcWorker {
         )
     }
 
+    fn admin_with_handle(&self) -> (UnixStream, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let handle = tokio::spawn(ipc::connection(
+            peer,
+            Some(nix::unistd::getegid().as_raw()),
+            self.tx.clone(),
+            self.frames.clone(),
+        ));
+        (client, handle)
+    }
+
     async fn queued_monitor(&self, method: &str, params: Value) -> IsgResult<Value> {
         let (reply, answer) = oneshot::channel();
         self.tx
@@ -444,4 +455,287 @@ fn hardware_service_rechecks_require_sim_on_every_gpu_request_before_backend_acc
         let denial = service.dispatch_v04(decode(method, params)).unwrap_err();
         assert_eq!(denial.kind, ErrorKind::Permission, "{method}: {denial}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stress_status_and_cancel_remain_accessible_after_gpu_replacement_and_loss() {
+    let rig = Rig::new();
+    let mut service = rig.open();
+    let (launch_tx, launch_rx) = std::sync::mpsc::channel();
+    service
+        .gpu04
+        .stress
+        .set_test_launcher(move |run_id, plan, simulated, run| {
+            launch_tx.send((run_id, plan, simulated, run)).unwrap();
+            Ok(())
+        });
+    let rpc = RpcWorker::start(service).await;
+    let mut monitor = rpc.monitor();
+    let mut admin = rpc.admin();
+    let inventory = observations(&mut monitor, Some(a())).await;
+    assert_eq!(inventory.devices.len(), 1);
+    let nv = &inventory.devices[0].binding;
+
+    // Post-poll GPU replacement preserves DeviceLost evidence on the original binding.
+    let mut plan = stress_plan(nv);
+    plan["timeout_ms"] = json!(10_000);
+    let started: StressStatus = result(&mut admin, "stress.start", plan).await;
+    let (run_id, launched_plan, simulated, run) = launch_rx.try_recv().unwrap();
+    assert!(simulated);
+    assert_eq!(run_id, started.run_id);
+    assert_eq!(launched_plan.binding, *nv);
+    run.event(WorkerEvent::Ready {
+        run_id,
+        binding: nv.clone(),
+        backend: ComputeBackend::Simulator,
+    });
+    run.event(WorkerEvent::Progress {
+        run_id,
+        binding: nv.clone(),
+        completed_work: 4096,
+        data_errors: 0,
+    });
+    let running: StressStatus = result(&mut monitor, "stress.status", lookup(nv, run_id)).await;
+    assert_eq!(running.termination_reason, None);
+    assert_eq!(running.completed_work, 4096);
+    assert!(!running.passed());
+
+    let _: Value = result(
+        &mut admin,
+        "sim-inject",
+        json!({"device": a(), "fault": {"kind": "replace_device", "uuid": "SIM-NV-REPLACEMENT"}}),
+    )
+    .await;
+    worker_poll(&rpc.tx).await;
+
+    let lost: StressStatus = result(&mut monitor, "stress.status", lookup(nv, run_id)).await;
+    assert_eq!(lost.binding, *nv);
+    assert_eq!(lost.run_id, run_id);
+    assert_eq!(lost.termination_reason, Some(TerminationReason::DeviceLost));
+    assert_eq!(lost.completed_work, 4096);
+    assert_eq!(lost.data_errors, 0);
+    assert!(!lost.passed());
+    assert_eq!(run.stop_reason(), Some(TerminationReason::DeviceLost));
+    let cancel_after_loss: StressStatus =
+        result(&mut admin, "stress.cancel", lookup(nv, run_id)).await;
+    assert_eq!(cancel_after_loss, lost);
+
+    let next = observations(&mut monitor, Some(a())).await;
+    assert_eq!(next.devices.len(), 1);
+    let replacement = &next.devices[0].binding;
+    assert_eq!(replacement.bdf, nv.bdf);
+    assert_eq!(replacement.uuid.as_deref(), Some("SIM-NV-REPLACEMENT"));
+    assert_ne!(replacement.generation, nv.generation);
+    error(
+        &mut monitor,
+        "stress.status",
+        lookup(replacement, run_id),
+        -32010,
+    )
+    .await;
+    error(
+        &mut admin,
+        "stress.cancel",
+        lookup(replacement, run_id),
+        -32010,
+    )
+    .await;
+    error(&mut admin, "stress.start", stress_plan(nv), -32010).await;
+
+    run.cleaned(false);
+    let lost_after_cleanup: StressStatus =
+        result(&mut monitor, "stress.status", lookup(nv, run_id)).await;
+    assert_eq!(lost_after_cleanup, lost);
+
+    // Pre-poll GPU bus loss still allows immediate stress.status and stress.cancel.
+    let mut second_plan = stress_plan(replacement);
+    second_plan["timeout_ms"] = json!(10_000);
+    let second_started: StressStatus = result(&mut admin, "stress.start", second_plan).await;
+    let (second_id, second_launched, second_sim, second_run) = launch_rx.try_recv().unwrap();
+    assert!(second_sim);
+    assert_eq!(second_id, second_started.run_id);
+    assert_eq!(second_launched.binding, *replacement);
+    second_run.event(WorkerEvent::Ready {
+        run_id: second_id,
+        binding: replacement.clone(),
+        backend: ComputeBackend::Simulator,
+    });
+    second_run.event(WorkerEvent::Progress {
+        run_id: second_id,
+        binding: replacement.clone(),
+        completed_work: 2048,
+        data_errors: 0,
+    });
+
+    isg_sim::program_socket(
+        &rig.socket(),
+        &a(),
+        isg_sim::Program::Inject {
+            fault: SimFault::LoseDevice,
+        },
+    )
+    .unwrap();
+    error(&mut admin, "stress.start", stress_plan(replacement), -32005).await;
+    let pre_poll_status: StressStatus = result(
+        &mut monitor,
+        "stress.status",
+        lookup(replacement, second_id),
+    )
+    .await;
+    assert_eq!(pre_poll_status.binding, *replacement);
+    assert_eq!(pre_poll_status.run_id, second_id);
+    assert_eq!(pre_poll_status.termination_reason, None);
+    assert_eq!(pre_poll_status.completed_work, 2048);
+    assert!(!pre_poll_status.passed());
+
+    let cancelled: StressStatus =
+        result(&mut admin, "stress.cancel", lookup(replacement, second_id)).await;
+    assert_eq!(cancelled.binding, *replacement);
+    assert_eq!(cancelled.run_id, second_id);
+    assert_eq!(
+        cancelled.termination_reason,
+        Some(TerminationReason::Cancelled)
+    );
+    assert_eq!(cancelled.completed_work, 2048);
+    assert_eq!(cancelled.data_errors, 0);
+    assert!(!cancelled.passed());
+    assert_eq!(second_run.stop_reason(), Some(TerminationReason::Cancelled));
+
+    worker_poll(&rpc.tx).await;
+    second_run.cleaned(false);
+    let final_cancelled: StressStatus = result(
+        &mut monitor,
+        "stress.status",
+        lookup(replacement, second_id),
+    )
+    .await;
+    assert_eq!(final_cancelled, cancelled);
+
+    rpc.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stress_run_completes_and_passes_after_starting_client_disconnects_mid_run() {
+    let rig = Rig::new();
+    let mut service = rig.open();
+    let (mid_run_tx, mid_run_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    let (join_tx, join_rx) = oneshot::channel();
+    let mut channels = Some((mid_run_tx, release_rx, done_tx, join_tx));
+    service
+        .gpu04
+        .stress
+        .set_test_launcher(move |run_id, plan, simulated, run| {
+            let (mid_run_tx, release_rx, done_tx, join_tx) = channels
+                .take()
+                .expect("test launcher called more than once");
+            assert!(simulated);
+            let handle = thread::spawn(move || {
+                run.event(WorkerEvent::Ready {
+                    run_id,
+                    binding: plan.binding.clone(),
+                    backend: ComputeBackend::Simulator,
+                });
+                run.event(WorkerEvent::Progress {
+                    run_id,
+                    binding: plan.binding.clone(),
+                    completed_work: 4096,
+                    data_errors: 0,
+                });
+                let _ = mid_run_tx.send(());
+                if release_rx.blocking_recv().is_ok() {
+                    run.event(WorkerEvent::Progress {
+                        run_id,
+                        binding: plan.binding.clone(),
+                        completed_work: plan.expected_min_work,
+                        data_errors: 0,
+                    });
+                    run.event(WorkerEvent::Final {
+                        run_id,
+                        binding: plan.binding,
+                        completed_work: plan.expected_min_work,
+                        data_errors: 0,
+                        reason: TerminationReason::Completed,
+                        measurement: None,
+                    });
+                    run.cleaned(true);
+                    let _ = done_tx.send(());
+                } else {
+                    run.cleaned(false);
+                }
+            });
+            let _ = join_tx.send(handle);
+            Ok(())
+        });
+
+    let rpc = RpcWorker::start(service).await;
+    let mut monitor = rpc.monitor();
+    let inventory = observations(&mut monitor, Some(a())).await;
+    assert_eq!(inventory.devices.len(), 1);
+    let nv = &inventory.devices[0].binding;
+    let writes_before = rig.observed()["writes"].clone();
+
+    let (mut starter, conn_task) = rpc.admin_with_handle();
+    let mut plan = stress_plan(nv);
+    plan["expected_min_work"] = json!(12_288);
+    plan["timeout_ms"] = json!(10_000);
+    let started: StressStatus = result(&mut starter, "stress.start", plan).await;
+    assert!(started.simulated && started.run_id != 0);
+    assert_eq!(started.binding, *nv);
+    assert_eq!(started.expected_min_work, 12_288);
+    assert_eq!(started.termination_reason, None);
+    assert!(!started.passed());
+
+    tokio::time::timeout(Duration::from_secs(5), mid_run_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let job = lookup(nv, started.run_id);
+    let mid: StressStatus = result(&mut monitor, "stress.status", job.clone()).await;
+    assert_eq!(mid.binding, *nv);
+    assert_eq!(mid.run_id, started.run_id);
+    assert_eq!(mid.completed_work, 4096);
+    assert_eq!(mid.data_errors, 0);
+    assert_eq!(mid.termination_reason, None);
+    assert!(!mid.passed());
+
+    // Prove the starting client's server connection task saw EOF and exited mid-run.
+    drop(starter);
+    tokio::time::timeout(Duration::from_secs(5), conn_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let still_running: StressStatus = result(&mut monitor, "stress.status", job.clone()).await;
+    assert_eq!(still_running.binding, *nv);
+    assert_eq!(still_running.run_id, started.run_id);
+    assert_eq!(still_running.termination_reason, None);
+    assert_eq!(still_running.completed_work, 4096);
+    assert!(!still_running.passed());
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    join_rx.await.unwrap().join().unwrap();
+
+    let reply = call(&mut monitor, "stress.status", job).await;
+    assert_eq!(reply["result"]["passed"], json!(true), "reply: {reply}");
+    let completed: StressStatus = serde_json::from_value(reply["result"].clone()).unwrap();
+    assert_eq!(completed.binding, *nv);
+    assert_eq!(completed.run_id, started.run_id);
+    assert_eq!(
+        completed.termination_reason,
+        Some(TerminationReason::Completed)
+    );
+    assert!(completed.passed());
+    assert_eq!(completed.completed_work, 12_288);
+    assert_eq!(completed.data_errors, 0);
+    completed.validate().unwrap();
+    assert_eq!(rig.observed()["writes"], writes_before);
+
+    rpc.stop().await;
 }

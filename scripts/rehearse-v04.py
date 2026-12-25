@@ -74,6 +74,15 @@ def verify_baseline(directory, kinds):
     return pairs
 
 
+def verify_elf(path, label):
+    with regular(path).open("rb") as stream:
+        header = stream.read(20)
+    if (header[:7] != b"\x7fELF\x02\x01\x01" or header[16:18] not in (b"\x02\0", b"\x03\0")
+            or header[18:20] != b"\x3e\0"):
+        raise ValueError("expected an x86-64 ELF program: " + label)
+    return file_digest(path)
+
+
 def verify_release(directory):
     lines = regular(directory / "SHA256SUMS").read_bytes().splitlines(keepends=True)
     names = BINARIES + ("BUILD-INFO",)
@@ -82,15 +91,9 @@ def verify_release(directory):
     hashes = {}
     for line, name in zip(lines, names):
         path = directory / name
-        value = file_digest(path)
+        value = verify_elf(path, name) if name in BINARIES else file_digest(path)
         if line != "{}  {}\n".format(value, name).encode("ascii"):
             raise ValueError("release SHA256SUMS entry differs for " + name)
-        if name in BINARIES:
-            with path.open("rb") as stream:
-                header = stream.read(20)
-            if (header[:7] != b"\x7fELF\x02\x01\x01" or header[16:18] not in (b"\x02\0", b"\x03\0")
-                    or header[18:20] != b"\x3e\0"):
-                raise ValueError("expected an x86-64 ELF release program: " + name)
         hashes[name] = value
     print("Verified release SHA256SUMS for {} and BUILD-INFO.".format(", ".join(BINARIES)), flush=True)
     return hashes
@@ -130,6 +133,8 @@ def plan(args, targets):
         kind = kind_of(target)
         paths = ["--release-dir", args.release_dir, "--baseline-dir", args.baseline_dir,
                  "--" + kind + "-dir", getattr(args, kind + "_dir")]
+        if args.installed_scope_test_bin:
+            paths.extend(["--installed-scope-test-bin", args.installed_scope_test_bin])
         cmd = ["python3", "-B", "scripts/rehearse-v04.py"]
         print("\n{} ({}, {})".format(target, kind, mode_of(target)))
         print("  " + shell_line(cmd + ["--preflight", "--target", target] + paths))
@@ -137,7 +142,10 @@ def plan(args, targets):
                                  + ["--work-dir", args.work_dir]))
         transaction = package_command(target, "VERIFIED_RELEASE", list(pair_names(kind, "0.4.0")),
                                       list(pair_names(kind, "0.3.0")))
-        print("  after staging: " + shell_line(["env", "ISG_PACKAGE_OFFLINE=1"] + transaction))
+        env_prefix = ["env", "ISG_PACKAGE_OFFLINE=1"]
+        if args.installed_scope_test_bin:
+            env_prefix.append("ISG_INSTALLED_SCOPE_TEST_BIN=" + args.installed_scope_test_bin)
+        print("  after staging: " + shell_line(env_prefix + transaction))
     print("\nEach --run checks check-elf.sh and check-package-split.py, compares package payloads,")
     print("runs tests/v04_e2e.py with ISG_BINDIR and an extracted official ISG_V03_CTL, then")
     print("runs ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh with --upgrade-from and --upgrade-from-gui.")
@@ -260,9 +268,18 @@ def run_guest(args, release, old, current):
         env = dict(os.environ, LC_ALL="C", TMPDIR=tmp, TMP=tmp, TEMP=tmp, PYTHONDONTWRITEBYTECODE="1")
         logged([sys.executable, "-B", "tests/v04_e2e.py"],
                dict(env, ISG_BINDIR=str(bindir), ISG_V03_CTL=str(cli)), evidence / "v04-e2e.log")
+        pkg_env = dict(env, ISG_PACKAGE_OFFLINE="1", ISG_PACKAGE_AUDIT_DIR=str(evidence))
+        if args.installed_scope_test_bin:
+            scope_src = Path(args.installed_scope_test_bin)
+            expected_scope = verify_elf(scope_src, "installed scope test binary")
+            scope_copy = trusted / "isgd-scope-test"
+            shutil.copyfile(str(scope_src), str(scope_copy))
+            scope_copy.chmod(0o755)
+            if file_digest(scope_copy) != expected_scope:
+                raise ValueError("staged installed scope test binary digest mismatch")
+            pkg_env["ISG_INSTALLED_SCOPE_TEST_BIN"] = str(scope_copy)
         logged(package_command(target, bindir, candidate, previous),
-               dict(env, ISG_PACKAGE_OFFLINE="1", ISG_PACKAGE_AUDIT_DIR=str(evidence)),
-               evidence / "package-roundtrip.log")
+               pkg_env, evidence / "package-roundtrip.log")
 
 
 def main():
@@ -278,6 +295,8 @@ def main():
     parser.add_argument("--deb-dir", default="/staging/v0.4.0/deb", help="directory with the candidate Noble DEB pair")
     parser.add_argument("--baseline-dir", default="/staging/v0.3.0", help="official v0.3.0 SHA256SUMS and selected packages")
     parser.add_argument("--work-dir", default="/var/tmp", help="existing parent for guest evidence; each run creates a directory")
+    parser.add_argument("--installed-scope-test-bin",
+                        help="optional compiled isgd test binary passed via ISG_INSTALLED_SCOPE_TEST_BIN")
     args = parser.parse_args()
     if args.target and len(args.target) != 1:
         parser.error("select only one --target")
@@ -294,6 +313,10 @@ def main():
     old = verify_baseline(Path(args.baseline_dir), kinds)
     release = Path(args.release_dir)
     verify_release(release)
+    if args.installed_scope_test_bin:
+        scope_path = Path(args.installed_scope_test_bin)
+        print("Scope test ELF   {}  {}".format(
+            verify_elf(scope_path, str(scope_path)), scope_path.name), flush=True)
     current = {kind: candidate_pair(Path(getattr(args, kind + "_dir")), kind) for kind in kinds}
     if args.run:
         kind = kind_of(args.target)

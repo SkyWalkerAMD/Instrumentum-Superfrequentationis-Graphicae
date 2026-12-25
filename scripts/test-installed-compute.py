@@ -1,5 +1,7 @@
 """Inspect a real socket-activated worker on a booted, packaged Linux system."""
 
+import argparse
+import collections
 import errno
 import grp
 import json
@@ -18,11 +20,31 @@ from pathlib import Path
 ENDPOINT = Path("/run/isg-compute/worker.sock")
 WORKER = Path("/usr/libexec/isg/isg-compute-worker")
 CREDENTIALS = struct.Struct("=iII")
+SYSTEMD_BUS = "org.freedesktop.systemd1"
+SYSTEMD_PATH = "/org/freedesktop/systemd1"
+MANAGER_IFACE = "org.freedesktop.systemd1.Manager"
+UNIT_IFACE = "org.freedesktop.systemd1.Unit"
+SERVICE_IFACE = "org.freedesktop.systemd1.Service"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+DIRECT_START_PROBE = "isg-compute@direct-start-probe.service"
+IPC_RUN_DIRS = ("/run/isg", "/run/isg-compute", "/run/isg-sim", "/run/dbus")
+Mount = collections.namedtuple("Mount", "mount_id parent_id mount_root mount_point opts fstype")
 
 
 def check(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--allow-video-group",
+        action="store_true",
+        default=False,
+        help="expect opt-in video supplementary group from a unit drop-in while NSS stays render-only",
+    )
+    return parser.parse_args()
 
 
 def hello(stream):
@@ -48,19 +70,136 @@ def start_ticks(proc):
     return (proc / "stat").read_text().rsplit(") ", 1)[1].split()[19]
 
 
-def service_identity():
+def service_identity(allow_video_group=False):
     account = pwd.getpwnam("isg-compute")
     group = grp.getgrnam("isg-compute").gr_gid
     render = grp.getgrnam("render").gr_gid
-    check(len({0, group, render, grp.getgrnam("isg-admin").gr_gid}) == 4,
+    admin = grp.getgrnam("isg-admin").gr_gid
+    check(len({0, group, render, admin}) == 4,
           "root, render, compute and authorization groups must be distinct")
     check(account.pw_uid > 0 and account.pw_gid == group, "invalid compute service account")
-    return account.pw_uid, group, render
+    nss_groups = set(os.getgrouplist("isg-compute", group))
+    check(nss_groups <= {group, render},
+          "isg-compute has unexpected NSS supplementary groups: {!r}".format(sorted(nss_groups)))
+    video = None
+    if allow_video_group:
+        video = grp.getgrnam("video").gr_gid
+        check(video > 0 and len({0, group, render, admin, video}) == 5,
+              "root, render, video, compute and authorization groups must be distinct")
+    return account.pw_uid, group, render, video
 
 
-def worker_snapshot(credentials, identity):
+def check_host_sockets():
+    observed = {}
+    for path in (Path("/run/isg/isgd.sock"), ENDPOINT):
+        check(stat.S_ISSOCK(path.lstat().st_mode), "missing host socket " + str(path))
+        observed[str(path)] = True
+    dbus_socket = Path("/run/dbus/system_bus_socket")
+    check(stat.S_ISSOCK(dbus_socket.stat().st_mode), "missing host D-Bus socket " + str(dbus_socket))
+    observed[str(dbus_socket)] = True
+    sim_active = subprocess.call(["systemctl", "is-active", "--quiet", "isg-sim.service"], timeout=10) == 0
+    if sim_active:
+        sim_socket = Path("/run/isg-sim/device.sock")
+        check(stat.S_ISSOCK(sim_socket.lstat().st_mode), "missing active simulator socket " + str(sim_socket))
+        observed[str(sim_socket)] = True
+    return observed
+
+
+def is_inaccessible_ro(entry):
+    return "/systemd/inaccessible/" in entry.mount_root and "ro" in entry.opts
+
+
+def is_ipc_run_path(mount_point):
+    for ipc_dir in IPC_RUN_DIRS:
+        if mount_point == ipc_dir or mount_point.startswith(ipc_dir + "/"):
+            return True
+    return False
+
+
+def check_namespace_isolation(proc, host_root=Path("/")):
+    for ns in ("mnt", "net"):
+        worker_ns = os.readlink(str(proc / "ns" / ns))
+        init_ns = os.readlink("/proc/1/ns/" + ns)
+        check(worker_ns != init_ns, "worker shares PID 1 " + ns + " namespace")
+    mounts = []
+    for line in (proc / "mountinfo").read_text().splitlines():
+        left, sep, right = line.partition(" - ")
+        check(sep == " - ", "malformed worker mountinfo line")
+        left_fields = left.split()
+        right_fields = right.split()
+        check(len(left_fields) >= 6 and len(right_fields) >= 1, "incomplete worker mountinfo line")
+        mounts.append(Mount(
+            int(left_fields[0]),
+            int(left_fields[1]),
+            left_fields[3],
+            left_fields[4],
+            left_fields[5].split(","),
+            right_fields[0],
+        ))
+    run_mounts = [m for m in mounts if m.mount_point == "/run"]
+    check(bool(run_mounts), "missing /run mount in worker mountinfo")
+    run_ids = {m.mount_id for m in run_mounts}
+    shadowed = {m.parent_id for m in run_mounts if m.parent_id in run_ids}
+    active_runs = [m for m in run_mounts if m.mount_id not in shadowed]
+    check(len(active_runs) == 1, "ambiguous active /run mount in worker mountinfo")
+    run_mount = active_runs[0]
+    check(run_mount.fstype == "tmpfs" and "ro" in run_mount.opts,
+          "worker /run is not a read-only tmpfs mount: {!r}".format(run_mount))
+    overmounted_run = bool(shadowed)
+    by_id = {m.mount_id: m for m in mounts}
+
+    def under_active_run(entry):
+        seen = set()
+        current = entry.parent_id
+        while current in by_id and current not in seen:
+            if current == run_mount.mount_id:
+                return True
+            seen.add(current)
+            current = by_id[current].parent_id
+        return False
+
+    active_children = [entry for entry in mounts
+                       if entry.mount_id != run_mount.mount_id and under_active_run(entry)]
+    masked_ipc = set()
+    if overmounted_run:
+        for entry in active_children:
+            if entry.mount_point == "/run/udev/data":
+                check("ro" in entry.opts, "worker /run/udev/data mount is not read-only")
+            elif is_inaccessible_ro(entry):
+                if entry.mount_point in IPC_RUN_DIRS:
+                    masked_ipc.add(entry.mount_point)
+            else:
+                raise ValueError("unexpected worker mount under /run: {} ({})".format(
+                    entry.mount_point, entry.mount_root))
+    else:
+        for entry in active_children:
+            if entry.mount_point == "/run/udev/data":
+                check("ro" in entry.opts, "worker /run/udev/data mount is not read-only")
+            if is_ipc_run_path(entry.mount_point):
+                check(is_inaccessible_ro(entry),
+                      "non-inaccessible worker mount at IPC path: {} ({})".format(
+                          entry.mount_point, entry.mount_root))
+                if entry.mount_point in IPC_RUN_DIRS:
+                    masked_ipc.add(entry.mount_point)
+        required_ipc = ["/run/isg", "/run/isg-compute", "/run/dbus"]
+        if (host_root / "run/isg-sim").exists():
+            required_ipc.append("/run/isg-sim")
+        for ipc_dir in required_ipc:
+            check(ipc_dir in masked_ipc,
+                  "worker IPC directory is not masked as inaccessible: " + ipc_dir)
+    return {
+        "mount_isolated": True,
+        "net_isolated": True,
+        "overmounted_run": overmounted_run,
+        "run_fstype": run_mount.fstype,
+        "run_children": sorted(entry.mount_point for entry in active_children),
+        "masked_ipc_dirs": sorted(masked_ipc),
+    }
+
+
+def worker_snapshot(credentials, identity, allow_video_group=False):
     pid, uid, gid = credentials
-    expected_uid, group, render = identity
+    expected_uid, group, render, video = identity
     check(pid > 1 and uid == expected_uid and gid == group, "wrong credentialed worker account")
     proc = Path("/proc") / str(pid)
     birth = start_ticks(proc)
@@ -69,13 +208,18 @@ def worker_snapshot(credentials, identity):
     for key, expected in (("Uid", uid), ("Gid", gid)):
         check(status[key].split() == [str(expected)] * 4, "unexpected effective or saved " + key)
     extra = {int(g) for g in status["Groups"].split()}
-    check(render in extra and not extra - {group, render}, "unexpected worker supplementary groups")
+    if allow_video_group:
+        check({render, video}.issubset(extra) and not extra - {group, render, video},
+              "unexpected worker supplementary groups with --allow-video-group")
+    else:
+        check(render in extra and not extra - {group, render}, "unexpected worker supplementary groups")
     for field in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
         check(int(status[field], 16) == 0, "nonempty " + field)
     check(status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2", "worker sandbox inactive")
     scopes = {part for line in (proc / "cgroup").read_text().splitlines()
               for part in line.split(":", 2)[2].split("/") if re.fullmatch(r"isg-compute@.+\.service", part)}
     check(len(scopes) == 1, "worker has no unique systemd instance")
+    namespaces = check_namespace_isolation(proc)
     context = None
     enforce = Path("/sys/fs/selinux/enforce")
     if enforce.exists() and enforce.read_text().strip() == "1":
@@ -91,21 +235,115 @@ def worker_snapshot(credentials, identity):
         check(stat.S_ISCHR(device.st_mode) and device.st_rdev == (Path("/dev/dri") / node.name).stat().st_rdev,
               "render binding differs from its host device")
         nodes.append(node.name)
-    for hidden in ("dev/nvidiactl", "dev/kfd", "dev/mem", "dev/port", "run/isg/isgd.sock",
-                   "run/isg-compute/worker.sock", "run/isg-sim/device.sock", "run/dbus/system_bus_socket"):
+    for hidden in ("dev/nvidiactl", "dev/kfd", "dev/mem", "dev/port",
+                   "dev/dri/card0", "dev/video0", "dev/fb0",
+                   "run/isg/isgd.sock", "run/isg-compute/worker.sock",
+                   "run/isg-sim/device.sock", "run/dbus/system_bus_socket"):
         try:
             (root / hidden).lstat()
         except FileNotFoundError:
             continue
         raise ValueError("unexpected private namespace entry " + hidden)
     return proc, birth, dict(pid=pid, uid=uid, gid=gid, unit=scopes.pop(),
-                             selinux=context, visible_render_nodes=sorted(nodes))
+                             selinux=context, visible_render_nodes=sorted(nodes),
+                             namespace_isolation=namespaces)
 
 
 def unit_state(unit):
     response = subprocess.check_output(["systemctl", "show", "-p", "MainPID", "-p", "ActiveState", unit],
                                        universal_newlines=True, timeout=10)
     return dict(line.split("=", 1) for line in response.splitlines())
+
+
+def open_systemd():
+    try:
+        import dbus
+    except ImportError as exc:
+        raise ValueError("python3-dbus is required for systemd D-Bus verification: {}".format(exc))
+    try:
+        bus = dbus.SystemBus(private=True)
+        manager = dbus.Interface(bus.get_object(SYSTEMD_BUS, SYSTEMD_PATH), MANAGER_IFACE)
+        return dbus, bus, manager
+    except dbus.DBusException as exc:
+        raise ValueError("cannot connect to systemd on the system bus: {}".format(exc))
+
+
+def unit_exit_properties(dbus, bus, manager, unit_name):
+    try:
+        unit_path = manager.GetUnit(unit_name)
+        props = dbus.Interface(bus.get_object(SYSTEMD_BUS, unit_path), PROPS_IFACE)
+        active = str(props.Get(UNIT_IFACE, "ActiveState"))
+        service = props.GetAll(SERVICE_IFACE)
+    except dbus.DBusException as exc:
+        raise ValueError("systemd D-Bus query failed for {}: {}".format(unit_name, exc))
+    return {
+        "ActiveState": active,
+        "MainPID": int(service["MainPID"]),
+        "ExecMainCode": int(service["ExecMainCode"]),
+        "ExecMainStatus": int(service["ExecMainStatus"]),
+        "Result": str(service["Result"]),
+    }
+
+
+def reset_failed_unit(dbus, manager, unit_name):
+    try:
+        manager.ResetFailedUnit(unit_name)
+    except dbus.DBusException as exc:
+        name = exc.get_dbus_name() or ""
+        if name not in ("org.freedesktop.systemd1.NoSuchUnit", "org.freedesktop.systemd1.UnitNotFailed"):
+            raise ValueError("ResetFailedUnit failed for {}: {}".format(unit_name, exc))
+
+
+def check_direct_start_fails_closed():
+    dbus, bus, manager = open_systemd()
+    ref_held = False
+    try:
+        try:
+            manager.RefUnit(DIRECT_START_PROBE)
+            ref_held = True
+            manager.StartUnit(DIRECT_START_PROBE, "replace")
+        except dbus.DBusException as exc:
+            raise ValueError("direct StartUnit probe call failed: {}".format(exc))
+        deadline = time.monotonic() + 10.0
+        props = None
+        while time.monotonic() < deadline:
+            props = unit_exit_properties(dbus, bus, manager, DIRECT_START_PROBE)
+            if (props["ActiveState"] in ("inactive", "failed")
+                    and props["MainPID"] == 0
+                    and props["ExecMainCode"] != 0):
+                break
+            time.sleep(0.05)
+        else:
+            raise ValueError("direct StartUnit probe did not reach terminal state: {!r}".format(props))
+        check(props["ActiveState"] == "failed",
+              "direct StartUnit probe did not enter failed state: {!r}".format(props))
+        check(props["ExecMainCode"] == 1 and props["ExecMainStatus"] != 0,
+              "direct StartUnit probe did not fail closed with nonzero exit status: {!r}".format(props))
+        check(props["Result"] == "exit-code",
+              "unexpected direct StartUnit probe result: {!r}".format(props))
+        check(unit_state("isg-compute.socket").get("ActiveState") == "active",
+              "isg-compute.socket became inactive during direct StartUnit probe")
+        reset_failed_unit(dbus, manager, DIRECT_START_PROBE)
+        try:
+            manager.UnrefUnit(DIRECT_START_PROBE)
+            ref_held = False
+        except dbus.DBusException as exc:
+            raise ValueError("UnrefUnit failed for {}: {}".format(DIRECT_START_PROBE, exc))
+    finally:
+        if ref_held:
+            try:
+                reset_failed_unit(dbus, manager, DIRECT_START_PROBE)
+            except Exception:
+                pass
+            try:
+                manager.UnrefUnit(DIRECT_START_PROBE)
+            except Exception:
+                pass
+        bus.close()
+    final_probe = unit_state(DIRECT_START_PROBE)
+    check(final_probe.get("MainPID") == "0" and final_probe.get("ActiveState") == "inactive",
+          "direct StartUnit probe remained active or failed after cleanup: {!r}".format(final_probe))
+    return props
 
 
 def check_ordinary_socket_access():
@@ -130,6 +368,7 @@ def check_ordinary_socket_access():
 
 
 def main():
+    args = parse_args()
     check(os.geteuid() == 0, "requires the root package-test account")
     access = {}
     for path, kind, mode in ((ENDPOINT.parent, stat.S_ISDIR, 0o700), (ENDPOINT, stat.S_ISSOCK, 0o600)):
@@ -137,48 +376,84 @@ def main():
         check(kind(observed.st_mode) and stat.S_IMODE(observed.st_mode) == mode and
               observed.st_uid == observed.st_gid == 0, "invalid ownership or mode on " + str(path))
         access[str(path)] = {"mode": format(mode, "04o"), "uid": observed.st_uid, "gid": observed.st_gid}
+    host_sockets = check_host_sockets()
     ordinary = check_ordinary_socket_access()
     controller = unit_state("isgd.service")["MainPID"]
     check(controller.isdigit() and int(controller) > 1, "controller inactive before worker activation")
-    # Finish NSS lookups before the worker starts its pre-job handshake timer.
-    identity = service_identity()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
-        stream.settimeout(20)
-        stream.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        stream.connect(str(ENDPOINT))
-        sender = hello(stream)
-        stream.sendall(b'{"type":"hello"}\n')
-        check(hello(stream) == sender, "worker sender changed during acknowledgment")
-        proc, birth, result = worker_snapshot(sender, identity)
-        running = unit_state(result["unit"])
-        check(running.get("ActiveState") == "active" and running.get("MainPID") == str(sender[0]),
-              "activated unit MainPID differs from the live kernel sender")
-    # Disconnect before Start. This exercises the activation path on no-GPU hosts.
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
+    # Finish NSS lookups and D-Bus setup before the worker starts its pre-job handshake timer.
+    identity = service_identity(args.allow_video_group)
+    dbus, bus, manager = open_systemd()
+    ref_held = False
+    unit_name = None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            stream.settimeout(20)
+            stream.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            stream.connect(str(ENDPOINT))
+            sender = hello(stream)
+            stream.sendall(b'{"type":"hello"}\n')
+            check(hello(stream) == sender, "worker sender changed during acknowledgment")
+            proc, birth, result = worker_snapshot(sender, identity, args.allow_video_group)
+            unit_name = result["unit"]
+            try:
+                manager.RefUnit(unit_name)
+                ref_held = True
+            except dbus.DBusException as exc:
+                raise ValueError("RefUnit failed for {}: {}".format(unit_name, exc))
+            running = unit_exit_properties(dbus, bus, manager, unit_name)
+            check(running["ActiveState"] == "active" and running["MainPID"] == sender[0],
+                  "activated unit MainPID differs from the live kernel sender")
+        # Disconnect before Start. RefUnit keeps exit evidence intact across CollectMode=inactive-or-failed.
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            try:
+                gone = start_ticks(proc) != birth
+            except FileNotFoundError:
+                gone = True
+            if gone:
+                pinned = unit_exit_properties(dbus, bus, manager, unit_name)
+                if pinned["MainPID"] == 0 and pinned["ActiveState"] in ("inactive", "failed"):
+                    break
+            time.sleep(0.05)
+        else:
+            raise ValueError("original worker or activated unit survived disconnect")
+        time.sleep(0.2)
+        pinned = unit_exit_properties(dbus, bus, manager, unit_name)
+        check(pinned["ActiveState"] == "inactive" and pinned["MainPID"] == 0,
+              "RefUnit did not preserve clean inactive state: {!r}".format(pinned))
+        check(pinned["ExecMainCode"] == 1 and pinned["ExecMainStatus"] == 0
+              and pinned["Result"] == "success",
+              "RefUnit did not retain clean exit evidence: {!r}".format(pinned))
         try:
-            gone = start_ticks(proc) != birth
-        except FileNotFoundError:
-            gone = True
-        if gone:
-            scope = unit_state(result["unit"])
-            if scope.get("MainPID") == "0" and scope.get("ActiveState") in ("inactive", "failed"):
-                break
-        time.sleep(0.05)
-    else:
-        raise ValueError("original worker or activated unit survived disconnect")
+            manager.UnrefUnit(unit_name)
+            ref_held = False
+        except dbus.DBusException as exc:
+            raise ValueError("UnrefUnit failed for {}: {}".format(unit_name, exc))
+    finally:
+        if ref_held and unit_name is not None:
+            try:
+                manager.UnrefUnit(unit_name)
+            except Exception:
+                pass
+        bus.close()
+    scope = unit_state(unit_name)
+    check(scope.get("MainPID") == "0" and scope.get("ActiveState") == "inactive",
+          "unit state unexpected after UnrefUnit: {!r}".format(scope))
+    probe = check_direct_start_fails_closed()
     check(unit_state("isgd.service") == {"MainPID": controller, "ActiveState": "active"},
           "controller restarted or exited during worker cleanup")
     loaded = (Path("/proc") / controller / "maps").read_text()
     check(not re.search(r"/libvulkan[^/\s]*\.so", loaded), "controller loaded a Vulkan library")
     result.update(disconnected_worker_exited=True, final_unit_state=scope["ActiveState"],
                   controller_pid=int(controller), active_main_pid=int(running["MainPID"]),
-                  private_endpoint_files=access, ordinary_peer=ordinary)
+                  private_endpoint_files=access, host_sockets=host_sockets,
+                  ordinary_peer=ordinary, allow_video_group=args.allow_video_group,
+                  ref_unit_exit=pinned, direct_start_probe=probe)
     print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, KeyError, struct.error, subprocess.CalledProcessError) as exc:
+    except (ValueError, OSError, KeyError, struct.error, subprocess.SubprocessError) as exc:
         sys.exit("Installed compute worker: {}".format(exc))

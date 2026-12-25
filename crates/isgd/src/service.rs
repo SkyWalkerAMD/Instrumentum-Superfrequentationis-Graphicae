@@ -150,6 +150,27 @@ impl Service {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_backend(
+        opts: Options,
+        store: ConfigStore,
+        backend: Box<dyn GpuBackend>,
+        boot_override: Option<String>,
+    ) -> IsgResult<Self> {
+        let mut service = Self::new(opts, store)?;
+        if let Some(boot) = boot_override {
+            service.boot = boot;
+        } else if service.opts.sim {
+            service.boot = backend.virtual_boot_id().ok_or_else(|| {
+                IsgError::new(ErrorKind::Unavailable, "virtual boot identity unavailable")
+            })?;
+        }
+        service.backend = Some(backend);
+        service.backend_error = None;
+        service.enumerate()?;
+        Ok(service)
+    }
+
     pub(crate) fn claim_hardware_controller(&mut self) -> IsgResult<()> {
         let running = self
             .opts

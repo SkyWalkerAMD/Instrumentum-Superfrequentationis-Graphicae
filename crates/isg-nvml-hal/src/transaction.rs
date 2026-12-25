@@ -176,36 +176,30 @@ pub fn prepare_settings(caps: &DeviceCaps, settings: &[Setting]) -> IsgResult<Ve
 }
 
 pub fn matches_readback(caps: &DeviceCaps, requested: &Setting, actual: &Setting) -> bool {
-    if requested.field() != actual.field() {
-        return false;
-    }
-    let (difference, quantum) = match (requested, actual) {
-        (Setting::PowerLimit { mw }, Setting::PowerLimit { mw: got }) => {
-            let Some(p) = &caps.power else { return false };
-            if !(p.min_mw..=p.max_mw).contains(got) {
-                return false;
-            }
-            (mw.abs_diff(*got), p.step_mw)
-        }
-        (
-            Setting::ClockOffset {
-                domain,
-                pstate,
-                mhz,
-            },
-            Setting::ClockOffset { mhz: got, .. },
-        ) => {
-            let Ok(o) = offset(caps, *domain, *pstate) else {
-                return false;
-            };
-            if !(o.min_mhz..=o.max_mhz).contains(got) {
-                return false;
-            }
-            (mhz.abs_diff(*got), o.step_mhz)
-        }
-        _ => return requested == actual,
-    };
-    u64::from(difference) * 2 <= u64::from(quantum.unwrap_or(0))
+    caps.matches_readback(requested, actual)
+}
+
+/// Returns true iff an immediate post-setter readback (`actual`) is an in-range
+/// hardware state change on a quantizable scalar control that can plausibly result
+/// from an acknowledged (`accepted == Some(true)`) forward write.
+/// Explicitly excludes `Setting::Fan` (governed by `FanOwner` exact-duty state machine)
+/// and `Setting::LockedClocks` (handled by `optional` / exact readback policy).
+pub fn plausible_quantized_change(
+    caps: &DeviceCaps,
+    before: &Setting,
+    requested: &Setting,
+    actual: &Setting,
+) -> bool {
+    actual.field() == requested.field()
+        && actual.field() == before.field()
+        && matches!(
+            actual,
+            Setting::PowerLimit { .. }
+                | Setting::ClockOffset { .. }
+                | Setting::TemperatureLimit { .. }
+        )
+        && actual != before
+        && validate_setting(caps, actual).is_ok()
 }
 
 fn prepare(
@@ -606,4 +600,152 @@ pub fn apply_transaction(gpu: &mut dyn GpuBackend, params: &ApplyParams) -> IsgR
         );
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_caps() -> DeviceCaps {
+        DeviceCaps {
+            identity: DeviceIdentity {
+                bdf: "0000:21:00.0".parse().unwrap(),
+                uuid: "GPU-tx-test".into(),
+                name: "Test GPU".into(),
+                generation: 1,
+            },
+            driver: "570.86.16".into(),
+            offsets: vec![OffsetCaps {
+                domain: ClockDomain::Graphics,
+                pstate: 0,
+                api: OffsetApi::ClockOffsets,
+                min_mhz: -200,
+                max_mhz: 200,
+                current_mhz: 0,
+                step_mhz: None,
+                write_support: WriteSupport::Untested,
+            }],
+            power: Some(PowerCaps {
+                min_mw: 100_000,
+                max_mw: 300_000,
+                default_mw: 240_000,
+                step_mw: None,
+            }),
+            locked_clocks: Some(ClockRange {
+                min_mhz: 900,
+                max_mhz: 2400,
+            }),
+            fans: vec![FanCaps {
+                index: 0,
+                min_percent: 20,
+                max_percent: 100,
+                manual: true,
+                restore_auto: true,
+            }],
+            temperature_limit_c: Some([65, 90]),
+            locked_clock_step_mhz: None,
+            locked_clock_readback: false,
+            capabilities: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn plausible_quantized_change_guards_scalars_and_excludes_fan_and_locked_clocks() {
+        let caps = sample_caps();
+        let p_before = Setting::PowerLimit { mw: 240_000 };
+        let p_req = Setting::PowerLimit { mw: 239_500 };
+        let p_quant = Setting::PowerLimit { mw: 239_000 };
+        let p_oob = Setting::PowerLimit { mw: 50_000 };
+        assert!(plausible_quantized_change(
+            &caps, &p_before, &p_req, &p_quant
+        ));
+        assert!(!plausible_quantized_change(
+            &caps, &p_before, &p_req, &p_before
+        ));
+        assert!(!plausible_quantized_change(
+            &caps, &p_before, &p_req, &p_oob
+        ));
+
+        let c_before = Setting::ClockOffset {
+            domain: ClockDomain::Graphics,
+            pstate: 0,
+            mhz: 0,
+        };
+        let c_req = Setting::ClockOffset {
+            domain: ClockDomain::Graphics,
+            pstate: 0,
+            mhz: -1,
+        };
+        let c_quant = Setting::ClockOffset {
+            domain: ClockDomain::Graphics,
+            pstate: 0,
+            mhz: -15,
+        };
+        let c_oob = Setting::ClockOffset {
+            domain: ClockDomain::Graphics,
+            pstate: 0,
+            mhz: -999,
+        };
+        assert!(plausible_quantized_change(
+            &caps, &c_before, &c_req, &c_quant
+        ));
+        assert!(!plausible_quantized_change(
+            &caps, &c_before, &c_req, &c_oob
+        ));
+        assert!(!plausible_quantized_change(
+            &caps, &p_before, &c_req, &c_quant
+        ));
+        assert!(!plausible_quantized_change(
+            &caps, &c_before, &p_req, &c_quant
+        ));
+
+        let t_before = Setting::TemperatureLimit { c: 83 };
+        let t_req = Setting::TemperatureLimit { c: 81 };
+        let t_quant = Setting::TemperatureLimit { c: 80 };
+        assert!(plausible_quantized_change(
+            &caps, &t_before, &t_req, &t_quant
+        ));
+
+        let fan_before = Setting::Fan {
+            index: 0,
+            percent: None,
+        };
+        let fan_req = Setting::Fan {
+            index: 0,
+            percent: Some(60),
+        };
+        let fan_actual = Setting::Fan {
+            index: 0,
+            percent: Some(58),
+        };
+        assert!(!plausible_quantized_change(
+            &caps,
+            &fan_before,
+            &fan_req,
+            &fan_actual
+        ));
+
+        let lock_before = Setting::LockedClocks { range: None };
+        let lock_req = Setting::LockedClocks {
+            range: Some(ClockRange {
+                min_mhz: 900,
+                max_mhz: 1800,
+            }),
+        };
+        let lock_actual = Setting::LockedClocks {
+            range: Some(ClockRange {
+                min_mhz: 900,
+                max_mhz: 1785,
+            }),
+        };
+        assert!(!plausible_quantized_change(
+            &caps,
+            &lock_before,
+            &lock_req,
+            &lock_actual
+        ));
+
+        assert!(!matches_readback(&caps, &p_req, &p_quant));
+        assert!(matches_readback(&caps, &p_quant, &p_quant));
+    }
 }

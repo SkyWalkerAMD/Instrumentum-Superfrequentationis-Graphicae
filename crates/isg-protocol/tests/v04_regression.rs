@@ -1,9 +1,15 @@
 use isg_protocol::v04::{
-    GpuObservations, GpuQuery, StressStatus, TerminationReason, V04Command, MAX_EXPECTED_WORK,
-    MAX_STRESS_TIMEOUT_MS,
+    BandwidthSample, BandwidthTimeBasis, GpuObservations, GpuQuery, StressStatus,
+    TerminationReason, V04Command, MAX_EXPECTED_WORK, MAX_STRESS_TIMEOUT_MS,
 };
-use isg_protocol::{RecordingEvent, RecordingLine, Request, V03Command};
+use isg_protocol::{
+    AcceptanceMode, AcceptanceProfile, AcceptanceReport, AcceptanceStep, ClockDomain, ClockRange,
+    DeviceCaps, DeviceIdentity, ErrorKind, FanCaps, OffsetApi, OffsetCaps, PowerCaps,
+    RecordingEvent, RecordingLine, Request, SampleStatus, Setting, StepOutcome, TimeBasis,
+    V03Command, WriteSupport,
+};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 fn fixtures() -> &'static Value {
@@ -367,4 +373,347 @@ fn legacy_record_read_and_v1_frame_reencode_in_the_original_schema() {
         serde_json::to_value(line).unwrap(),
         serde_json::from_str::<Value>(recorded).unwrap()
     );
+}
+
+#[test]
+fn status_rejects_invalid_measurement_even_when_both_rate_fields_are_null() {
+    for (case, wrong_basis) in [
+        ("vram_completed", "host_round_trip"),
+        ("interconnect_completed", "device_timestamp"),
+    ] {
+        // Invalid measurement with elapsed_ns = 0 must fail even when both rate fields are null.
+        let mut zero_elapsed = result(case).clone();
+        zero_elapsed["measurement"]["elapsed_ns"] = json!(0);
+        zero_elapsed["vram_gib_s"] = Value::Null;
+        zero_elapsed["interconnect_gb_s"] = Value::Null;
+        assert!(
+            serde_json::from_value::<StressStatus>(zero_elapsed).is_err(),
+            "{case} elapsed_ns=0 with null rates"
+        );
+
+        // Mismatched time_basis must fail even when both rate fields are null.
+        let mut bad_basis = result(case).clone();
+        bad_basis["measurement"]["time_basis"] = json!(wrong_basis);
+        bad_basis["vram_gib_s"] = Value::Null;
+        bad_basis["interconnect_gb_s"] = Value::Null;
+        assert!(
+            serde_json::from_value::<StressStatus>(bad_basis).is_err(),
+            "{case} mismatched time_basis with null rates"
+        );
+
+        // Valid measurement with both rate fields null must also fail.
+        let mut omitted_rates = result(case).clone();
+        omitted_rates["vram_gib_s"] = Value::Null;
+        omitted_rates["interconnect_gb_s"] = Value::Null;
+        assert!(
+            serde_json::from_value::<StressStatus>(omitted_rates).is_err(),
+            "{case} valid measurement with null rates"
+        );
+
+        // Zero compared work with zero-byte measurement must fail both with null and 0.0 rates.
+        let mut zero_work_wire = result(case).clone();
+        zero_work_wire["completed_work"] = json!(0);
+        zero_work_wire["termination_reason"] = Value::Null;
+        zero_work_wire["passed"] = json!(false);
+        zero_work_wire["measurement"]["bytes"] = json!(0);
+        zero_work_wire["vram_gib_s"] = Value::Null;
+        zero_work_wire["interconnect_gb_s"] = Value::Null;
+        assert!(
+            serde_json::from_value::<StressStatus>(zero_work_wire.clone()).is_err(),
+            "{case} zero work with null rates"
+        );
+        let rate_key = if case == "vram_completed" {
+            "vram_gib_s"
+        } else {
+            "interconnect_gb_s"
+        };
+        zero_work_wire[rate_key] = json!(0.0);
+        assert!(
+            serde_json::from_value::<StressStatus>(zero_work_wire).is_err(),
+            "{case} zero work with 0.0 rate"
+        );
+
+        // Direct StressStatus::validate checks to confirm validate() itself enforces Gap D2.
+        let base: StressStatus = serde_json::from_value(result(case).clone()).unwrap();
+        let mut zero_work = base.clone();
+        zero_work.completed_work = 0;
+        zero_work.termination_reason = None;
+        zero_work.vram_gib_s = None;
+        zero_work.interconnect_gb_s = None;
+        zero_work.measurement = Some(BandwidthSample {
+            bytes: 0,
+            elapsed_ns: 1_000_000,
+            time_basis: base.measurement.unwrap().time_basis,
+        });
+        let err = zero_work.validate().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("compared work"),
+            "unexpected error for {case}: {}",
+            err.message
+        );
+
+        let mut bad_direct = base.clone();
+        bad_direct.vram_gib_s = None;
+        bad_direct.interconnect_gb_s = None;
+        bad_direct.measurement = Some(BandwidthSample {
+            bytes: base.measurement.unwrap().bytes,
+            elapsed_ns: 0,
+            time_basis: base.measurement.unwrap().time_basis,
+        });
+        assert_eq!(bad_direct.validate().unwrap_err().kind, ErrorKind::Invalid);
+
+        let mut wrong_basis_direct = base.clone();
+        wrong_basis_direct.vram_gib_s = None;
+        wrong_basis_direct.interconnect_gb_s = None;
+        wrong_basis_direct.measurement = Some(BandwidthSample {
+            bytes: base.measurement.unwrap().bytes,
+            elapsed_ns: 1_000_000,
+            time_basis: match base.measurement.unwrap().time_basis {
+                BandwidthTimeBasis::DeviceTimestamp => BandwidthTimeBasis::HostRoundTrip,
+                BandwidthTimeBasis::HostRoundTrip => BandwidthTimeBasis::DeviceTimestamp,
+            },
+        });
+        assert_eq!(
+            wrong_basis_direct.validate().unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        // Positive control: termination_reason == None with valid measurement and matching rate
+        // must remain accepted (in-flight cleanup window after final frame).
+        let mut pending_cleanup = result(case).clone();
+        pending_cleanup["termination_reason"] = Value::Null;
+        pending_cleanup["passed"] = json!(false);
+        let decoded: StressStatus = serde_json::from_value(pending_cleanup.clone()).unwrap();
+        decoded.validate().unwrap();
+        assert!(!decoded.passed());
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), pending_cleanup);
+    }
+}
+
+#[test]
+fn observation_validate_preserves_last_reported_value_on_non_ok_status() {
+    let mut observations: GpuObservations =
+        serde_json::from_value(result("observe_physical").clone()).unwrap();
+    let reading = &mut observations.devices[0].readings[0];
+    reading.status = SampleStatus::Timeout;
+    reading.value = Some(0.0);
+    reading.collected_at_mono_ns = Some(4_000_000);
+    reading.time_basis = TimeBasis::SourceSample;
+    observations.devices[0].validate().unwrap();
+    observations.validate().unwrap();
+
+    let encoded = serde_json::to_value(&observations).unwrap();
+    let decoded: GpuObservations = serde_json::from_value(encoded).unwrap();
+    decoded.validate().unwrap();
+    assert_eq!(decoded.devices[0].readings[0].status, SampleStatus::Timeout);
+    assert_eq!(decoded.devices[0].readings[0].value, Some(0.0));
+    assert_eq!(
+        decoded.devices[0].readings[0].time_basis,
+        TimeBasis::SourceSample
+    );
+
+    // Non-finite retained values must still be rejected.
+    let mut non_finite = observations.clone();
+    non_finite.devices[0].readings[0].value = Some(f64::NAN);
+    assert!(non_finite.validate().is_err());
+
+    // SampleStatus::Ok still requires a timed finite value.
+    let mut missing_ok_value = observations;
+    missing_ok_value.devices[0].readings[0].status = SampleStatus::Ok;
+    missing_ok_value.devices[0].readings[0].value = None;
+    assert!(missing_ok_value.validate().is_err());
+}
+
+#[test]
+fn device_caps_matches_readback_strict_when_step_none_and_half_quantum_when_some() {
+    let make_caps = |power_step: Option<u32>, offset_step: Option<u32>| DeviceCaps {
+        identity: DeviceIdentity {
+            bdf: "0000:21:00.0".parse().unwrap(),
+            uuid: "GPU-fixture-21".into(),
+            name: "Fixture GPU".into(),
+            generation: 1,
+        },
+        driver: "570.00".into(),
+        offsets: vec![
+            OffsetCaps {
+                domain: ClockDomain::Graphics,
+                pstate: 0,
+                api: OffsetApi::ClockOffsets,
+                min_mhz: -200,
+                max_mhz: 200,
+                current_mhz: 0,
+                step_mhz: offset_step,
+                write_support: WriteSupport::Untested,
+            },
+            OffsetCaps {
+                domain: ClockDomain::Memory,
+                pstate: u32::MAX,
+                api: OffsetApi::LegacyVfOffset,
+                min_mhz: -400,
+                max_mhz: 400,
+                current_mhz: 0,
+                step_mhz: offset_step,
+                write_support: WriteSupport::Untested,
+            },
+        ],
+        power: Some(PowerCaps {
+            min_mw: 100_000,
+            max_mw: 300_000,
+            default_mw: 240_000,
+            step_mw: power_step,
+        }),
+        locked_clocks: Some(ClockRange {
+            min_mhz: 300,
+            max_mhz: 2100,
+        }),
+        fans: vec![FanCaps {
+            index: 0,
+            min_percent: 30,
+            max_percent: 100,
+            manual: true,
+            restore_auto: true,
+        }],
+        temperature_limit_c: Some([65, 90]),
+        locked_clock_step_mhz: Some(15),
+        locked_clock_readback: true,
+        capabilities: BTreeMap::new(),
+    };
+
+    let strict = make_caps(None, None);
+    let power_req = Setting::PowerLimit { mw: 239_000 };
+    assert!(strict.matches_readback(&power_req, &power_req));
+    assert!(!strict.matches_readback(&power_req, &Setting::PowerLimit { mw: 238_999 }));
+    let clock_req = Setting::ClockOffset {
+        domain: ClockDomain::Graphics,
+        pstate: 0,
+        mhz: -15,
+    };
+    assert!(strict.matches_readback(&clock_req, &clock_req));
+    assert!(!strict.matches_readback(
+        &clock_req,
+        &Setting::ClockOffset {
+            domain: ClockDomain::Graphics,
+            pstate: 0,
+            mhz: -16,
+        },
+    ));
+
+    let quantized = make_caps(Some(5_000), Some(15));
+    assert!(quantized.matches_readback(&power_req, &Setting::PowerLimit { mw: 236_500 }));
+    assert!(quantized.matches_readback(&power_req, &Setting::PowerLimit { mw: 241_500 }));
+    assert!(!quantized.matches_readback(&power_req, &Setting::PowerLimit { mw: 236_499 }));
+    assert!(!quantized.matches_readback(&power_req, &Setting::PowerLimit { mw: 241_501 }));
+    assert!(!quantized.matches_readback(
+        &Setting::PowerLimit { mw: 300_000 },
+        &Setting::PowerLimit { mw: 301_000 },
+    ));
+
+    assert!(quantized.matches_readback(
+        &clock_req,
+        &Setting::ClockOffset {
+            domain: ClockDomain::Graphics,
+            pstate: 0,
+            mhz: -22,
+        },
+    ));
+    assert!(!quantized.matches_readback(
+        &clock_req,
+        &Setting::ClockOffset {
+            domain: ClockDomain::Graphics,
+            pstate: 0,
+            mhz: -23,
+        },
+    ));
+
+    let legacy_req = Setting::ClockOffset {
+        domain: ClockDomain::Memory,
+        pstate: u32::MAX,
+        mhz: 15,
+    };
+    assert!(quantized.matches_readback(
+        &legacy_req,
+        &Setting::ClockOffset {
+            domain: ClockDomain::Memory,
+            pstate: u32::MAX,
+            mhz: 8,
+        },
+    ));
+    assert!(!quantized.matches_readback(
+        &legacy_req,
+        &Setting::ClockOffset {
+            domain: ClockDomain::Memory,
+            pstate: u32::MAX,
+            mhz: 7,
+        },
+    ));
+
+    assert!(quantized.matches_readback(
+        &Setting::TemperatureLimit { c: 80 },
+        &Setting::TemperatureLimit { c: 80 },
+    ));
+    assert!(!quantized.matches_readback(
+        &Setting::TemperatureLimit { c: 80 },
+        &Setting::TemperatureLimit { c: 81 },
+    ));
+    assert!(!quantized.matches_readback(&power_req, &clock_req));
+}
+
+#[test]
+fn acceptance_report_omits_profile_when_none_and_round_trips_v04_profiles() {
+    let steps = vec![AcceptanceStep {
+        step: "connection".into(),
+        outcome: StepOutcome::Passed,
+        reason: "mode_verified".into(),
+    }];
+
+    let legacy = AcceptanceReport {
+        version: 1,
+        mode: AcceptanceMode::Sim,
+        profile: None,
+        reversible_trial_secs: 15,
+        passed: true,
+        steps: steps.clone(),
+    };
+    let legacy_wire = serde_json::to_value(&legacy).unwrap();
+    let legacy_obj = legacy_wire.as_object().unwrap();
+    assert!(!legacy_obj.contains_key("profile"));
+    assert_eq!(
+        legacy_wire,
+        json!({
+            "version": 1,
+            "mode": "sim",
+            "reversible_trial_secs": 15,
+            "passed": true,
+            "steps": [
+                {"step": "connection", "outcome": "passed", "reason": "mode_verified"}
+            ]
+        })
+    );
+    let legacy_decoded: AcceptanceReport = serde_json::from_value(legacy_wire).unwrap();
+    assert_eq!(legacy_decoded, legacy);
+    assert_eq!(legacy_decoded.profile, None);
+
+    for (profile, wire_name) in [
+        (AcceptanceProfile::AmdV04, "amd_v04"),
+        (AcceptanceProfile::V04Readonly, "v04_readonly"),
+    ] {
+        let report = AcceptanceReport {
+            version: 1,
+            mode: AcceptanceMode::Hardware,
+            profile: Some(profile),
+            reversible_trial_secs: 0,
+            passed: true,
+            steps: steps.clone(),
+        };
+        let encoded = serde_json::to_value(&report).unwrap();
+        assert_eq!(encoded["profile"], json!(wire_name));
+        let decoded: AcceptanceReport = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, report);
+        assert_eq!(decoded.profile, Some(profile));
+    }
+
+    let mut invalid_profile = serde_json::to_value(&legacy).unwrap();
+    invalid_profile["profile"] = json!("unknown_profile");
+    assert!(serde_json::from_value::<AcceptanceReport>(invalid_profile).is_err());
 }

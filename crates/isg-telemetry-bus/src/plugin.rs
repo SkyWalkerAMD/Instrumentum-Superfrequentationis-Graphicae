@@ -55,6 +55,20 @@ pub struct AllowedSource {
     pub max_value: f64,
 }
 
+/// Native host and simulator provider names that plugins may never claim.
+pub const RESERVED_NATIVE_PROVIDERS: [&str; 10] = [
+    "nvml",
+    "hid-psu",
+    "sim.nvml",
+    "sim.hid-psu",
+    "sim.tachometer",
+    "sim.scanner",
+    "sim.pcie",
+    "amdgpu-sysfs",
+    "sim-amdgpu",
+    "drm-sysfs",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginBinding {
@@ -69,10 +83,10 @@ impl PluginBinding {
         if !identifier(&self.provider) || !unique_roles(&self.roles) || self.uid == 0 {
             return Err(IsgError::invalid("invalid plugin identity, UID or roles"));
         }
-        if matches!(
-            self.provider.as_str(),
-            "nvml" | "hid-psu" | "sim.nvml" | "sim.hid-psu" | "sim.tachometer"
-        ) {
+        if RESERVED_NATIVE_PROVIDERS
+            .iter()
+            .any(|reserved| self.provider.eq_ignore_ascii_case(reserved))
+        {
             return Err(IsgError::new(
                 ErrorKind::Permission,
                 "provider name belongs to a host adapter",
@@ -690,6 +704,81 @@ async fn collect(
                 if changed.is_ok() { pending_display = true; } else { display_enabled = false; }
             }
             _ = sleep_until(next) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding_for(provider: &str) -> PluginBinding {
+        PluginBinding {
+            provider: provider.to_owned(),
+            uid: 1001,
+            roles: vec![PluginRole::Telemetry],
+            sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reserved_native_providers_are_rejected_case_insensitively() {
+        let expected = [
+            "nvml",
+            "hid-psu",
+            "sim.nvml",
+            "sim.hid-psu",
+            "sim.tachometer",
+            "sim.scanner",
+            "sim.pcie",
+            "amdgpu-sysfs",
+            "sim-amdgpu",
+            "drm-sysfs",
+        ];
+        assert_eq!(RESERVED_NATIVE_PROVIDERS, expected);
+        for provider in expected {
+            match binding_for(provider).validate() {
+                Err(err) => assert_eq!(err.kind, ErrorKind::Permission, "{provider}"),
+                Ok(()) => panic!("reserved provider {provider} was accepted"),
+            }
+            let upper = provider.to_ascii_uppercase();
+            match binding_for(&upper).validate() {
+                Err(err) => assert_eq!(err.kind, ErrorKind::Permission, "{upper}"),
+                Ok(()) => panic!("uppercase reserved provider {upper} was accepted"),
+            }
+        }
+        for mixed in [
+            "Nvml",
+            "Hid-Psu",
+            "Sim.Nvml",
+            "Sim.Hid-Psu",
+            "Sim.Tachometer",
+            "Sim.Scanner",
+            "Sim.Pcie",
+            "AmdGpu-Sysfs",
+            "Sim-AmdGpu",
+            "Drm-Sysfs",
+        ] {
+            match binding_for(mixed).validate() {
+                Err(err) => assert_eq!(err.kind, ErrorKind::Permission, "{mixed}"),
+                Ok(()) => panic!("mixed-case reserved provider {mixed} was accepted"),
+            }
+        }
+    }
+
+    #[test]
+    fn custom_plugin_providers_are_accepted() {
+        for provider in [
+            "lab-psu",
+            "passive.psu",
+            "bench.meter",
+            "custom_nvml",
+            "nvml-ext",
+            "sim.custom",
+        ] {
+            binding_for(provider).validate().unwrap_or_else(|err| {
+                panic!("custom provider {provider} unexpectedly rejected: {err}")
+            });
         }
     }
 }

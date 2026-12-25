@@ -1,4 +1,4 @@
-module isg 1.2;
+module isg 1.3;
 
 require {
     attribute domain, file_type, exec_type, entry_type, userdomain, device_node;
@@ -18,7 +18,7 @@ require {
     class filesystem getattr;
     class service { start stop status };
     class system status;
-    class dir { add_name create getattr lock open read remove_name rmdir search setattr write };
+    class dir { add_name create getattr lock mounton open read remove_name rmdir search setattr write };
     class file { append create entrypoint execute execute_no_trans getattr lock map open read rename setattr unlink write };
     class lnk_file { getattr read };
     class chr_file { getattr ioctl map open read write };
@@ -95,7 +95,7 @@ type_transition init_t var_lib_t:dir isg_sim_state_t "isg-sim";
 type_transition init_t var_run_t:dir isgd_runtime_t "isg";
 type_transition init_t var_run_t:dir isg_sim_runtime_t "isg-sim";
 allow init_t isg_service_state:dir { create getattr open read search setattr };
-allow init_t isg_service_runtime:dir { add_name create getattr open read remove_name rmdir search setattr write };
+allow init_t isg_service_runtime:dir { add_name create getattr mounton open read remove_name rmdir search setattr write };
 allow init_t { isg_service_runtime isgd_socket_t isg_plugin_socket_t }:sock_file { getattr unlink };
 allow init_t isgd_lock_t:file { getattr unlink };
 # PID 1 uses mknodat(S_IFREG) before binding this socket into a private /run.
@@ -237,10 +237,11 @@ allow init_t isg_compute_t:unix_stream_socket { accept bind create getattr getop
 allow isgd_t isg_compute_t:unix_stream_socket connectto;
 allow isg_compute_t { self init_t }:unix_stream_socket { getattr getopt ioctl read setopt shutdown write };
 
-# The system bus checks status/stop using the vendor template's file label.
-# isgd authenticates SCM_CREDENTIALS, MainPID, instance name and pinned cgroup
-# before using the unit reference or signalling the retained pidfd.
-allow isgd_t isg_compute_unit_t:service { status stop };
+# PID 1 checks service:start for Manager.RefUnit (required to retain ExecMainCode/
+# ExecMainStatus/Result across CollectMode=inactive-or-failed on fast worker exit)
+# and service:stop for UnrefUnit/StopUnit. Direct StartUnit without socket fd 3
+# fails closed in isg-compute-worker's LISTEN_FDS=1 / SO_PEERCRED check.
+allow isgd_t isg_compute_unit_t:service { start status stop };
 allow isgd_t isg_compute_t:dir search;
 allow isgd_t isg_compute_t:file { getattr open read };
 allow isgd_t cgroup_t:dir { getattr open read search };
@@ -269,7 +270,7 @@ allow isg_compute_domain self:process { fork getattr getsched sigchld };
 allow isg_compute_t { root_t var_run_t tmpfs_t }:dir { getattr search };
 allow isg_compute_t { device_t etc_t usr_t lib_t sysfs_t udev_var_run_t }:dir { getattr open read search };
 allow isg_compute_t { etc_t usr_t sysfs_t udev_var_run_t }:file { getattr open read };
-allow isg_compute_t { usr_t sysfs_t udev_var_run_t }:lnk_file { getattr read };
+allow isg_compute_t { etc_t usr_t sysfs_t udev_var_run_t }:lnk_file { getattr read };
 # EL labels primary and render DRM nodes dri_device_t. The vendor template's
 # PrivateDevices, renderD128..191 bind mounts and matching literal DeviceAllow
 # entries restrict the actual nodes; the renderer uses the DRM ioctl family.

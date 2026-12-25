@@ -50,7 +50,8 @@ def decisions():
         (BROKER, MANAGER, "system", "status", ""),
         (BROKER, MANAGER, "dbus", "send_msg", ""),
         (MANAGER, BROKER, "dbus", "send_msg", ""),
-        (BROKER, UNIT, "service", "status stop", "start reload enable disable"),
+        (BROKER, UNIT, "service", "start status stop", "reload enable disable"),
+        (BROKER, UNIT, "file", "", "open read write"),
         (BROKER, "systemd_unit_file_t", "service", "", "start stop status"),
         (BROKER, "isgd_unit_t", "service", "status", "start stop"),
         (BROKER, "isg_plugin_unit_t", "service", "start stop status", ""),
@@ -72,6 +73,8 @@ def decisions():
         (SIMULATOR, BROKER, "process", "sigchld", "ptrace signal sigkill"),
         (SIMULATOR, BROKER, "fd", "use", ""),
         (SIMULATOR, BROKER, "fifo_file", "getattr read write", "create"),
+        (HARDWARE, "etc_t", "lnk_file", "getattr read", ""),
+        (HARDWARE, "etc_t", "file", "getattr open read", "append create setattr unlink write"),
         (HARDWARE, "sysfs_t", "lnk_file", "getattr read", ""),
         (HARDWARE, "sysfs_t", "file", "getattr open read", "append setattr write"),
         (HARDWARE, "udev_var_run_t", "file", "getattr open read", "append setattr write"),
@@ -85,7 +88,7 @@ def decisions():
         yield worker, "ld_so_t", "file", "execute getattr map open read", "write"
         yield worker, "lib_t", "file", "execute getattr map open read", "write"
         yield worker, "ld_so_cache_t", "file", "getattr map open read", "write"
-        yield worker, worker, "process", "fork", "setexec dyntransition"
+        yield worker, worker, "process", "fork", "execmem setexec dyntransition"
         yield worker, worker, "capability", "", "dac_override kill net_admin sys_admin sys_module sys_ptrace sys_rawio"
         yield worker, BROKER, "unix_stream_socket", "", "connectto"
         yield worker, MANAGER, "dbus", "", "send_msg"
@@ -102,6 +105,9 @@ def decisions():
             yield worker, endpoint, "sock_file", "", "create unlink write"
     for subject in ("user_t", "isg_plugin_t", "isg_sim_t"):
         yield subject, SOCKET, "sock_file", "", "create unlink write"
+    for target in ("var_run_t", "isgd_runtime_t", PARENT, "isg_sim_runtime_t",
+                   "system_dbusd_var_run_t", "udev_var_run_t", "tmpfs_t"):
+        yield MANAGER, target, "dir", "mounton", ""
 
 
 def check_live(rules):

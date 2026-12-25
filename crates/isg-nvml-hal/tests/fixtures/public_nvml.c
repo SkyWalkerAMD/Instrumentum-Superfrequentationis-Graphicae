@@ -21,10 +21,126 @@ typedef struct { unsigned id, scope; int64_t us, latency; unsigned type, status;
 typedef struct { device source; uint64_t kind, code; unsigned gi, ci; } event;
 #define VERSION(t,n) (((unsigned)sizeof(t)) | ((n)<<24))
 #define VALID(d) ((d)==&token)
-static int token, queue, delivered, global_offset[3], scoped[3][3];
+static int token, queue, delivered;
+#if BRANCH != 620
+static int global_offset[3], ext_global_armed[3], ext_global_reads[3];
+#endif
+#if BRANCH >= 570
+static int scoped[3][3], ext_scoped_armed[3][3], ext_scoped_reads[3][3];
+#endif
 static unsigned configured = 240000, mode[2], target[2] = {32,36};
+static int ext_power_armed, ext_power_reads;
 static int64_t timestamp;
 static const char *uuid(void) { return getenv("ISG_FIXTURE_REPLACED") ? "GPU-fixture-new" : "GPU-fixture-A"; }
+static int env_long(const char *name, long *out) {
+    const char *s = getenv(name);
+    if (!s || !*s) return 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0') return 0;
+    *out = v;
+    return 1;
+}
+static int is_floor_mode(void) {
+    const char *m = getenv("ISG_FIXTURE_QUANTIZE_MODE");
+    return m != NULL && strcmp(m, "floor") == 0;
+}
+static int external_after_reads(void) {
+    long n = 1;
+    if (env_long("ISG_FIXTURE_EXTERNAL_AFTER_READS", &n) && n >= 0) return (int)n;
+    return 1;
+}
+static unsigned quantize_power(unsigned v) {
+    const unsigned lo = 100000U;
+    const unsigned hi = 300000U;
+    long step_l = 0;
+    if (!env_long("ISG_FIXTURE_POWER_STEP_MW", &step_l) || step_l <= 0) return v;
+    uint64_t step = (uint64_t)step_l;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    uint64_t off = (uint64_t)(v - lo);
+    uint64_t rounded = is_floor_mode()
+        ? (off / step) * step
+        : ((off + step / 2U) / step) * step;
+    uint64_t span = (uint64_t)(hi - lo);
+    if (rounded > span) rounded = span;
+    return lo + (unsigned)rounded;
+}
+static void arm_power_external(void) {
+    long ext = 0;
+    if (env_long("ISG_FIXTURE_EXTERNAL_POWER_MW", &ext) && ext >= 0) {
+        ext_power_armed = 1;
+        ext_power_reads = 0;
+    } else {
+        ext_power_armed = 0;
+        ext_power_reads = 0;
+    }
+}
+static void maybe_inject_power_external(void) {
+    if (!ext_power_armed) return;
+    long ext = 0;
+    if (!env_long("ISG_FIXTURE_EXTERNAL_POWER_MW", &ext) || ext < 0) {
+        ext_power_armed = 0;
+        ext_power_reads = 0;
+        return;
+    }
+    if (ext_power_reads >= external_after_reads()) {
+        configured = (unsigned)ext;
+        ext_power_armed = 0;
+        ext_power_reads = 0;
+    } else {
+        ext_power_reads++;
+    }
+}
+#if BRANCH != 620 || !HIDE_MODERN_SETTER
+static int quantize_clock(int v) {
+    const int64_t lo = -200;
+    const int64_t hi = 200;
+    long step_l = 0;
+    if (!env_long("ISG_FIXTURE_CLOCK_STEP_MHZ", &step_l) || step_l <= 0) return v;
+    int64_t step = (int64_t)step_l;
+    int64_t val = (int64_t)v;
+    if (val < lo) val = lo;
+    if (val > hi) val = hi;
+    int64_t q;
+    if (is_floor_mode()) {
+        int64_t r = val % step;
+        q = (r < 0) ? (val - r - step) : (val - r);
+    } else {
+        int64_t half = step / 2;
+        q = ((val >= 0) ? (val + half) : (val - half)) / step * step;
+    }
+    if (q < lo) q = lo;
+    if (q > hi) q = hi;
+    return (int)q;
+}
+static void arm_clock_external(int *armed, int *reads) {
+    long ext = 0;
+    if (env_long("ISG_FIXTURE_EXTERNAL_CLOCK_MHZ", &ext)) {
+        *armed = 1;
+        *reads = 0;
+    } else {
+        *armed = 0;
+        *reads = 0;
+    }
+}
+#endif
+static void maybe_inject_clock_external(int *armed, int *reads, int *slot) {
+    if (!*armed) return;
+    long ext = 0;
+    if (!env_long("ISG_FIXTURE_EXTERNAL_CLOCK_MHZ", &ext)) {
+        *armed = 0;
+        *reads = 0;
+        return;
+    }
+    if (*reads >= external_after_reads()) {
+        *slot = (int)ext;
+        *armed = 0;
+        *reads = 0;
+    } else {
+        (*reads)++;
+    }
+}
 static rc text(char *out, unsigned size, const char *s) {
     if (strlen(s)+1 > size) return 7;
     memcpy(out,s,strlen(s)+1); return 0;
@@ -53,16 +169,38 @@ rc nvmlDeviceGetMinMaxClockOfPState(device d,unsigned type,unsigned state,unsign
 #if BRANCH != 620
 rc nvmlDeviceGetGpcClkMinMaxVfOffset(device d,int *min,int *max) { if (!VALID(d)) return 2; *min=-200; *max=200; return 0; }
 rc nvmlDeviceGetMemClkMinMaxVfOffset(device d,int *min,int *max) { return nvmlDeviceGetGpcClkMinMaxVfOffset(d,min,max); }
-rc nvmlDeviceGetGpcClkVfOffset(device d,int *v) { if (!VALID(d)) return 2; *v=global_offset[0]; return 0; }
-rc nvmlDeviceGetMemClkVfOffset(device d,int *v) { if (!VALID(d)) return 2; *v=global_offset[2]; return 0; }
-rc nvmlDeviceSetGpcClkVfOffset(device d,int v) { if (!VALID(d)) return 2; global_offset[0]=v; return 0; }
-rc nvmlDeviceSetMemClkVfOffset(device d,int v) { if (!VALID(d)) return 2; global_offset[2]=v; return 0; }
+rc nvmlDeviceGetGpcClkVfOffset(device d,int *v) {
+    if (!VALID(d)) return 2;
+    maybe_inject_clock_external(&ext_global_armed[0], &ext_global_reads[0], &global_offset[0]);
+    *v=global_offset[0]; return 0;
+}
+rc nvmlDeviceGetMemClkVfOffset(device d,int *v) {
+    if (!VALID(d)) return 2;
+    maybe_inject_clock_external(&ext_global_armed[2], &ext_global_reads[2], &global_offset[2]);
+    *v=global_offset[2]; return 0;
+}
+rc nvmlDeviceSetGpcClkVfOffset(device d,int v) {
+    if (!VALID(d)) return 2;
+    global_offset[0]=quantize_clock(v);
+    arm_clock_external(&ext_global_armed[0], &ext_global_reads[0]);
+    return 0;
+}
+rc nvmlDeviceSetMemClkVfOffset(device d,int v) {
+    if (!VALID(d)) return 2;
+    global_offset[2]=quantize_clock(v);
+    arm_clock_external(&ext_global_armed[2], &ext_global_reads[2]);
+    return 0;
+}
 #endif
 #if BRANCH >= 570
 rc nvmlDeviceGetClockOffsets(device d,offset *o) {
     if (!VALID(d) || o->version!=VERSION(offset,1)) return 25;
     if ((o->domain!=0 && o->domain!=2) || (o->state!=0 && o->state!=2)) return 3;
     if (o->state==0 && o->domain==2 && getenv("ISG_FIXTURE_P0_GET_DENIED")) return 4;
+    maybe_inject_clock_external(
+        &ext_scoped_armed[o->domain][o->state],
+        &ext_scoped_reads[o->domain][o->state],
+        &scoped[o->domain][o->state]);
     o->min=-200; o->max=200; o->current=scoped[o->domain][o->state]; return 0;
 }
 #if !HIDE_MODERN_SETTER
@@ -70,7 +208,11 @@ rc nvmlDeviceSetClockOffsets(device d,offset *o) {
     if (!VALID(d) || o->version!=VERSION(offset,1)) return 25;
     if ((o->domain!=0 && o->domain!=2) || (o->state!=0 && o->state!=2)) return 3;
     if (o->state==2 || (o->state==0 && o->domain==2 && getenv("ISG_FIXTURE_P0_SET_DENIED"))) return 4;
-    scoped[o->domain][o->state]=o->current; return 0;
+    scoped[o->domain][o->state]=quantize_clock(o->current);
+    arm_clock_external(
+        &ext_scoped_armed[o->domain][o->state],
+        &ext_scoped_reads[o->domain][o->state]);
+    return 0;
 }
 #endif
 rc nvmlDeviceGetTemperatureV(device d,temperature *t) {
@@ -85,15 +227,34 @@ rc nvmlDeviceGetFanSpeedRPM(device d,fan *f) {
 }
 rc nvmlDeviceSetPowerManagementLimit_v2(device d,power *p) {
     if (!VALID(d) || p->scope!=0 || p->version!=VERSION(power,2)) return 25;
-    configured=p->mw;return 0;
+    configured=quantize_power(p->mw);
+    arm_power_external();
+    return 0;
 }
 #endif
 rc nvmlDeviceGetTemperature(device d,unsigned sensor,unsigned *v) {if(!VALID(d)||sensor) return 2; *v=45;return 0;}
 rc nvmlDeviceGetPowerManagementLimitConstraints(device d,unsigned *min,unsigned *max) {if(!VALID(d))return 2; *min=100000;*max=300000;return 0;}
 rc nvmlDeviceGetPowerManagementDefaultLimit(device d,unsigned *v) {if(!VALID(d))return 2; *v=240000;return 0;}
-rc nvmlDeviceGetPowerManagementLimit(device d,unsigned *v) {if(!VALID(d))return 2; *v=configured;return 0;}
-rc nvmlDeviceSetPowerManagementLimit(device d,unsigned v) {if(!VALID(d))return 2; configured=v;return 0;}
-rc nvmlDeviceGetEnforcedPowerLimit(device d,unsigned *v) {if(!VALID(d))return 2; *v=160000;return 0;}
+rc nvmlDeviceGetPowerManagementLimit(device d,unsigned *v) {
+    if(!VALID(d))return 2;
+    maybe_inject_power_external();
+    *v=configured; return 0;
+}
+rc nvmlDeviceSetPowerManagementLimit(device d,unsigned v) {
+    if(!VALID(d))return 2;
+    configured=quantize_power(v);
+    arm_power_external();
+    return 0;
+}
+rc nvmlDeviceGetEnforcedPowerLimit(device d,unsigned *v) {
+    if(!VALID(d))return 2;
+    long override_mw = 0;
+    if (env_long("ISG_FIXTURE_ENFORCED_POWER_MW", &override_mw) && override_mw >= 0) {
+        *v = (unsigned)override_mw;
+        return 0;
+    }
+    *v=160000; return 0;
+}
 rc nvmlDeviceGetPowerUsage(device d,unsigned *v) {if(!VALID(d))return 2; *v=120000;return 0;}
 rc nvmlDeviceGetNumFans(device d,unsigned *n) {if(!VALID(d))return 2; *n=2;return 0;}
 rc nvmlDeviceGetMinMaxFanSpeed(device d,unsigned *min,unsigned *max) {if(!VALID(d))return 2; *min=20;*max=100;return 0;}

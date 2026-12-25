@@ -128,6 +128,107 @@ def early_cancel():
         equal(s.observe()["writes"], baseline, "cancelling the worker does not touch hardware")
 
 
+def disconnect_mid_run_completes():
+    with rig() as s:
+        baseline = s.observe()["writes"]
+        bindings = {item["binding"]["bdf"]: item["binding"] for item in
+                    rpc(s, "gpu.inventory", {"require_sim": True})["devices"]}
+        binding = bindings[A]
+        payload = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "stress.start",
+            "params": {
+                "binding": binding,
+                "workload": "vram",
+                "expected_min_work": 16384,
+                "timeout_ms": 30000,
+                "seed": 29,
+                "require_sim": True,
+            },
+        }).encode("utf-8")
+        starter = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            starter.settimeout(15)
+            starter.connect(s.socket)
+            starter.sendall(struct.pack("!I", len(payload)) + payload)
+            with starter.makefile("rb") as reader:
+                length, = struct.unpack("!I", reader.read(4))
+                if not 0 < length <= 65536:
+                    raise AssertionError("invalid public response length")
+                reply = json.loads(reader.read(length))
+        finally:
+            starter.close()
+        equal((reply["jsonrpc"], reply["id"]), ("2.0", 1), "raw stress.start")
+        if "error" in reply:
+            raise AssertionError("stress.start failed: {}".format(reply["error"]))
+        job = reply["result"]
+        equal(job["binding"], binding, "started disconnect-run binding")
+        equal(job["termination_reason"], None, "run still active when starter disconnects")
+        equal(job["passed"], False, "in-progress run not yet passed")
+
+        def finished():
+            record = rpc(s, "stress.status", {
+                "binding": binding,
+                "run_id": job["run_id"],
+                "require_sim": True,
+            })
+            equal(record["binding"], binding, "polled disconnect-run binding")
+            equal(record["run_id"], job["run_id"], "polled disconnect-run identity")
+            return record if record["termination_reason"] is not None else None
+
+        result = until(finished, "post-disconnect stress completion", timeout=45, live=s.daemon)
+        equal(result["simulated"], True, "post-disconnect synthetic mode")
+        equal(result["termination_reason"], "completed", "client disconnect must not cancel stress")
+        equal(result["expected_min_work"], 16384, "post-disconnect minimum work")
+        equal(result["completed_work"], 16384, "post-disconnect completed work")
+        equal(result["data_errors"], 0, "post-disconnect zero data errors")
+        equal(result["passed"], True, "post-disconnect terminal verdict")
+        equal(result["interconnect_gb_s"], None, "vram workload leaves interconnect rate null")
+        equal(s.observe()["writes"], baseline, "post-disconnect stress does not touch hardware")
+
+
+def accept_sim_readonly_and_amd_routing():
+    with rig() as s:
+        baseline = s.observe()["writes"]
+        nv = s.ctl("accept", "--sim", "--readonly")
+        equal(nv["version"], 1, "readonly NVIDIA report version")
+        equal(nv["mode"], "sim", "readonly NVIDIA report mode")
+        equal(nv["profile"], "v04_readonly", "readonly NVIDIA profile")
+        equal(nv["reversible_trial_secs"], 0, "readonly NVIDIA trial seconds")
+        equal(nv["passed"], True, "readonly NVIDIA verdict")
+        equal([step["step"] for step in nv["steps"]],
+              ["connection", "gpu_inventory", "gpu_observations", "probe_caps", "baseline"],
+              "readonly NVIDIA five-step layout")
+        equal([step["outcome"] for step in nv["steps"]], ["passed"] * 5,
+              "readonly NVIDIA all steps passed")
+        nv_serialized = json.dumps(nv, sort_keys=True)
+        for private in (A, B, AMD):
+            if private in nv_serialized:
+                raise AssertionError("readonly NVIDIA acceptance leaked BDF " + private)
+        equal(s.observe()["writes"], baseline, "readonly NVIDIA acceptance made zero writes")
+
+        amd = s.ctl("accept", "--sim", "--readonly", "--device", AMD, rc=1)
+        equal(amd["version"], 1, "readonly AMD report version")
+        equal(amd["mode"], "sim", "readonly AMD report mode")
+        equal(amd["profile"], "v04_readonly", "readonly AMD profile")
+        equal(amd["reversible_trial_secs"], 0, "readonly AMD trial seconds")
+        equal(amd["passed"], False, "readonly simulated AMD verdict")
+        equal([step["step"] for step in amd["steps"]],
+              ["connection", "gpu_inventory", "gpu_observations", "amd_tuning_read", "amd_write_rejection"],
+              "readonly AMD five-step layout")
+        equal([step["outcome"] for step in amd["steps"][:4]], ["passed"] * 4,
+              "readonly AMD steps 0-3 passed")
+        equal((amd["steps"][4]["outcome"], amd["steps"][4]["reason"]),
+              ("unsupported", "simulated_amd_write_enabled"),
+              "readonly simulated AMD write rejection")
+        amd_serialized = json.dumps(amd, sort_keys=True)
+        for private in (A, B, AMD):
+            if private in amd_serialized:
+                raise AssertionError("readonly AMD acceptance leaked BDF " + private)
+        equal(s.observe()["writes"], baseline, "readonly AMD acceptance made zero writes")
+
+
 def tuning():
     with rig() as s:
         bindings = {item["binding"]["bdf"]: item["binding"] for item in
@@ -187,7 +288,10 @@ def previous_client():
 
 if __name__ == "__main__":
     cases = [("gpu-bound-observations", inventory), ("completed-workloads", completed_workloads),
-             ("partial-cancel-zero-errors", early_cancel), ("bound-tuning-contracts", tuning)]
+             ("partial-cancel-zero-errors", early_cancel),
+             ("disconnect-mid-run-completes", disconnect_mid_run_completes),
+             ("accept-sim-readonly-and-amd-routing", accept_sim_readonly_and_amd_routing),
+             ("bound-tuning-contracts", tuning)]
     if "ISG_V03_CTL" in os.environ:
         cases.append(("released-v03-client", previous_client))
     sys.exit(suite("v04-e2e", cases))

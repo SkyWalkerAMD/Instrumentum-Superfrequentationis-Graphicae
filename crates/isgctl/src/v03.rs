@@ -28,9 +28,24 @@ pub struct AcceptArgs {
     /// Select a GPU by its full PCI address.
     #[arg(long, value_name = "BDF")]
     device: Option<PciBdf>,
+    /// Run read-only v0.4 checks without reversible writes or compute stress workloads.
+    #[arg(long)]
+    readonly: bool,
+    /// Minimum verified work units for AMD v0.4 compute stress steps.
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with = "readonly",
+        value_parser = clap::value_parser!(u64).range(1..=MAX_EXPECTED_WORK)
+    )]
+    stress_work: Option<u64>,
     /// Duration of the unconfirmed reversible trial in seconds.
-    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u32).range(1..))]
-    reversible_trial_secs: u32,
+    #[arg(
+        long,
+        conflicts_with = "readonly",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    reversible_trial_secs: Option<u32>,
 }
 
 impl AcceptArgs {
@@ -44,7 +59,12 @@ impl AcceptArgs {
         Ok(Options {
             mode,
             device: self.device,
-            seconds: self.reversible_trial_secs,
+            seconds: self.reversible_trial_secs.unwrap_or(15),
+            readonly: self.readonly,
+            stress_work: self
+                .stress_work
+                .unwrap_or(crate::accept::DEFAULT_STRESS_WORK),
+            stress_timeout_ms: crate::accept::DEFAULT_STRESS_TIMEOUT_MS,
         })
     }
 }
@@ -363,4 +383,92 @@ pub(crate) fn validate_reply(request: &Request, result: &Value) -> Result<(), Er
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{Cli, Task};
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("isgctl").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn accept_parses_readonly_and_stress_work_bounds() {
+        let cli = parse(&["accept", "--hardware"]).unwrap();
+        let Task::Accept(opts) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected accept task");
+        };
+        assert_eq!(opts.mode, AcceptanceMode::Hardware);
+        assert!(!opts.readonly);
+        assert_eq!(opts.seconds, 15);
+        assert_eq!(opts.stress_work, crate::accept::DEFAULT_STRESS_WORK);
+
+        let cli = parse(&["accept", "--hardware", "--readonly"]).unwrap();
+        let Task::Accept(opts) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected accept task");
+        };
+        assert_eq!(opts.mode, AcceptanceMode::Hardware);
+        assert!(opts.readonly);
+
+        let cli = parse(&["--sim", "accept", "--readonly"]).unwrap();
+        let Task::Accept(opts) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected accept task");
+        };
+        assert_eq!(opts.mode, AcceptanceMode::Sim);
+        assert!(opts.readonly);
+
+        let max_work = MAX_EXPECTED_WORK.to_string();
+        for (raw, expected) in [("1", 1), (max_work.as_str(), MAX_EXPECTED_WORK)] {
+            let cli = parse(&["accept", "--hardware", "--stress-work", raw]).unwrap();
+            let Task::Accept(opts) = cli.command.prepare(cli.sim).unwrap() else {
+                panic!("expected accept task");
+            };
+            assert!(!opts.readonly);
+            assert_eq!(opts.stress_work, expected);
+        }
+
+        let cli = parse(&["accept", "--sim", "--reversible-trial-secs", "25"]).unwrap();
+        let Task::Accept(opts) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected accept task");
+        };
+        assert_eq!(opts.seconds, 25);
+        assert!(!opts.readonly);
+    }
+
+    #[test]
+    fn accept_rejects_out_of_range_work_and_readonly_conflicts() {
+        let over_max = (MAX_EXPECTED_WORK + 1).to_string();
+        for args in [
+            vec!["accept", "--hardware", "--stress-work", "0"],
+            vec!["accept", "--hardware", "--stress-work", &over_max],
+            vec![
+                "accept",
+                "--hardware",
+                "--readonly",
+                "--stress-work",
+                "65536",
+            ],
+            vec![
+                "accept",
+                "--hardware",
+                "--readonly",
+                "--reversible-trial-secs",
+                "15",
+            ],
+            vec!["accept", "--sim", "--readonly", "--stress-work", "1"],
+            vec![
+                "accept",
+                "--sim",
+                "--readonly",
+                "--reversible-trial-secs",
+                "1",
+            ],
+            vec!["accept", "--sim", "--reversible-trial-secs", "0"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
 }

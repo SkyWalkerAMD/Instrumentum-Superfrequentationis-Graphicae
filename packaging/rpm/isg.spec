@@ -120,6 +120,7 @@ install -Dpm0644 compiled/isg_v02_nss.pp %{buildroot}%{policydir}/packages/isg_v
 install -Dpm0755 compiled/v02-nss.sh %{buildroot}%{_datadir}/isg/v02-nss.sh
 install -Dpm0644 selinux/isg.if %{buildroot}%{policydir}/devel/include/contrib/isg.if
 install -Dpm0644 systemd/sim.conf %{buildroot}%{_datadir}/isg/sim.conf
+install -Dpm0644 systemd/compute-video-group.conf %{buildroot}%{_datadir}/isg/compute-video-group.conf
 install -Dpm0644 systemd/sim.conf %{buildroot}%{_docdir}/isg/sim.conf
 install -Dpm0644 examples/sim-v04.sh %{buildroot}%{_docdir}/isg/examples/sim-v04.sh
 install -Dpm0644 LICENSE %{buildroot}%{_licensedir}/isg/LICENSE
@@ -140,21 +141,51 @@ cmp bin/isg-gui %{buildroot}%{_bindir}/isg-gui
 for unit in isgd.service isg-sim.service isg-compute.socket isg-compute@.service; do
     cmp "systemd/$unit" "%{buildroot}%{unitdir}/$unit"
 done
+cmp systemd/compute-video-group.conf %{buildroot}%{_datadir}/isg/compute-video-group.conf
+test ! -x %{buildroot}%{_datadir}/isg/compute-video-group.conf
+cmp udev/70-isg.rules %{buildroot}%{udevrules}/70-isg.rules
 cmp compiled/isg.pp %{buildroot}%{policydir}/packages/isg.pp
 cmp examples/sim-v04.sh %{buildroot}%{_docdir}/isg/examples/sim-v04.sh
 test ! -x %{buildroot}%{_docdir}/isg/examples/sim-v04.sh
 python3 -B desktop/check.py --installed-root %{buildroot}
+python3 -B scripts/check-systemd-units.py %{buildroot}%{unitdir} --video-dropin %{buildroot}%{_datadir}/isg/compute-video-group.conf
+python3 -B scripts/check-udev-rules.py %{buildroot}%{udevrules}/70-isg.rules
 
 %pre
-set -e
+set -eu
+export LC_ALL=C
 identity_error() {
     echo "isg: $*" >&2
     exit 1
 }
 group_gid() {
-    gid=$(getent group "$1" | cut -d: -f3)
+    entry=$(getent group "$1") || identity_error "missing group $1"
+    local_entry=$(getent -s files group "$1") ||
+        identity_error "group $1 must originate from local /etc/group"
+    IFS=: read -r g_name g_pw gid g_rest <<EOF
+$entry
+EOF
     case "$gid" in ''|*[!0-9]*) identity_error "invalid GID for $1" ;; esac
     [ "$gid" -gt 0 ] || identity_error "$1 must have a nonzero GID"
+    IFS=: read -r lg_name lg_pw local_gid lg_rest <<EOF
+$local_entry
+EOF
+    [ "$gid" = "$local_gid" ] ||
+        identity_error "group $1 must originate from local /etc/group"
+    if [ "$1" = isg-compute ] && [ "$entry" != "$local_entry" ]; then
+        identity_error "isg-compute group must be purely local"
+    fi
+    while IFS=: read -r f_name f_pw f_gid f_rest || [ -n "${f_name:-}" ]; do
+        case "$f_gid" in ''|*[!0-9]*) continue ;; esac
+        if [ "$f_gid" -eq "$gid" ] && [ "$f_name" != "$1" ]; then
+            identity_error "group $1 shares a local GID"
+        fi
+    done < /etc/group
+    by_gid=$(getent group "$gid") || identity_error "group $1 must have its own nonzero GID"
+    IFS=: read -r rev_name rev_rest <<EOF
+$by_gid
+EOF
+    [ "$rev_name" = "$1" ] || identity_error "group $1 must have its own nonzero GID"
     echo "$gid"
 }
 for group in isg-admin render isg-compute; do
@@ -168,28 +199,68 @@ if [ "$compute_gid" -eq "$admin_gid" ] || [ "$compute_gid" -eq "$render_gid" ] |
 fi
 if ! getent passwd isg-compute >/dev/null; then
     /usr/sbin/useradd --system --gid isg-compute --no-create-home --home-dir /nonexistent \
-        --shell /sbin/nologin --comment 'ISG compute worker' isg-compute
+        --shell /sbin/nologin --no-log-init --comment 'ISG compute worker' isg-compute
 fi
+passwd_entry=$(getent passwd isg-compute) ||
+    identity_error "isg-compute must own a local, non-root UID and its primary group"
+local_passwd=$(getent -s files passwd isg-compute) ||
+    identity_error "isg-compute must originate from local /etc/passwd"
+[ "$passwd_entry" = "$local_passwd" ] ||
+    identity_error "isg-compute must own a local, non-root UID and its primary group"
+IFS=: read -r p_name p_pw p_uid p_gid p_gecos p_home p_shell <<EOF
+$local_passwd
+EOF
 compute_uid=$(id -u isg-compute)
-[ "$compute_uid" -gt 0 ] && [ "$(id -g isg-compute)" -eq "$compute_gid" ] ||
-    identity_error "isg-compute needs a nonzero UID and its own primary group"
-[ "$(getent passwd "$compute_uid" | cut -d: -f1)" = isg-compute ] ||
-    identity_error "the isg-compute UID belongs to another account"
-getent passwd | while IFS=: read -r name password uid remainder; do
-    if [ "$uid" = "$compute_uid" ] && [ "$name" != isg-compute ]; then
-        identity_error "another account shares the isg-compute UID"
+case "$compute_uid" in ''|*[!0-9]*) identity_error "invalid UID for isg-compute" ;; esac
+if [ "$compute_uid" -le 0 ] || [ "$p_uid" != "$compute_uid" ] ||
+    [ "$(id -g isg-compute)" -ne "$compute_gid" ] || [ "$p_gid" != "$compute_gid" ]; then
+    identity_error "isg-compute must own a local, non-root UID and its primary group"
+fi
+while IFS=: read -r f_name f_pw f_uid f_rest || [ -n "${f_name:-}" ]; do
+    case "$f_uid" in ''|*[!0-9]*) continue ;; esac
+    if [ "$f_uid" -eq "$compute_uid" ] && [ "$f_name" != isg-compute ]; then
+        identity_error "isg-compute shares a local UID"
     fi
-done
-case "$(getent passwd isg-compute | cut -d: -f7)" in
+done < /etc/passwd
+by_uid=$(getent passwd "$compute_uid") ||
+    identity_error "the isg-compute UID belongs to another account"
+IFS=: read -r rev_uid_name rev_uid_rest <<EOF
+$by_uid
+EOF
+[ "$rev_uid_name" = isg-compute ] ||
+    identity_error "the isg-compute UID belongs to another account"
+case "$p_shell" in
     /sbin/nologin|/usr/sbin/nologin|/bin/false|/usr/bin/false) ;;
     *) identity_error "isg-compute must use a non-login shell" ;;
 esac
+[ "$p_pw" = x ] ||
+    identity_error "isg-compute requires a locked password (shadowed /etc/passwd entry)"
+shadow_entry=$(getent -s files shadow isg-compute) ||
+    identity_error "isg-compute requires a locked password in local /etc/shadow"
+IFS=: read -r s_name shadow_hash s_rest <<EOF
+$shadow_entry
+EOF
+case "$shadow_hash" in
+    '!'*|'*'*) ;;
+    *) identity_error "isg-compute requires a locked password in local /etc/shadow" ;;
+esac
+if command -v passwd >/dev/null 2>&1; then
+    pw_status=$(passwd -S isg-compute) ||
+        identity_error "isg-compute requires a locked password"
+    read -r pw_user pw_state pw_rest <<EOF
+$pw_status
+EOF
+    case "${pw_user:-}:${pw_state:-}" in
+        isg-compute:LK|isg-compute:L) ;;
+        *) identity_error "isg-compute requires a locked password" ;;
+    esac
+fi
 # The unit itself grants render access. Never silently strip administrator-
 # configured groups or let the worker inherit additional privileges.
 memberships=$(id -G isg-compute)
 for gid in $memberships; do
     if [ "$gid" -ne "$compute_gid" ] && [ "$gid" -ne "$render_gid" ]; then
-        identity_error "isg-compute belongs to an unexpected supplementary group"
+        identity_error "isg-compute belongs to an unexpected supplementary group (use an opt-in systemd drop-in instead of adding isg-compute to /etc/group)"
     fi
 done
 
@@ -286,6 +357,7 @@ if [ -S /run/udev/control ]; then udevadm control --reload-rules; fi
 %{policydir}/devel/include/contrib/isg.if
 %dir %{_datadir}/isg
 %{_datadir}/isg/sim.conf
+%attr(0644,root,root) %{_datadir}/isg/compute-video-group.conf
 %doc %{_docdir}/isg
 %license %{_licensedir}/isg
 

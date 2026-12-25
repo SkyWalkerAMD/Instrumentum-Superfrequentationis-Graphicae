@@ -334,11 +334,11 @@ impl Service {
                     .and_then(encode)
             }
             V04Command::StressStatus(q) => {
-                self.check_gpu_binding(&q.binding, q.require_sim)?;
+                self.require_gpu_mode(q.require_sim)?;
                 self.gpu04.stress.status(&q).and_then(encode)
             }
             V04Command::StressCancel(q) => {
-                self.check_gpu_binding(&q.binding, q.require_sim)?;
+                self.require_gpu_mode(q.require_sim)?;
                 self.gpu04.stress.cancel(&q).and_then(encode)
             }
             V04Command::VfRead(q) => {

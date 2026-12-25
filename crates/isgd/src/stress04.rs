@@ -11,9 +11,14 @@ use std::time::{Duration, Instant};
 const MAX_RETAINED_RUNS: usize = 64;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+type TestLauncher = Box<dyn FnMut(u64, StressPlan, bool, WorkerRun) -> IsgResult<()> + Send>;
+
 pub(crate) struct StressRuns {
     last_id: u64,
     runs: VecDeque<WorkerRun>,
+    #[cfg(test)]
+    launcher: Option<TestLauncher>,
 }
 
 impl Default for StressRuns {
@@ -23,6 +28,8 @@ impl Default for StressRuns {
         Self {
             last_id: RandomState::new().hash_one(std::process::id()) >> 1,
             runs: VecDeque::new(),
+            #[cfg(test)]
+            launcher: None,
         }
     }
 }
@@ -49,7 +56,21 @@ struct RunState {
 }
 
 impl StressRuns {
+    #[cfg(test)]
+    pub(crate) fn set_test_launcher(
+        &mut self,
+        launcher: impl FnMut(u64, StressPlan, bool, WorkerRun) -> IsgResult<()> + Send + 'static,
+    ) {
+        self.launcher = Some(Box::new(launcher));
+    }
+
     pub(crate) fn start(&mut self, plan: StressPlan, simulated: bool) -> IsgResult<StressStatus> {
+        #[cfg(test)]
+        if let Some(mut launcher) = self.launcher.take() {
+            let result = self.start_with(plan, simulated, &mut *launcher);
+            self.launcher = Some(launcher);
+            return result;
+        }
         self.start_with(plan, simulated, crate::stress_transport04::launch)
     }
 
@@ -861,5 +882,39 @@ mod tests {
                 .kind,
             ErrorKind::Unavailable
         );
+    }
+
+    #[test]
+    fn test_launcher_hook_is_restored_across_failed_and_repeated_starts() {
+        let mut registry = StressRuns::default();
+        let launches = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&launches);
+        registry.set_test_launcher(move |id, plan, simulated, run| {
+            seen.lock()
+                .unwrap()
+                .push((id, plan.binding.bdf.clone(), simulated));
+            if plan.seed == 99 {
+                return Err(IsgError::unsupported("injected launch failure"));
+            }
+            run.cleaned(false);
+            Ok(())
+        });
+
+        let mut failing = plan(true);
+        failing.seed = 99;
+        assert_eq!(
+            registry.start(failing, true).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+
+        let first = registry.start(plan(true), true).unwrap();
+        let second = registry.start(plan(true), true).unwrap();
+        assert_ne!(first.run_id, second.run_id);
+
+        let seen = launches.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|(_, _, simulated)| *simulated));
+        assert_eq!(seen[1].0, first.run_id);
+        assert_eq!(seen[2].0, second.run_id);
     }
 }

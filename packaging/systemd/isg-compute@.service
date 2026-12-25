@@ -24,11 +24,14 @@ SendSIGKILL=yes
 
 UMask=0077
 LimitCORE=0
+MemoryAccounting=yes
+TasksAccounting=yes
+CPUAccounting=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
 PrivateTmp=yes
-Environment=XDG_CACHE_HOME=/tmp MESA_SHADER_CACHE_DISABLE=true
+Environment=XDG_CACHE_HOME=/tmp MESA_SHADER_CACHE_DISABLE=true __GL_SHADER_DISK_CACHE=0
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 ProtectSystem=strict

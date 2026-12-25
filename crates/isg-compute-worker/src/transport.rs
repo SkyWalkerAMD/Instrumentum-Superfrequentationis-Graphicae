@@ -9,6 +9,7 @@ use isg_protocol::v04::{
 use std::io::{self, BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -43,21 +44,29 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ControlDrain {
+    Detach,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    Join,
+}
+
 /// Once a Start has been accepted, a partial control frame cannot block the job or its
-/// deadline. This disposable process exits after the one job even if the reader is blocked.
+/// deadline. Socket transports shut down the stream and join this thread before exiting;
+/// stdio simulator jobs detach it because a stdin pipe cannot be shut down locally.
 fn read_control<R: BufRead + Send + 'static>(
     mut reader: R,
     control_ended: impl FnOnce() + Send + 'static,
-) -> io::Result<Receiver<Frame>> {
+) -> io::Result<(Receiver<Frame>, JoinHandle<()>)> {
     let (sender, receiver) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("worker-control".into())
         .spawn(move || {
             let frame = read_worker_message(&mut reader);
             let _ = sender.send(frame);
             control_ended();
         })?;
-    Ok(receiver)
+    Ok((receiver, thread))
 }
 
 fn first_start(reader: &mut impl BufRead) -> io::Result<Option<(u64, StressPlan)>> {
@@ -210,6 +219,8 @@ fn serve_started<R: BufRead + Send + 'static, W: Write>(
     mode: Mode,
     run_id: u64,
     plan: StressPlan,
+    shutdown_io: impl FnOnce(&mut W),
+    drain: ControlDrain,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     linux::handle_shutdown()?;
@@ -217,8 +228,20 @@ fn serve_started<R: BufRead + Send + 'static, W: Write>(
         .timeout_ms
         .min(isg_protocol::v04::MAX_STRESS_TIMEOUT_MS);
     let watchdog = crate::watchdog::Watchdog::arm(Duration::from_millis(timeout))?;
-    let receiver = read_control(reader, watchdog.control_ended())?;
-    run_job(&receiver, writer, mode, run_id, plan)
+    let (receiver, control_thread) = read_control(reader, watchdog.control_ended())?;
+    let result = run_job(&receiver, writer, mode, run_id, plan);
+    drop(receiver);
+    // Shut down the socket before Watchdog drops so worker-control observes EOF and
+    // exits cleanly before libc exit(0) runs .fini_array destructors.
+    shutdown_io(writer);
+    match drain {
+        ControlDrain::Join => {
+            let _ = control_thread.join();
+        }
+        ControlDrain::Detach => drop(control_thread),
+    }
+    drop(watchdog);
+    result
 }
 
 pub(crate) fn stdio_simulator() -> io::Result<()> {
@@ -230,6 +253,8 @@ pub(crate) fn stdio_simulator() -> io::Result<()> {
             Mode::Simulator,
             run_id,
             plan,
+            |_| {},
+            ControlDrain::Detach,
         )?;
     }
     Ok(())
@@ -319,10 +344,18 @@ mod linux {
         };
         reader.get_mut().stream.set_read_timeout(None)?;
         reader.get_mut().deadline = None;
-        let result = serve_started(reader, &mut stream, Mode::Hardware, run_id, plan);
-        // Wake the control reader even when the broker keeps its write side open.
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        result
+        serve_started(
+            reader,
+            &mut stream,
+            Mode::Hardware,
+            run_id,
+            plan,
+            |stream| {
+                // Wake the control reader even when the broker keeps its write side open.
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            },
+            ControlDrain::Join,
+        )
     }
 
     pub(super) fn handle_shutdown() -> io::Result<()> {
@@ -597,6 +630,124 @@ mod tests {
             (expired.reason, expired.completed_work),
             (TerminationReason::TimedOut, 0)
         );
+    }
+
+    #[test]
+    fn serve_started_shuts_down_and_joins_control_thread_when_requested() {
+        use std::io::Read;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Condvar, Mutex,
+        };
+
+        struct BlockingReader {
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            exited: Arc<AtomicBool>,
+        }
+
+        impl Read for BlockingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                let (lock, condvar) = &*self.gate;
+                let mut closed = lock.lock().unwrap();
+                while !*closed {
+                    closed = condvar.wait(closed).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(0)
+            }
+        }
+
+        impl Drop for BlockingReader {
+            fn drop(&mut self) {
+                self.exited.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Socket-style drain: shutdown_io runs after Final and control thread is joined.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited = Arc::new(AtomicBool::new(false));
+        let reader = BufReader::new(BlockingReader {
+            gate: Arc::clone(&gate),
+            exited: Arc::clone(&exited),
+        });
+        let shutdown_gate = Arc::clone(&gate);
+        let mut wire = Vec::new();
+        let mut wire_len_at_shutdown = 0usize;
+        let plan_join = plan(StressWorkload::Vram, 1);
+        serve_started(
+            reader,
+            &mut wire,
+            Mode::Simulator,
+            9,
+            plan_join.clone(),
+            |out| {
+                wire_len_at_shutdown = out.len();
+                let (lock, condvar) = &*shutdown_gate;
+                *lock.lock().unwrap() = true;
+                condvar.notify_all();
+            },
+            ControlDrain::Join,
+        )
+        .unwrap();
+        assert!(exited.load(Ordering::SeqCst));
+        assert!(wire_len_at_shutdown > 0);
+        assert_eq!(wire_len_at_shutdown, wire.len());
+        let mut input = wire.as_slice();
+        assert_eq!(
+            read_worker_message(&mut input).unwrap(),
+            Some(WorkerEvent::Ready {
+                run_id: 9,
+                binding: plan_join.binding.clone(),
+                backend: ComputeBackend::Simulator,
+            })
+        );
+        assert_eq!(
+            read_worker_message(&mut input).unwrap(),
+            Some(WorkerEvent::Progress {
+                run_id: 9,
+                binding: plan_join.binding.clone(),
+                completed_work: 1,
+                data_errors: 0,
+            })
+        );
+        assert_eq!(
+            read_worker_message(&mut input).unwrap(),
+            Some(WorkerEvent::Final {
+                run_id: 9,
+                binding: plan_join.binding.clone(),
+                completed_work: 1,
+                data_errors: 0,
+                reason: TerminationReason::Completed,
+                measurement: None,
+            })
+        );
+        assert!(input.is_empty());
+
+        // Stdio-style drain: returns promptly without deadlocking on an open reader.
+        let open_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let open_exited = Arc::new(AtomicBool::new(false));
+        let open_reader = BufReader::new(BlockingReader {
+            gate: Arc::clone(&open_gate),
+            exited: Arc::clone(&open_exited),
+        });
+        let mut stdio_wire = Vec::new();
+        let start = Instant::now();
+        serve_started(
+            open_reader,
+            &mut stdio_wire,
+            Mode::Simulator,
+            10,
+            plan(StressWorkload::Interconnect, 1),
+            |_| {},
+            ControlDrain::Detach,
+        )
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(!open_exited.load(Ordering::SeqCst));
+        // Release the background reader cleanly at test teardown.
+        let (lock, condvar) = &*open_gate;
+        *lock.lock().unwrap() = true;
+        condvar.notify_all();
     }
 
     #[cfg(target_os = "linux")]

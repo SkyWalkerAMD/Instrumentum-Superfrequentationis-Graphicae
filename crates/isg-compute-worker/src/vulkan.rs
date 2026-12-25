@@ -18,8 +18,19 @@ use crate::{
 };
 
 pub(crate) const MAX_BATCH_WORDS: u32 = 65_536;
+const SOFTWARE_MAX_BATCH_WORDS: u32 = MAX_BATCH_WORDS;
 const GROUP_SIZE: u32 = 64;
 const SHADER: &[u8] = include_bytes!("../shaders/stress.spv");
+const QUERY_FLAGS: vk::QueryResultFlags = vk::QueryResultFlags::from_raw(
+    vk::QueryResultFlags::TYPE_64.as_raw() | vk::QueryResultFlags::WAIT.as_raw(),
+);
+
+pub(crate) fn max_batch_words(target: Target<'_>) -> u32 {
+    match target {
+        Target::Software => SOFTWARE_MAX_BATCH_WORDS,
+        Target::Physical(_) => MAX_BATCH_WORDS,
+    }
+}
 
 // Buffers must be dropped before their owning logical device. Other Vulkan child handles
 // are destroyed in Resources::drop, including those created during partial initialization.
@@ -40,13 +51,14 @@ struct Resources {
 }
 
 impl Resources {
-    fn new(device: Device, plan: &StressPlan) -> Result<Self, TerminationReason> {
-        let capacity = plan.expected_min_work.min(u64::from(MAX_BATCH_WORDS)) as u32;
-        let capacity = capacity.min(device.max_storage_range / 4);
-        if capacity == 0 {
+    fn new(device: Device, plan: &StressPlan, max_batch: u32) -> Result<Self, TerminationReason> {
+        let requested = plan.expected_min_work.min(u64::from(max_batch)) as u32;
+        let requested = requested.min(device.max_storage_range / 4);
+        if requested == 0 {
             return Err(TerminationReason::Unsupported);
         }
-        let buffers = Buffers::new(&device, capacity)?;
+        let buffers = Buffers::new(&device, requested)?;
+        let capacity = buffers.capacity();
         let mut state = Self {
             device,
             buffers,
@@ -270,20 +282,17 @@ impl Resources {
         }
     }
 
-    fn gpu_interval(&self, host_window: Duration) -> Result<Option<u64>, TerminationReason> {
+    fn gpu_ticks(&self, host_window: Duration) -> Result<Option<u64>, TerminationReason> {
         if self.queries == vk::QueryPool::null() {
             return Ok(None);
         }
         let mut ticks = [0u64; 2];
         match unsafe {
-            self.device.handle.get_query_pool_results(
-                self.queries,
-                0,
-                &mut ticks,
-                vk::QueryResultFlags::TYPE_64,
-            )
+            self.device
+                .handle
+                .get_query_pool_results(self.queries, 0, &mut ticks, QUERY_FLAGS)
         } {
-            Ok(()) => Ok(timestamp_ns(
+            Ok(()) => Ok(timestamp_ticks(
                 ticks,
                 self.device.timestamp_bits,
                 self.device.timestamp_period,
@@ -310,7 +319,7 @@ impl Drop for Resources {
     }
 }
 
-fn timestamp_ns(ticks: [u64; 2], bits: u32, period: f32, host_window: Duration) -> Option<u64> {
+fn timestamp_ticks(ticks: [u64; 2], bits: u32, period: f32, host_window: Duration) -> Option<u64> {
     if !(1..=64).contains(&bits) || !period.is_finite() || period <= 0.0 {
         return None;
     }
@@ -320,8 +329,25 @@ fn timestamp_ns(ticks: [u64; 2], bits: u32, period: f32, host_window: Duration) 
         return None;
     }
     let mask = u64::MAX >> (64 - bits);
-    let elapsed = ((ticks[1].wrapping_sub(ticks[0]) & mask) as f64 * period).round();
-    (elapsed >= 1.0 && elapsed < u64::MAX as f64).then_some(elapsed as u64)
+    Some(ticks[1].wrapping_sub(ticks[0]) & mask)
+}
+
+fn ticks_to_ns(total_ticks: u128, period: f32) -> Option<u64> {
+    if total_ticks == 0 || !period.is_finite() || period <= 0.0 {
+        return None;
+    }
+    let elapsed = (total_ticks as f64 * f64::from(period)).round();
+    (elapsed.is_finite() && elapsed >= 1.0 && elapsed < u64::MAX as f64).then_some(elapsed as u64)
+}
+
+fn accumulate_ticks(total: Option<u128>, batch: Option<u64>) -> Option<u128> {
+    total
+        .zip(batch)
+        .and_then(|(sum, ticks)| sum.checked_add(u128::from(ticks)))
+}
+
+fn accumulate_host_ns(total: Option<u64>, batch: Option<u64>) -> Option<u64> {
+    total.zip(batch).and_then(|(sum, ns)| sum.checked_add(ns))
 }
 
 pub(crate) struct Vulkan {
@@ -341,7 +367,11 @@ impl Vulkan {
             return Err(TerminationReason::Unsupported);
         }
         Ok(Self {
-            state: Some(Resources::new(Device::open(target)?, plan)?),
+            state: Some(Resources::new(
+                Device::open(target)?,
+                plan,
+                max_batch_words(target),
+            )?),
             plan: plan.clone(),
             #[cfg(test)]
             fault_index: None,
@@ -369,7 +399,8 @@ impl Vulkan {
         }
         let state = self.state.as_mut().unwrap();
         let mut result = Outcome::empty(TerminationReason::InsufficientWork);
-        let mut measured = Some(0u64);
+        let mut measured_ticks = Some(0u128);
+        let mut measured_host_ns = Some(0u64);
         let run = (|| {
             while result.completed_work < plan.expected_min_work {
                 check_control(deadline, &mut control)?;
@@ -438,26 +469,36 @@ impl Vulkan {
                 if !reported {
                     return Err(TerminationReason::WorkerExit);
                 }
-                let duration = match plan.workload {
-                    StressWorkload::Vram => state.gpu_interval(host_window)?,
-                    StressWorkload::Interconnect => u64::try_from(host_window.as_nanos())
-                        .ok()
-                        .filter(|n| *n > 0),
-                };
-                measured = measured
-                    .zip(duration)
-                    .and_then(|(sum, ns)| sum.checked_add(ns));
+                match plan.workload {
+                    StressWorkload::Vram => {
+                        measured_ticks =
+                            accumulate_ticks(measured_ticks, state.gpu_ticks(host_window)?);
+                    }
+                    StressWorkload::Interconnect => {
+                        measured_host_ns = accumulate_host_ns(
+                            measured_host_ns,
+                            u64::try_from(host_window.as_nanos()).ok(),
+                        );
+                    }
+                }
             }
             check_control(deadline, &mut control)
         })();
         result.reason = run.err().unwrap_or(TerminationReason::Completed);
         result.abandon_driver = state.pending;
         if result.reason == TerminationReason::Completed {
-            let basis = match plan.workload {
-                StressWorkload::Vram => BandwidthTimeBasis::DeviceTimestamp,
-                StressWorkload::Interconnect => BandwidthTimeBasis::HostRoundTrip,
+            let (elapsed_ns, basis) = match plan.workload {
+                StressWorkload::Vram => (
+                    measured_ticks
+                        .and_then(|ticks| ticks_to_ns(ticks, state.device.timestamp_period)),
+                    BandwidthTimeBasis::DeviceTimestamp,
+                ),
+                StressWorkload::Interconnect => (
+                    measured_host_ns.filter(|ns| *ns > 0),
+                    BandwidthTimeBasis::HostRoundTrip,
+                ),
             };
-            result.measurement = measured.filter(|ns| *ns > 0).and_then(|elapsed_ns| {
+            result.measurement = elapsed_ns.and_then(|elapsed_ns| {
                 Some(BandwidthSample {
                     bytes: plan.workload.bytes_for_work(result.completed_work)?,
                     elapsed_ns,
@@ -495,14 +536,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timestamp_wrap_requires_an_unambiguous_bracket() {
-        let window = Duration::from_nanos(12);
-        assert_eq!(timestamp_ns([253, 2], 8, 1.0, window), Some(5));
+    fn query_flags_include_64_bit_and_wait() {
+        assert!(QUERY_FLAGS.contains(vk::QueryResultFlags::TYPE_64));
+        assert!(QUERY_FLAGS.contains(vk::QueryResultFlags::WAIT));
         assert_eq!(
-            timestamp_ns([253, 2], 8, 1.0, Duration::from_nanos(256)),
+            QUERY_FLAGS.as_raw(),
+            (vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).as_raw()
+        );
+    }
+
+    #[test]
+    fn timestamp_ticks_handles_wrap_zero_and_invalid_inputs() {
+        let window = Duration::from_nanos(12);
+        assert_eq!(timestamp_ticks([253, 2], 8, 1.0, window), Some(5));
+        assert_eq!(timestamp_ticks([u64::MAX - 2, 2], 64, 1.0, window), Some(5));
+        assert_eq!(
+            timestamp_ticks([253, 2], 8, 1.0, Duration::from_nanos(256)),
             None
         );
-        assert_eq!(timestamp_ns([0, 0], 64, 1.0, window), None);
-        assert_eq!(timestamp_ns([0, 1], 0, 1.0, window), None);
+        // Sub-period tiny tail batches (such as 3 words) may legitimately report 0 ticks.
+        assert_eq!(timestamp_ticks([42, 42], 64, 1000.0, window), Some(0));
+        assert_eq!(timestamp_ticks([0, 0], 64, 1.0, window), Some(0));
+        assert_eq!(timestamp_ticks([0, 1], 0, 1.0, window), None);
+        assert_eq!(timestamp_ticks([0, 1], 65, 1.0, window), None);
+        assert_eq!(timestamp_ticks([0, 1], 64, 0.0, window), None);
+        assert_eq!(timestamp_ticks([0, 1], 64, -1.0, window), None);
+        assert_eq!(timestamp_ticks([0, 1], 64, f32::NAN, window), None);
+        assert_eq!(timestamp_ticks([0, 1], 64, f32::INFINITY, window), None);
+    }
+
+    #[test]
+    fn ticks_to_ns_rejects_zero_and_invalid_periods_and_converts_once() {
+        assert_eq!(ticks_to_ns(0, 1.0), None);
+        assert_eq!(ticks_to_ns(1, 0.4), None);
+        assert_eq!(ticks_to_ns(1, 0.6), Some(1));
+        assert_eq!(ticks_to_ns(500, 10.416_667), Some(5208));
+        // Converting once at run end avoids per-batch float rounding drift.
+        assert_eq!(ticks_to_ns(100, 10.4), Some(1040));
+        assert_eq!(ticks_to_ns(10, 0.0), None);
+        assert_eq!(ticks_to_ns(10, -2.0), None);
+        assert_eq!(ticks_to_ns(10, f32::NAN), None);
+        assert_eq!(ticks_to_ns(10, f32::INFINITY), None);
+        assert_eq!(ticks_to_ns(u128::MAX, 1.0), None);
+    }
+
+    #[test]
+    fn multi_batch_accumulation_accepts_zero_tail_and_poisons_on_none() {
+        let mut total = Some(0u128);
+        for batch in [Some(500), Some(0)] {
+            total = accumulate_ticks(total, batch);
+        }
+        assert_eq!(total, Some(500));
+        assert_eq!(
+            total.and_then(|ticks| ticks_to_ns(ticks, 10.416_667)),
+            Some(5208)
+        );
+
+        let all_zero = accumulate_ticks(Some(0), Some(0));
+        assert_eq!(all_zero, Some(0));
+        assert_eq!(all_zero.and_then(|ticks| ticks_to_ns(ticks, 1.0)), None);
+
+        let poisoned = accumulate_ticks(accumulate_ticks(Some(0), Some(500)), None);
+        assert_eq!(poisoned, None);
+        assert_eq!(accumulate_ticks(poisoned, Some(100)), None);
+        assert_eq!(accumulate_ticks(Some(u128::MAX), Some(1)), None);
+
+        let host_with_zero_tail =
+            accumulate_host_ns(accumulate_host_ns(Some(0), Some(5_000)), Some(0));
+        assert_eq!(host_with_zero_tail.filter(|ns| *ns > 0), Some(5_000));
+        let host_all_zero = accumulate_host_ns(Some(0), Some(0));
+        assert_eq!(host_all_zero.filter(|ns| *ns > 0), None);
+        assert_eq!(accumulate_host_ns(Some(5_000), None), None);
+        assert_eq!(accumulate_host_ns(Some(u64::MAX), Some(1)), None);
+    }
+
+    #[test]
+    fn software_target_preserves_65536_batch_cap() {
+        assert_eq!(max_batch_words(Target::Software), 65_536);
     }
 }

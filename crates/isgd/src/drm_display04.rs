@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const PROVIDER: &str = "drm-sysfs";
+pub(crate) const PROVIDER: &str = "drm-sysfs";
 const MAX_CONNECTORS: usize = 128;
 
 fn invalid() -> io::Error {

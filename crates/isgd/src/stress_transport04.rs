@@ -1,12 +1,13 @@
 //! Supervise one private compute connection independently of the public RPC client.
 use crate::stress04::WorkerRun;
-use crate::stress_physical04::{self, PhysicalScope};
+use crate::stress_physical04::{self, ExitProbe, PhysicalScope};
 use isg_protocol::v04::{
     read_worker_message_async, write_worker_message_async, GpuBinding, StressPlan,
     TerminationReason, WorkerEvent, WorkerRequest,
 };
 use isg_protocol::{ErrorKind, IsgError, IsgResult};
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,9 @@ use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 
 const POLL: Duration = Duration::from_millis(10);
 const WRITE_WAIT: Duration = Duration::from_millis(200);
-const EXIT_GRACE: Duration = Duration::from_millis(500);
+const CLEAN_EXIT_GRACE: Duration = Duration::from_millis(2_000);
+const CANCEL_GRACE: Duration = Duration::from_millis(500);
+const CANCEL_EXIT_GRACE: Duration = Duration::from_millis(1_000);
 const KILL_RETRY: Duration = Duration::from_secs(1);
 
 pub(crate) fn launch(
@@ -214,13 +217,13 @@ async fn exchange(
     run: &WorkerRun,
 ) -> Instant {
     if run.stop_reason().is_some() {
-        return Instant::now() + EXIT_GRACE;
+        return Instant::now() + CANCEL_EXIT_GRACE;
     }
     let binding = plan.binding.clone();
     if let Err(error) = send(writer, &WorkerRequest::Start { run_id, plan }).await {
         run.fail(frame_failure(error));
         // A partially written Start cannot be followed by another frame.
-        return Instant::now() + EXIT_GRACE;
+        return Instant::now() + CANCEL_EXIT_GRACE;
     }
 
     // Keep this single read future, including any partially consumed JSON line,
@@ -229,7 +232,7 @@ async fn exchange(
     tokio::pin!(events);
     let still_reading = tokio::select! {
         result = &mut events => match result {
-            Ok(()) => return Instant::now() + EXIT_GRACE,
+            Ok(()) => return Instant::now() + CLEAN_EXIT_GRACE,
             Err(reason) => {
                 run.fail(reason);
                 false
@@ -237,15 +240,35 @@ async fn exchange(
         },
         () = stop_requested(run) => true,
     };
-    let until = Instant::now() + EXIT_GRACE;
+    let cancel_until = Instant::now() + CANCEL_GRACE;
     let cancel = WorkerRequest::Cancel {
         run_id,
         binding: binding.clone(),
     };
     if send(writer, &cancel).await.is_ok() && still_reading {
-        let _ = timeout_at(until, &mut events).await;
+        let _ = timeout_at(cancel_until, &mut events).await;
     }
-    until
+    Instant::now() + CANCEL_EXIT_GRACE
+}
+
+async fn exit_by_probe<F, Fut>(until: Instant, mut probe: F) -> Option<bool>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = io::Result<ExitProbe>>,
+{
+    loop {
+        let remaining = until.saturating_duration_since(Instant::now());
+        let empty_bus_error = match probe(remaining).await {
+            Ok(ExitProbe::Exited(success)) => return Some(success),
+            Ok(ExitProbe::TransientBusError) => true,
+            Ok(ExitProbe::Running) | Err(_) => false,
+        };
+        let now = Instant::now();
+        if now >= until {
+            return empty_bus_error.then_some(false);
+        }
+        sleep_until(until.min(now + POLL)).await;
+    }
 }
 
 enum Scope {
@@ -266,16 +289,7 @@ impl Scope {
                     .flatten()
                     .map(|status| status.success())
             }
-            Self::Physical(scope) => loop {
-                if let Ok(Some(success)) = scope.try_exit().await {
-                    return Some(success);
-                }
-                let now = Instant::now();
-                if now >= until {
-                    return None;
-                }
-                sleep_until(until.min(now + POLL)).await;
-            },
+            Self::Physical(scope) => exit_by_probe(until, |budget| scope.try_exit(budget)).await,
         }
     }
 
@@ -288,7 +302,6 @@ impl Scope {
 }
 
 async fn reap(mut scope: Scope, run: &WorkerRun, mut until: Instant) {
-    let mut escalated = false;
     loop {
         if let Some(exit_ok) = scope.exit_by(until).await {
             run.cleaned(exit_ok);
@@ -300,11 +313,10 @@ async fn reap(mut scope: Scope, run: &WorkerRun, mut until: Instant) {
         // A wait error may return early. Bound signal retries even if the
         // OS repeatedly declines to report the owned process's exit status.
         sleep_until(until).await;
-        if escalated {
-            run.fail(TerminationReason::WorkerExit);
-        }
+        // Once exit grace has expired, latch fail-closed WorkerExit (preserving
+        // any earlier failure reason) before terminating the worker.
+        run.fail(TerminationReason::WorkerExit);
         let _ = scope.terminate().await;
-        escalated = true;
         until = Instant::now() + KILL_RETRY;
     }
 }
@@ -336,7 +348,9 @@ async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use isg_protocol::v04::{ComputeBackend, GpuVendor};
+    use crate::stress04::StressRuns;
+    use isg_protocol::v04::{ComputeBackend, GpuVendor, StressLookup, StressWorkload};
+    use std::collections::VecDeque;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use tokio::io::AsyncWriteExt;
 
@@ -347,6 +361,55 @@ mod tests {
             generation: 1,
             vendor: GpuVendor::Amd,
         }
+    }
+
+    fn test_plan() -> StressPlan {
+        StressPlan {
+            binding: binding(),
+            workload: StressWorkload::Vram,
+            expected_min_work: 8,
+            timeout_ms: 30_000,
+            seed: 7,
+            require_sim: true,
+        }
+    }
+
+    fn spawn_delayed_exit_fixture(
+        ready: &WorkerEvent,
+        final_event: &WorkerEvent,
+        delay_secs: &str,
+    ) -> Child {
+        let ready_line = serde_json::to_string(ready).unwrap();
+        let final_line = serde_json::to_string(final_event).unwrap();
+        let script =
+            format!("IFS= read -r _; printf '%s\\n%s\\n' \"$1\" \"$2\"; exec sleep {delay_secs}");
+        Command::new("/bin/sh")
+            .args(["-c", &script, "_", &ready_line, &final_line])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    fn start_test_run(plan: &StressPlan) -> (StressRuns, StressLookup, WorkerRun) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut runs = StressRuns::default();
+        runs.set_test_launcher(move |_, _, _, run| {
+            tx.send(run).unwrap();
+            Ok(())
+        });
+        let started = runs.start(plan.clone(), true).unwrap();
+        let run = rx.recv().unwrap();
+        let lookup = StressLookup {
+            binding: started.binding,
+            run_id: started.run_id,
+            require_sim: true,
+        };
+        (runs, lookup, run)
     }
 
     #[test]
@@ -484,5 +547,145 @@ mod tests {
                 Some(!force)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn clean_final_tolerates_post_final_exit_above_500ms_within_clean_grace() {
+        let plan = test_plan();
+        let (runs, lookup, run) = start_test_run(&plan);
+        let ready = WorkerEvent::Ready {
+            run_id: lookup.run_id,
+            binding: plan.binding.clone(),
+            backend: ComputeBackend::Simulator,
+        };
+        let final_event = WorkerEvent::Final {
+            run_id: lookup.run_id,
+            binding: plan.binding.clone(),
+            completed_work: 8,
+            data_errors: 0,
+            reason: TerminationReason::Completed,
+            measurement: None,
+        };
+        let mut child = spawn_delayed_exit_fixture(&ready, &final_event, "0.7");
+        let reader = child.stdout.take().unwrap();
+        let writer = child.stdin.take().unwrap();
+        timeout(
+            Duration::from_secs(5),
+            supervise(
+                reader,
+                writer,
+                Scope::Child(child),
+                lookup.run_id,
+                plan,
+                &run,
+            ),
+        )
+        .await
+        .unwrap();
+        let status = runs.status(&lookup).unwrap();
+        assert_eq!(
+            status.termination_reason,
+            Some(TerminationReason::Completed)
+        );
+        assert!(status.passed());
+        assert_eq!(status.completed_work, 8);
+        assert_eq!(status.data_errors, 0);
+    }
+
+    #[tokio::test]
+    async fn hung_post_final_exit_past_clean_grace_escalates_and_fails_closed() {
+        let plan = test_plan();
+        let (runs, lookup, run) = start_test_run(&plan);
+        let ready = WorkerEvent::Ready {
+            run_id: lookup.run_id,
+            binding: plan.binding.clone(),
+            backend: ComputeBackend::Simulator,
+        };
+        let final_event = WorkerEvent::Final {
+            run_id: lookup.run_id,
+            binding: plan.binding.clone(),
+            completed_work: 8,
+            data_errors: 0,
+            reason: TerminationReason::Completed,
+            measurement: None,
+        };
+        let mut child = spawn_delayed_exit_fixture(&ready, &final_event, "60");
+        let reader = child.stdout.take().unwrap();
+        let writer = child.stdin.take().unwrap();
+        let started_at = Instant::now();
+        timeout(
+            Duration::from_secs(6),
+            supervise(
+                reader,
+                writer,
+                Scope::Child(child),
+                lookup.run_id,
+                plan,
+                &run,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(started_at.elapsed() >= CLEAN_EXIT_GRACE.saturating_sub(Duration::from_millis(50)));
+        let status = runs.status(&lookup).unwrap();
+        assert_eq!(
+            status.termination_reason,
+            Some(TerminationReason::WorkerExit)
+        );
+        assert!(!status.passed());
+        assert_eq!(status.completed_work, 8);
+    }
+
+    #[tokio::test]
+    async fn transient_dbus_error_retries_within_grace_and_fails_closed_at_expiry() {
+        let mut sequence = VecDeque::from([
+            Ok(ExitProbe::Running),
+            Ok(ExitProbe::TransientBusError),
+            Ok(ExitProbe::TransientBusError),
+            Ok(ExitProbe::Exited(true)),
+        ]);
+        let mut calls = 0_usize;
+        let recovered = exit_by_probe(Instant::now() + Duration::from_secs(1), |_| {
+            calls += 1;
+            let next = sequence.pop_front().unwrap();
+            async move { next }
+        })
+        .await;
+        assert_eq!(recovered, Some(true));
+        assert_eq!(calls, 4);
+
+        let mut transient_calls = 0_usize;
+        let expired = exit_by_probe(Instant::now() + Duration::from_millis(250), |_| {
+            transient_calls += 1;
+            async { Ok(ExitProbe::TransientBusError) }
+        })
+        .await;
+        assert_eq!(expired, Some(false));
+        assert!(transient_calls >= 2);
+
+        let mut mixed = VecDeque::from([Ok(ExitProbe::TransientBusError)]);
+        let still_running = exit_by_probe(Instant::now() + Duration::from_millis(250), |_| {
+            let next = mixed.pop_front().unwrap_or(Ok(ExitProbe::Running));
+            async move { next }
+        })
+        .await;
+        assert_eq!(still_running, None);
+
+        let io_err = exit_by_probe(Instant::now() + Duration::from_millis(45), |_| async {
+            Err(io::Error::other("cgroup read failed"))
+        })
+        .await;
+        assert_eq!(io_err, None);
+
+        let mut fail_fast = VecDeque::from([
+            Ok(ExitProbe::TransientBusError),
+            Ok(ExitProbe::Exited(false)),
+        ]);
+        let failed = exit_by_probe(Instant::now() + Duration::from_secs(5), |_| {
+            let next = fail_fast.pop_front().unwrap();
+            async move { next }
+        })
+        .await;
+        assert_eq!(failed, Some(false));
     }
 }

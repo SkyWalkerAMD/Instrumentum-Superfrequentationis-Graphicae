@@ -34,6 +34,8 @@ mod stress04;
 mod stress_physical04;
 #[cfg(target_os = "linux")]
 mod stress_transport04;
+#[cfg(target_os = "linux")]
+mod systemd_bus;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 #[cfg(target_os = "linux")]

@@ -36,6 +36,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -z $previous_gui || -n $previous ]] || fail "the previous desktop package requires the matching previous core"
+scope_test_bin=
+if [[ -n ${ISG_INSTALLED_SCOPE_TEST_BIN:-} ]]; then
+    scope_test_bin=$(realpath -- "$ISG_INSTALLED_SCOPE_TEST_BIN")
+    [[ -f $scope_test_bin && -x $scope_test_bin ]] ||
+        fail "ISG_INSTALLED_SCOPE_TEST_BIN must be an executable file: $ISG_INSTALLED_SCOPE_TEST_BIN"
+fi
 apt_options=()
 dnf_options=()
 offline=${ISG_PACKAGE_OFFLINE:-0}
@@ -454,8 +460,12 @@ unit=$(awk '/^\/(usr\/)?lib\/systemd\/system\/isgd\.service$/' <<< "$paths")
 rule=$(awk '/^\/(usr\/)?lib\/udev\/rules\.d\/70-isg\.rules$/' <<< "$paths")
 sim_template=/usr/share/isg/sim.conf
 sim_doc=/usr/share/doc/isg/sim.conf
+video_template=/usr/share/isg/compute-video-group.conf
+video_doc=/usr/share/doc/isg/compute-video-group.conf
 grep -Fxq -- "$sim_template" <<< "$paths"
+grep -Fxq -- "$video_template" <<< "$paths"
 [[ -f $unit && -f ${unit%/*}/isg-sim.service && -f $rule && -f $sim_template ]]
+[[ -f $video_template && ! -L $video_template && $(stat -c '%a %U %G' "$video_template") = '644 root root' ]]
 for fragment in isgd.service isg-sim.service isg-compute.socket isg-compute@.service; do
     grep -Fxq -- "${unit%/*}/$fragment" <<< "$paths"
     cmp -- "packaging/systemd/$fragment" "${unit%/*}/$fragment"
@@ -463,6 +473,9 @@ done
 cmp -- packaging/udev/70-isg.rules "$rule"
 cmp -- packaging/systemd/sim.conf "$sim_template"
 if [[ -e $sim_doc || -L $sim_doc ]]; then cmp -- "$sim_template" "$sim_doc"; fi
+cmp -- packaging/systemd/compute-video-group.conf "$video_template"
+if [[ -e $video_doc || -L $video_doc ]]; then cmp -- "$video_template" "$video_doc"; fi
+python3 -B scripts/check-systemd-units.py "${unit%/*}" --video-dropin "$video_template"
 desktop=/usr/share/applications/isg-gui.desktop
 icon=/usr/share/icons/hicolor/scalable/apps/isg-gui.svg
 metainfo=/usr/share/metainfo/io.github.skywalkeramd.isg.metainfo.xml
@@ -522,7 +535,7 @@ gui_roundtrip() {
         cmp -- "$file" "${source_of[$file]}"
     done
     for file in /usr/sbin/isgd /usr/bin/isgctl /usr/bin/isg-sim "$provider_helper" "$worker" "$unit" "$rule" "$sim_template" \
-            "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service"; do
+            "$video_template" "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service"; do
         if grep -Fxq "$file" <<< "$gui_paths"; then fail "desktop package owns core file $file"; fi
     done
     [[ $(stat -c '%a %U %G' /usr/bin/isg-gui) = '755 root root' ]]
@@ -563,6 +576,10 @@ if [[ -n $mode ]]; then
     start_installed_sim
     verify_active_sim
     python3 -B scripts/test-installed-compute.py
+    if [[ -n $scope_test_bin ]]; then
+        env LC_ALL=C TMPDIR="$work" "$scope_test_bin" \
+            --ignored --exact stress_physical04::tests::packaged_scope_confirms_clean_exit_without_dispatching_gpu_work --nocapture
+    fi
     if [[ $mode = --enforcing ]]; then python3 -B packaging/selinux/check-compute-policy.py; fi
     isgctl --json probe-caps > "$work/caps.json"
     isg-sim inspect --socket /run/isg-sim/device.sock > "$work/observed.json"
@@ -612,6 +629,14 @@ PY
         fi
         python3 -B scripts/test-package-audit.py --start-runtime "$audit_tag" "$audit_dir" "$core" "$bindir"
         bash scripts/test-installed-provider.sh --steady-audit "$audit_tag" "$audit_dir" || audit_ok=0
+        if [[ $audit_ok = 1 ]]; then
+            verify_active_sim
+            python3 -B scripts/test-installed-compute.py || audit_ok=0
+            if [[ -n $scope_test_bin ]]; then
+                env LC_ALL=C TMPDIR="$work" "$scope_test_bin" \
+                    --ignored --exact stress_physical04::tests::packaged_scope_confirms_clean_exit_without_dispatching_gpu_work --nocapture || audit_ok=0
+            fi
+        fi
         python3 -B scripts/test-package-audit.py --end-runtime "$audit_tag" "$audit_dir" || audit_ok=0
         if [[ -n $audit_dbus ]]; then
             python3 -B scripts/test-package-audit.py --runtime-marker "$audit_tag" "$audit_dir" managed-end
@@ -642,7 +667,7 @@ verify_removed() {
         grep -Fxq dpkg <<< "$inventory" || fail "could not verify the dpkg status database inventory"
     fi
     if grep -Ex 'isg|isg-gui' <<< "$inventory"; then fail "ISG package database record survived removal"; fi
-    for file in "${owned_files[@]}" "${gui_files[@]}" "$provider_helper" "$unit" "${unit%/*}/isg-sim.service"; do
+    for file in "${owned_files[@]}" "${gui_files[@]}" "$provider_helper" "$unit" "${unit%/*}/isg-sim.service" "$video_template" "$video_doc"; do
         [[ ! -e $file && ! -L $file ]] || fail "$file survived removal"
     done
     sha256sum --quiet --check "$work/marker.sha256"
@@ -731,7 +756,7 @@ if [[ -n $previous ]]; then
     else
         [[ ! -e $provider_helper && ! -L $provider_helper ]] || fail "0.3 provider helper survived downgrade to 0.2"
     fi
-    for file in "$worker" "$compute_socket" "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service"; do
+    for file in "$worker" "$compute_socket" "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service" "$video_template" "$video_doc"; do
         [[ ! -e $file && ! -L $file ]] || fail "0.4 compute payload survived downgrade: $file"
     done
     if [[ -n $mode ]]; then

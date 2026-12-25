@@ -1,9 +1,12 @@
-use super::{frame, ok, single, subsequent_request, success, SocketFixture, BDF};
+use super::{frame, offline, ok, single, subsequent_request, success, SocketFixture, BDF};
 use isg_protocol::MAX_FRAME;
 use serde_json::{json, Value};
+use std::fs;
 use std::io::Read;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::Output;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const RUN_ID: u64 = u64::MAX;
 const RUN_ARG: &str = "18446744073709551615";
@@ -72,6 +75,44 @@ fn status(reason: Option<&str>, work: u64, passed: bool) -> Value {
         "expected_min_work":32, "completed_work":work, "data_errors":0,
         "termination_reason":reason, "vram_gib_s":null, "interconnect_gb_s":null,
         "backend":"simulator", "measurement":null, "passed":passed})
+}
+
+fn hardware_status(reason: Option<&str>, work: u64, passed: bool) -> Value {
+    json!({"run_id":RUN_ID, "binding":binding(), "simulated":false, "workload":"interconnect",
+        "expected_min_work":32, "completed_work":work, "data_errors":0,
+        "termination_reason":reason, "vram_gib_s":null, "interconnect_gb_s":null,
+        "backend":"vulkan_hardware", "measurement":null, "passed":passed})
+}
+
+fn whoami_reply(sim_mode: bool) -> Value {
+    json!({"can_write":true, "effective_role":"administrator", "sim_mode":sim_mode})
+}
+
+struct TempBindingFile {
+    path: PathBuf,
+}
+
+impl TempBindingFile {
+    fn new(value: &Value) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "isgctl-v04-wire-binding-{}-{}.json",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        Self { path }
+    }
+
+    fn at_arg(&self) -> String {
+        format!("@{}", self.path.display())
+    }
+}
+
+impl Drop for TempBindingFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 fn stress(
@@ -373,4 +414,352 @@ fn stress_lookup_rejects_another_binding_run_mode_or_inconsistent_verdict() {
             path,
         );
     }
+}
+
+#[test]
+fn saved_binding_bypasses_live_observations_for_inline_file_and_stdin_inputs() {
+    let fixture = SocketFixture::new();
+    let raw_binding = binding();
+    let saved_hw_job = hardware_status(None, 0, false);
+    let saved_sim_job = status(None, 0, false);
+    let binding_file = TempBindingFile::new(&raw_binding);
+    let hw_job_file = TempBindingFile::new(&saved_hw_job);
+    let sim_job_file = TempBindingFile::new(&saved_sim_job);
+
+    let raw_inline = serde_json::to_string(&raw_binding).unwrap();
+    let hw_inline = serde_json::to_string(&saved_hw_job).unwrap();
+    let binding_at = binding_file.at_arg();
+    let hw_job_at = hw_job_file.at_arg();
+    let sim_job_at = sim_job_file.at_arg();
+
+    let hw_lost = hardware_status(Some("device_lost"), 17, false);
+    let sim_cancelled = status(Some("cancelled"), 11, false);
+
+    for (operation, method, require_sim, sim_mode, source, expected) in [
+        (
+            "status",
+            "stress.status",
+            false,
+            false,
+            raw_inline.as_str(),
+            &hw_lost,
+        ),
+        (
+            "status",
+            "stress.status",
+            false,
+            false,
+            hw_job_at.as_str(),
+            &hw_lost,
+        ),
+        (
+            "cancel",
+            "stress.cancel",
+            false,
+            false,
+            hw_inline.as_str(),
+            &hw_lost,
+        ),
+        (
+            "cancel",
+            "stress.cancel",
+            true,
+            true,
+            binding_at.as_str(),
+            &sim_cancelled,
+        ),
+        (
+            "status",
+            "stress.status",
+            true,
+            true,
+            sim_job_at.as_str(),
+            &sim_cancelled,
+        ),
+    ] {
+        let mut args = lookup(operation, require_sim);
+        args.extend(["--binding", source]);
+        let output = fixture.run(&args, |first, stream| {
+            assert_eq!(
+                first,
+                json!({"jsonrpc":"2.0", "id":1, "method":"whoami", "params":{}})
+            );
+            ok(stream, whoami_reply(sim_mode));
+            let second = subsequent_request(stream);
+            assert_eq!(
+                second,
+                json!({"jsonrpc":"2.0", "id":2, "method":method, "params":job(require_sim)})
+            );
+            frame(stream, &json!({"jsonrpc":"2.0", "id":2, "result":expected}));
+        });
+        success(&output);
+        assert_eq!(single(&output), *expected);
+    }
+
+    let mut stdin_args = lookup("status", false);
+    stdin_args.extend(["--binding", "-"]);
+    let stdin_output = fixture.run_stdin(
+        &stdin_args,
+        serde_json::to_string(&saved_hw_job).unwrap().as_bytes(),
+        |first, stream| {
+            assert_eq!(
+                first,
+                json!({"jsonrpc":"2.0", "id":1, "method":"whoami", "params":{}})
+            );
+            ok(stream, whoami_reply(false));
+            let second = subsequent_request(stream);
+            assert_eq!(
+                second,
+                json!({"jsonrpc":"2.0", "id":2, "method":"stress.status", "params":job(false)})
+            );
+            frame(stream, &json!({"jsonrpc":"2.0", "id":2, "result":&hw_lost}));
+        },
+    );
+    success(&stdin_output);
+    assert_eq!(single(&stdin_output), hw_lost);
+}
+
+#[test]
+fn saved_binding_rejects_local_mismatches_before_connecting() {
+    let fixture = SocketFixture::new();
+    let mut wrong_bdf = binding();
+    wrong_bdf["bdf"] = json!(SECOND_BDF);
+    let mut zero_generation = binding();
+    zero_generation["generation"] = json!(0);
+    let mut unknown_field = binding();
+    unknown_field["unexpected"] = json!(true);
+    let mut wrong_run_id = status(None, 0, false);
+    wrong_run_id["run_id"] = json!(RUN_ID - 1);
+    let mut wrong_status_bdf = status(None, 0, false);
+    wrong_status_bdf["binding"]["bdf"] = json!(SECOND_BDF);
+    let hw_job = hardware_status(None, 0, false);
+    let mut bad_passed = status(None, 0, false);
+    bad_passed["passed"] = json!(true);
+
+    let wrong_run_file = TempBindingFile::new(&wrong_run_id);
+    let wrong_run_at = wrong_run_file.at_arg();
+    let missing_at = format!("@{}", fixture.dir.join("missing.json").display());
+
+    let cases = [
+        ("status", false, serde_json::to_string(&wrong_bdf).unwrap()),
+        (
+            "cancel",
+            false,
+            serde_json::to_string(&zero_generation).unwrap(),
+        ),
+        (
+            "status",
+            false,
+            serde_json::to_string(&unknown_field).unwrap(),
+        ),
+        ("status", true, wrong_run_at),
+        (
+            "cancel",
+            true,
+            serde_json::to_string(&wrong_status_bdf).unwrap(),
+        ),
+        ("status", true, serde_json::to_string(&hw_job).unwrap()),
+        ("status", true, serde_json::to_string(&bad_passed).unwrap()),
+        ("status", false, missing_at),
+    ];
+
+    for (operation, require_sim, source) in &cases {
+        let mut args = lookup(operation, *require_sim);
+        args.extend(["--binding", source.as_str()]);
+        let output = offline(&fixture, &args);
+        assert!(!output.status.success(), "{operation} {source}: {output:?}");
+        assert_eq!(
+            single(&output)["source"],
+            "input",
+            "{operation} {source}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn saved_binding_checks_whoami_mode_and_reply_identity_before_accepting() {
+    let fixture = SocketFixture::new();
+    let sim_job_file = TempBindingFile::new(&status(None, 0, false));
+    let sim_job_at = sim_job_file.at_arg();
+    let raw_binding = serde_json::to_string(&binding()).unwrap();
+
+    // --sim against a hardware daemon must fail on whoami before sending stress.status/cancel.
+    for (operation, source) in [
+        ("status", sim_job_at.as_str()),
+        ("cancel", raw_binding.as_str()),
+    ] {
+        let mut args = lookup(operation, true);
+        args.extend(["--binding", source]);
+        let output = fixture.run(&args, |first, stream| {
+            assert_eq!(
+                first,
+                json!({"jsonrpc":"2.0", "id":1, "method":"whoami", "params":{}})
+            );
+            ok(stream, whoami_reply(false));
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0, "{operation}");
+        });
+        protocol_error(&output, operation);
+    }
+
+    // Even when whoami succeeds, a mismatched StressStatus reply is still rejected.
+    let wrong_mode = status(Some("cancelled"), 12, false);
+    let mut wrong_run = hardware_status(Some("cancelled"), 12, false);
+    wrong_run["run_id"] = json!(RUN_ID - 1);
+    let mut wrong_binding = hardware_status(Some("cancelled"), 12, false);
+    wrong_binding["binding"]["generation"] = json!(GENERATION - 1);
+    for (case, bad_reply) in [
+        ("whoami mode mismatch on reply", wrong_mode),
+        ("wrong run_id on saved-binding reply", wrong_run),
+        ("wrong binding on saved-binding reply", wrong_binding),
+    ] {
+        let mut args = lookup("status", false);
+        args.extend(["--binding", raw_binding.as_str()]);
+        let output = fixture.run(&args, |first, stream| {
+            assert_eq!(
+                first,
+                json!({"jsonrpc":"2.0", "id":1, "method":"whoami", "params":{}})
+            );
+            ok(stream, whoami_reply(false));
+            let second = subsequent_request(stream);
+            assert_eq!(second["method"], "stress.status");
+            frame(
+                stream,
+                &json!({"jsonrpc":"2.0", "id":2, "result":bad_reply}),
+            );
+        });
+        protocol_error(&output, case);
+    }
+}
+
+#[test]
+fn stress_resolve_falls_back_to_inventory_only_on_non_fatal_sensor_or_frame_errors() {
+    let fixture = SocketFixture::new();
+    let expected = status(Some("completed"), 32, true);
+    for error in [
+        json!({"code":-32603, "message":GPU_LIMIT, "data":{"kind":"gpu_observations_frame_limit"}}),
+        json!({"code":-32013, "message":"hwmon sensor read failed"}),
+        json!({"code":-32001, "message":"sensor provider unavailable"}),
+        json!({"code":-32011, "message":"sensor read timed out"}),
+    ] {
+        let output = fixture.run(&lookup("status", true), |first, stream| {
+            assert_eq!(first, query(Some(BDF), true));
+            frame(stream, &json!({"jsonrpc":"2.0", "id":1, "error":error}));
+            answer_next(
+                stream,
+                gpu_query(2, "gpu.inventory", Some(BDF), true),
+                inventory(true),
+            );
+            answer_next(
+                stream,
+                json!({"jsonrpc":"2.0", "id":3, "method":"stress.status", "params":job(true)}),
+                expected.clone(),
+            );
+        });
+        success(&output);
+        assert_eq!(single(&output), expected);
+    }
+
+    // Inventory fallback must never accept another BDF, readings, or a hardware mode under --sim.
+    for (label, bad_inventory) in [
+        (
+            "another BDF",
+            json!({"simulated":true, "devices":[
+                {"binding":{"bdf":SECOND_BDF, "uuid":"GPU-other", "generation":GENERATION, "vendor":"nvidia"},
+                    "provider":"fixture", "readings":[]}
+            ]}),
+        ),
+        (
+            "inventory with readings",
+            json!({"simulated":true, "devices":[card(BDF, 1)]}),
+        ),
+        ("wrong simulator mode", inventory(false)),
+    ] {
+        let output = fixture.run(&lookup("status", true), |first, stream| {
+            assert_eq!(first, query(Some(BDF), true));
+            frame(
+                stream,
+                &json!({"jsonrpc":"2.0", "id":1, "error":{"code":-32013, "message":"sensor io"}}),
+            );
+            answer_next(
+                stream,
+                gpu_query(2, "gpu.inventory", Some(BDF), true),
+                bad_inventory,
+            );
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0, "{label}");
+        });
+        protocol_error(&output, label);
+    }
+}
+
+#[test]
+fn stress_lookup_fails_closed_on_device_lost_and_fatal_errors_without_inventory_fallback() {
+    let fixture = SocketFixture::new();
+    let lost = json!({
+        "code": -32005,
+        "message": format!("GPU {BDF} is absent"),
+        "data": {"kind": "device_lost"}
+    });
+
+    for operation in ["status", "cancel"] {
+        let output = fixture.run(&lookup(operation, false), |first, stream| {
+            assert_eq!(first, query(Some(BDF), false));
+            frame(stream, &json!({"jsonrpc":"2.0", "id":1, "error":lost}));
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0, "{operation} -32005");
+        });
+        assert!(!output.status.success());
+        let body = single(&output);
+        assert_eq!(body["source"], "daemon");
+        assert_eq!(body["error"]["code"], -32005);
+        assert_eq!(body["error"]["data"], json!({"kind": "device_lost"}));
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--binding @job.json"),
+            "{operation}: {body}"
+        );
+    }
+
+    // Empty observation list also fails closed with the --binding hint and no inventory retry.
+    let empty_output = fixture.run(&lookup("status", false), |first, stream| {
+        assert_eq!(first, query(Some(BDF), false));
+        ok(stream, json!({"simulated":false, "devices":[]}));
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    });
+    assert!(!empty_output.status.success());
+    let empty_body = single(&empty_output);
+    assert_eq!(empty_body["source"], "input");
+    assert!(
+        empty_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--binding @job.json"),
+        "{empty_body}"
+    );
+
+    // Permission (-32003) and MethodNotFound (-32601) never fall back and never append a binding hint.
+    for error in [
+        json!({"code":-32003, "message":"this request requires a simulated daemon"}),
+        json!({"code":-32601, "message":"unknown method"}),
+    ] {
+        let output = fixture.run(&lookup("status", true), |first, stream| {
+            assert_eq!(first, query(Some(BDF), true));
+            frame(stream, &json!({"jsonrpc":"2.0", "id":1, "error":error}));
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        assert!(!output.status.success());
+        assert_eq!(single(&output), json!({"error":error, "source":"daemon"}));
+    }
+
+    // stress start on -32005 fails closed without inventory fallback and without a --binding hint.
+    let start_lost = fixture.run(START, |first, stream| {
+        assert_eq!(first, query(Some(BDF), true));
+        frame(stream, &json!({"jsonrpc":"2.0", "id":1, "error":lost}));
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    });
+    assert!(!start_lost.status.success());
+    assert_eq!(
+        single(&start_lost),
+        json!({"error":lost, "source":"daemon"})
+    );
 }

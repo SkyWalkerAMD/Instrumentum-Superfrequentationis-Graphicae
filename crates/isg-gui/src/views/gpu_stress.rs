@@ -172,6 +172,18 @@ impl GpuPanel {
         store.select_gpu(self.selected.as_ref());
     }
 
+    fn retains_run(&self, simulated: bool) -> bool {
+        self.selected.as_ref().is_some_and(|selected| {
+            matches!(
+                self.run.phase(),
+                StressPhase::Running | StressPhase::CancelPending | StressPhase::Terminal
+            ) && self
+                .run
+                .latest()
+                .is_some_and(|status| status.simulated == simulated && &status.binding == selected)
+        })
+    }
+
     fn lose_connection(&mut self) {
         for (_, (ticket, dispatch)) in std::mem::take(&mut self.tickets) {
             if dispatch.attempted() {
@@ -276,6 +288,11 @@ impl GpuPanel {
         if self.connection != connection {
             self.lose_connection();
             self.connection = connection;
+            if let Some((_, simulated)) = connection {
+                if self.retains_run(simulated) {
+                    store.select_gpu(self.selected.as_ref());
+                }
+            }
         }
         let Some((_, simulated)) = connection else {
             return;
@@ -304,12 +321,21 @@ impl GpuPanel {
                             .filter(|b| self.devices.contains(b))
                             .cloned()
                     };
-                    if next.is_some() {
-                        self.initial_selection = false;
+                    if next.is_none() && self.retains_run(simulated) {
+                        self.verified = false;
+                        self.observation = None;
+                        self.sample_times.clear();
+                        self.clock_bounds.clear();
+                        self.observation_due = None;
+                        self.displayed = None;
+                    } else {
+                        if next.is_some() {
+                            self.initial_selection = false;
+                        }
+                        // An exact binding can still move from a simulated to a hardware connection.
+                        self.run.select(next.as_ref(), simulated);
+                        self.change_selection(store, next);
                     }
-                    // An exact binding can still move from a simulated to a hardware connection.
-                    self.run.select(next.as_ref(), simulated);
-                    self.change_selection(store, next);
                 }
                 Err(error) => {
                     self.verified = false;
@@ -347,19 +373,25 @@ impl GpuPanel {
                 self.verified = false;
             }
         }
-        let Some(binding) = self.selected.as_ref().filter(|_| self.verified) else {
-            return;
-        };
-        if self.observation_due.is_none_or(|t| now >= t)
-            && !store.gpu_pending(GpuMethod::Observation)
-        {
-            self.observation_due = Some(now + TELEMETRY_INTERVAL);
-            if let Err(error) = store.request_gpu(GpuRequest::Observation(binding.clone())) {
-                self.observation_error = Some(rpc_message(error));
-                self.observation = None;
+        if let Some(binding) = self.selected.as_ref().filter(|_| self.verified) {
+            if self.observation_due.is_none_or(|t| now >= t)
+                && !store.gpu_pending(GpuMethod::Observation)
+            {
+                self.observation_due = Some(now + TELEMETRY_INTERVAL);
+                if let Err(error) = store.request_gpu(GpuRequest::Observation(binding.clone())) {
+                    self.observation_error = Some(rpc_message(error));
+                    self.observation = None;
+                }
             }
         }
-        if self.run.can_poll() && self.status_due.is_none_or(|t| now >= t) {
+        if self.run.can_poll()
+            && self
+                .run
+                .latest()
+                .is_some_and(|status| status.simulated == simulated)
+            && self.status_due.is_none_or(|t| now >= t)
+            && !store.gpu_pending(GpuMethod::Status)
+        {
             self.status_due = Some(now + STATUS_INTERVAL);
             if let Ok((ticket, lookup)) = self.run.begin_status() {
                 self.submit(store, GpuMethod::Status, ticket, GpuRequest::Status(lookup));
@@ -404,10 +436,15 @@ impl GpuPanel {
         ui.horizontal_wrapped(|ui| {
             let label = ui.strong("GPU");
             ComboBox::from_id_salt("gpu-observation-device")
-                .selected_text(self.selected.as_ref().map_or_else(
-                    || "Select GPU".into(),
-                    |b| format!("{} · {}", vendor(b), b.bdf),
-                ))
+                .selected_text(
+                    self.selected
+                        .as_ref()
+                        .filter(|_| self.verified)
+                        .map_or_else(
+                            || "Select GPU".into(),
+                            |b| format!("{} · {}", vendor(b), b.bdf),
+                        ),
+                )
                 .show_ui(ui, |ui| {
                     for binding in &self.devices {
                         if ui
@@ -447,6 +484,11 @@ impl GpuPanel {
             }
             if let Some(error) = &self.observation_error {
                 ui.colored_label(ui.visuals().warn_fg_color, error);
+            }
+            if self.run.phase() != StressPhase::Idle || self.run.error().is_some() {
+                ui.separator();
+                ui.heading("Standalone stress");
+                self.show_result(ui);
             }
             return;
         };
@@ -619,7 +661,7 @@ impl GpuPanel {
         let Some(status) = self.run.latest() else {
             return;
         };
-        if self.connection.is_none() {
+        if self.connection.is_none() || !self.verified {
             ui.small(format!(
                 "{} · {} · Generation {} · UUID {}",
                 if status.simulated {
@@ -690,6 +732,308 @@ impl GpuPanel {
                 reason_name(reason),
                 if passed { "Passed" } else { "Did not pass" }
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod unverified_poll_tests {
+    use super::*;
+    use crate::state::{Queued, Route};
+    use egui::{
+        CentralPanel, Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect,
+    };
+    use isg_protocol::{EffectiveRole, GpuObservations, StressLookup, StressStatus, WhoAmI};
+
+    const RUN_ID: u64 = 77;
+
+    fn card(generation: u64) -> GpuBinding {
+        GpuBinding {
+            bdf: "0000:47:00.0".parse().unwrap(),
+            uuid: None,
+            generation,
+            vendor: GpuVendor::Amd,
+        }
+    }
+
+    fn painted_texts(frame: &FullOutput) -> Vec<&str> {
+        frame
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if shape.clip_rect.intersects(text.visual_bounding_rect()) =>
+                {
+                    Some(text.galley.text())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn click_label(ctx: &Context, panel: &mut GpuPanel, store: &mut Store, name: &str) {
+        let _ = render(ctx, panel, store, vec![]);
+        let frame = render(ctx, panel, store, vec![]);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if shape.clip_rect.intersects(text.visual_bounding_rect())
+                        && text.galley.text() == name =>
+                {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing label {name:?}"));
+        for pressed in [true, false] {
+            let _ = render(
+                ctx,
+                panel,
+                store,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    fn render(
+        ctx: &Context,
+        panel: &mut GpuPanel,
+        store: &mut Store,
+        events: Vec<Event>,
+    ) -> FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1120.0, 950.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| panel.show(ui, store));
+            },
+        )
+    }
+
+    fn take_method(store: &mut Store, method: &str) -> Queued {
+        let queued = store
+            .next_call(Instant::now())
+            .unwrap_or_else(|| panic!("expected queued {method}"));
+        assert_eq!(queued.call.method, method);
+        assert!(matches!(&queued.route, Route::Gpu(_)));
+        queued
+    }
+
+    fn setup_active_run(simulated: bool) -> (Context, GpuPanel, Store, StressStatus) {
+        let ctx = Context::default();
+        let mut store = Store::new(false);
+        store.online(
+            1,
+            Ok(WhoAmI {
+                can_write: true,
+                effective_role: EffectiveRole::Administrator,
+                sim_mode: simulated,
+            }),
+        );
+        let mut panel = GpuPanel::default();
+        let binding = card(41);
+
+        let _ = render(&ctx, &mut panel, &mut store, vec![]);
+        let inv = take_method(&mut store, "gpu.inventory");
+        store.complete(
+            inv,
+            Ok(serde_json::to_value(GpuObservations {
+                simulated,
+                devices: vec![GpuObservation {
+                    binding: binding.clone(),
+                    provider: "fixture-amd".into(),
+                    readings: vec![],
+                }],
+            })
+            .unwrap()),
+            Instant::now(),
+        );
+        panel.inventory_due = Some(Instant::now() + Duration::from_secs(3600));
+
+        let _ = render(&ctx, &mut panel, &mut store, vec![]);
+        let obs = take_method(&mut store, "gpu.observations");
+        store.complete(
+            obs,
+            Ok(serde_json::to_value(GpuObservations {
+                simulated,
+                devices: vec![GpuObservation {
+                    binding: binding.clone(),
+                    provider: "fixture-amd".into(),
+                    readings: vec![],
+                }],
+            })
+            .unwrap()),
+            Instant::now(),
+        );
+        panel.observation_due = Some(Instant::now() + Duration::from_secs(3600));
+
+        let _ = render(&ctx, &mut panel, &mut store, vec![]);
+        click_label(&ctx, &mut panel, &mut store, "Start stress");
+        let start = take_method(&mut store, "stress.start");
+        let plan: StressPlan = serde_json::from_value(start.call.params.clone()).unwrap();
+        let mut status = StressStatus::new(RUN_ID, &plan, simulated);
+        status.completed_work = 64;
+        store.complete(
+            start,
+            Ok(serde_json::to_value(&status).unwrap()),
+            Instant::now(),
+        );
+        panel.status_due = Some(Instant::now() + Duration::from_secs(3600));
+        let _ = render(&ctx, &mut panel, &mut store, vec![]);
+        assert!(panel.verified);
+        assert_eq!(panel.run.phase(), StressPhase::Running);
+        assert!(store.next_call(Instant::now()).is_none());
+        (ctx, panel, store, status)
+    }
+
+    #[test]
+    fn active_run_continues_polling_after_observation_error_and_inventory_loss_until_terminal() {
+        for (reason, expected_verdict, complete_work) in [
+            (
+                TerminationReason::DeviceLost,
+                "Device lost · Did not pass",
+                128,
+            ),
+            (
+                TerminationReason::Cancelled,
+                "Cancelled · Did not pass",
+                128,
+            ),
+            (
+                TerminationReason::Completed,
+                "Completed · Passed",
+                1_048_576,
+            ),
+        ] {
+            let (ctx, mut panel, mut store, mut status) = setup_active_run(true);
+
+            // Observation fails (GPU lost) -> sets verified=false and triggers inventory refresh.
+            panel.observation_due = None;
+            let _ = render(&ctx, &mut panel, &mut store, vec![]);
+            let obs = take_method(&mut store, "gpu.observations");
+            store.complete(
+                obs,
+                Err(RpcError::new(-32005, "GPU 0000:47:00.0 is absent")),
+                Instant::now(),
+            );
+
+            // Next sync runs while !verified: queues Inventory AND retains active run polling.
+            panel.status_due = None;
+            let frame = render(&ctx, &mut panel, &mut store, vec![]);
+            assert!(!panel.verified);
+            let texts = painted_texts(&frame);
+            assert!(!texts.contains(&"Start stress"));
+            assert!(texts.contains(&"Running"));
+
+            let inv = take_method(&mut store, "gpu.inventory");
+            let first_poll = take_method(&mut store, "stress.status");
+            assert_eq!(
+                serde_json::from_value::<StressLookup>(first_poll.call.params.clone()).unwrap(),
+                StressLookup {
+                    binding: card(41),
+                    run_id: RUN_ID,
+                    require_sim: true,
+                }
+            );
+
+            // Inventory reports the GPU disappeared (empty devices) before poll completes.
+            store.complete(
+                inv,
+                Ok(serde_json::to_value(GpuObservations {
+                    simulated: true,
+                    devices: vec![],
+                })
+                .unwrap()),
+                Instant::now(),
+            );
+            panel.inventory_due = Some(Instant::now() + Duration::from_secs(3600));
+            let _ = render(&ctx, &mut panel, &mut store, vec![]);
+            assert!(!panel.verified);
+            assert_eq!(panel.run.phase(), StressPhase::Running);
+
+            // Non-terminal status reply arrives; polling must keep going while !verified.
+            status.completed_work = 128;
+            store.complete(
+                first_poll,
+                Ok(serde_json::to_value(&status).unwrap()),
+                Instant::now(),
+            );
+            panel.status_due = None;
+            let _ = render(&ctx, &mut panel, &mut store, vec![]);
+            let final_poll = take_method(&mut store, "stress.status");
+
+            // Terminal receipt arrives; polling stops and verdict is rendered while !verified.
+            status.completed_work = complete_work;
+            status.termination_reason = Some(reason);
+            store.complete(
+                final_poll,
+                Ok(serde_json::to_value(&status).unwrap()),
+                Instant::now(),
+            );
+            panel.status_due = None;
+            let _ = render(&ctx, &mut panel, &mut store, vec![]);
+            let terminal = render(&ctx, &mut panel, &mut store, vec![]);
+            assert!(!panel.run.can_poll());
+            assert_eq!(panel.run.phase(), StressPhase::Terminal);
+            assert!(store.next_call(Instant::now()).is_none());
+            let terminal_texts = painted_texts(&terminal);
+            assert!(
+                terminal_texts.contains(&"Final status"),
+                "{terminal_texts:?}"
+            );
+            assert!(
+                terminal_texts.contains(&expected_verdict),
+                "{expected_verdict} not in {terminal_texts:?}"
+            );
+            assert!(!terminal_texts.contains(&"Start stress"));
+
+            // Subsequent inventory refresh with a replacement GPU preserves the terminal receipt
+            // until the operator explicitly selects the replacement GPU.
+            let replacement = card(42);
+            panel.inventory_due = None;
+            let _ = render(&ctx, &mut panel, &mut store, vec![]);
+            let inv2 = take_method(&mut store, "gpu.inventory");
+            store.complete(
+                inv2,
+                Ok(serde_json::to_value(GpuObservations {
+                    simulated: true,
+                    devices: vec![GpuObservation {
+                        binding: replacement.clone(),
+                        provider: "fixture-amd".into(),
+                        readings: vec![],
+                    }],
+                })
+                .unwrap()),
+                Instant::now(),
+            );
+            panel.inventory_due = Some(Instant::now() + Duration::from_secs(3600));
+            let after_replace = render(&ctx, &mut panel, &mut store, vec![]);
+            let after_texts = painted_texts(&after_replace);
+            assert!(after_texts.contains(&expected_verdict), "{after_texts:?}");
+            assert!(after_texts.contains(&"Select GPU"), "{after_texts:?}");
+            assert!(store.next_call(Instant::now()).is_none());
+
+            // Selecting the replacement GPU clears the old terminal run and re-verifies selection.
+            click_label(&ctx, &mut panel, &mut store, "Select GPU");
+            click_label(&ctx, &mut panel, &mut store, "AMD · 0000:47:00.0");
+            let selected = render(&ctx, &mut panel, &mut store, vec![]);
+            assert!(panel.verified);
+            assert_eq!(panel.selected, Some(replacement));
+            assert_eq!(panel.run.phase(), StressPhase::Idle);
+            assert!(painted_texts(&selected).contains(&"Generation 42 · UUID unavailable"));
         }
     }
 }

@@ -419,7 +419,11 @@ pub(crate) async fn stop(group: (watch::Sender<bool>, Vec<JoinHandle<()>>)) {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+    use isg_amdgpu::{AmdObserver, SimAmd};
+    use isg_nvml_hal::GpuBackend;
+    use isg_sim::{Program, VirtualHardware};
     use std::os::unix::fs::{symlink, PermissionsExt};
+
     #[test]
     fn provider_unit_trusted_path_components() {
         let image = fs::canonicalize("/usr/bin/true").unwrap();
@@ -435,5 +439,155 @@ mod path_tests {
         }
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o775)).unwrap();
         assert!(trusted_executable(&alias).is_err());
+    }
+
+    fn mixed_case(name: &str) -> String {
+        name.chars()
+            .enumerate()
+            .map(|(index, ch)| {
+                if index % 2 == 0 {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_providers_from_all_crates_are_denied_by_plugin_binding() {
+        let mut emitted = BTreeSet::new();
+        // Physical host adapters without live PCI hardware in unit tests.
+        emitted.insert("nvml".to_owned());
+        emitted.insert("hid-psu".to_owned());
+        emitted.insert(crate::drm_display04::PROVIDER.to_owned());
+
+        // Simulated NVML, HID PSU, scanner, tachometer, and PCIe emitters.
+        let sim_dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let mut sim = VirtualHardware::open(sim_dir.path(), "modern-pair", 570).unwrap();
+        let caps = sim.devices().unwrap();
+        let identity = caps[0].identity.clone();
+        sim.program(
+            &identity.bdf,
+            &Program::Capture {
+                stream: "fan0.mechanical_rpm".into(),
+                value: 1800.0,
+            },
+        )
+        .unwrap();
+        for reading in sim.readings(&identity.bdf, 1, 1).unwrap() {
+            emitted.insert(reading.key.provider);
+        }
+        for reading in sim.observe_gpu(&identity, 1, 1).unwrap() {
+            emitted.insert(reading.key.provider);
+        }
+
+        // Simulated AMD emitter.
+        let sim_amd = SimAmd::new(1).observe(1, 1);
+        emitted.insert(sim_amd.provider);
+        for reading in sim_amd.readings {
+            emitted.insert(reading.key.provider);
+        }
+
+        // Physical AMD sysfs emitter via synthetic sysfs fixture.
+        let sys_dir = tempfile::tempdir().unwrap();
+        let sys = sys_dir.path();
+        let pci_devices = sys.join("bus/pci/devices");
+        let driver = sys.join("bus/pci/drivers/amdgpu");
+        let device = sys.join("devices/0000:42:00.0");
+        fs::create_dir_all(&pci_devices).unwrap();
+        fs::create_dir_all(&driver).unwrap();
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("vendor"), "0x1002\n").unwrap();
+        fs::write(device.join("device"), "0x744c\n").unwrap();
+        fs::write(device.join("class"), "0x030000\n").unwrap();
+        symlink(&driver, device.join("driver")).unwrap();
+        symlink(&device, pci_devices.join("0000:42:00.0")).unwrap();
+        let mut amd = AmdObserver::with_root(sys);
+        let amd_bindings = amd.enumerate().unwrap();
+        assert_eq!(amd_bindings.len(), 1);
+        let amd_obs = amd.observe(&amd_bindings[0], 1, 1).unwrap();
+        emitted.insert(amd_obs.provider);
+        for reading in amd_obs.readings {
+            emitted.insert(reading.key.provider);
+        }
+
+        for expected in [
+            "nvml",
+            "hid-psu",
+            "sim.nvml",
+            "sim.hid-psu",
+            "sim.tachometer",
+            "sim.scanner",
+            "sim.pcie",
+            "amdgpu-sysfs",
+            "sim-amdgpu",
+            "drm-sysfs",
+        ] {
+            assert!(
+                emitted.contains(expected),
+                "expected native provider {expected} to be sampled by cross-crate guard"
+            );
+        }
+
+        for provider in &emitted {
+            for candidate in [
+                provider.clone(),
+                provider.to_ascii_uppercase(),
+                mixed_case(provider),
+            ] {
+                let binding = PluginBinding {
+                    provider: candidate.clone(),
+                    uid: 1001,
+                    roles: vec![PluginRole::Telemetry],
+                    sources: Vec::new(),
+                };
+                let error = binding.validate().expect_err(&format!(
+                    "native provider {candidate:?} must be rejected by PluginBinding::validate"
+                ));
+                assert_eq!(error.kind, ErrorKind::Permission);
+            }
+        }
+
+        // Manifest deserialization + validation rejects reserved names including sim.scanner.
+        let manifest_json = serde_json::json!({
+            "executable": "/usr/bin/true",
+            "gid": 1001,
+            "binding": {
+                "provider": "sim.scanner",
+                "uid": 1001,
+                "roles": ["telemetry"],
+                "sources": []
+            }
+        });
+        let manifest: Manifest = serde_json::from_value(manifest_json.clone()).unwrap();
+        assert_eq!(
+            manifest.binding.validate().unwrap_err().kind,
+            ErrorKind::Permission
+        );
+        if nix::unistd::geteuid().is_root() {
+            let manifest_dir = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let manifest_path = manifest_dir.path().join("sim-scanner.json");
+            fs::write(&manifest_path, serde_json::to_vec(&manifest_json).unwrap()).unwrap();
+            fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(read_all(&[manifest_path]).is_err());
+        }
+
+        // Non-native plugin provider names remain accepted.
+        for custom in ["lab-psu", "passive.psu"] {
+            let binding = PluginBinding {
+                provider: custom.into(),
+                uid: 1001,
+                roles: vec![PluginRole::Telemetry],
+                sources: Vec::new(),
+            };
+            assert!(binding.validate().is_ok());
+        }
     }
 }

@@ -1,9 +1,16 @@
 use std::time::{Duration, Instant};
 
 use ash::vk;
-use isg_protocol::v04::TerminationReason;
+use isg_protocol::v04::{GpuVendor, TerminationReason};
 
 const POLL_SLICE: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeviceAccessProbe {
+    pub(crate) readable_render_nodes: usize,
+    pub(crate) inaccessible_render_nodes: usize,
+    pub(crate) nvidia_ctl_present: bool,
+}
 
 pub(crate) fn classify_vk(error: vk::Result) -> TerminationReason {
     match error {
@@ -18,6 +25,33 @@ pub(crate) fn classify_vk(error: vk::Result) -> TerminationReason {
         | vk::Result::ERROR_FORMAT_NOT_SUPPORTED
         | vk::Result::ERROR_INCOMPATIBLE_DRIVER => TerminationReason::Unsupported,
         _ => TerminationReason::WorkerExit,
+    }
+}
+
+pub(crate) fn classify_vk_discovery(
+    error: vk::Result,
+    vendor: Option<GpuVendor>,
+    probe: &DeviceAccessProbe,
+) -> TerminationReason {
+    if error != vk::Result::ERROR_INITIALIZATION_FAILED {
+        return classify_vk(error);
+    }
+    match vendor {
+        Some(GpuVendor::Nvidia) => {
+            if probe.nvidia_ctl_present {
+                TerminationReason::WorkerExit
+            } else {
+                TerminationReason::Unsupported
+            }
+        }
+        Some(GpuVendor::Amd) => {
+            if probe.readable_render_nodes > 0 {
+                TerminationReason::WorkerExit
+            } else {
+                TerminationReason::Unsupported
+            }
+        }
+        None => TerminationReason::Unsupported,
     }
 }
 
@@ -189,6 +223,7 @@ mod tests {
             (vk::Result::ERROR_OUT_OF_HOST_MEMORY, OutOfMemory),
             (vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, OutOfMemory),
             (vk::Result::ERROR_FEATURE_NOT_PRESENT, Unsupported),
+            (vk::Result::ERROR_INITIALIZATION_FAILED, WorkerExit),
             (vk::Result::ERROR_MEMORY_MAP_FAILED, WorkerExit),
             (vk::Result::ERROR_UNKNOWN, WorkerExit),
         ] {
@@ -200,6 +235,202 @@ mod tests {
             .unwrap_err();
             assert_eq!(stop.reason, reason);
             assert!(!stop.retired);
+        }
+    }
+
+    #[test]
+    fn post_discovery_initialization_failed_stays_worker_exit() {
+        assert_eq!(
+            classify_vk(vk::Result::ERROR_INITIALIZATION_FAILED),
+            TerminationReason::WorkerExit
+        );
+    }
+
+    #[test]
+    fn classify_vk_discovery_initialization_failed_matrix() {
+        use TerminationReason::{Unsupported, WorkerExit};
+
+        let cases = [
+            // (NVIDIA, !nvidia_ctl) -> Unsupported regardless of render nodes
+            (
+                Some(GpuVendor::Nvidia),
+                DeviceAccessProbe {
+                    readable_render_nodes: 0,
+                    inaccessible_render_nodes: 0,
+                    nvidia_ctl_present: false,
+                },
+                Unsupported,
+            ),
+            (
+                Some(GpuVendor::Nvidia),
+                DeviceAccessProbe {
+                    readable_render_nodes: 1,
+                    inaccessible_render_nodes: 0,
+                    nvidia_ctl_present: false,
+                },
+                Unsupported,
+            ),
+            (
+                Some(GpuVendor::Nvidia),
+                DeviceAccessProbe {
+                    readable_render_nodes: 0,
+                    inaccessible_render_nodes: 2,
+                    nvidia_ctl_present: false,
+                },
+                Unsupported,
+            ),
+            // (NVIDIA, nvidia_ctl) -> WorkerExit even without DRM render nodes
+            (
+                Some(GpuVendor::Nvidia),
+                DeviceAccessProbe {
+                    readable_render_nodes: 0,
+                    inaccessible_render_nodes: 0,
+                    nvidia_ctl_present: true,
+                },
+                WorkerExit,
+            ),
+            (
+                Some(GpuVendor::Nvidia),
+                DeviceAccessProbe {
+                    readable_render_nodes: 0,
+                    inaccessible_render_nodes: 1,
+                    nvidia_ctl_present: true,
+                },
+                WorkerExit,
+            ),
+            (
+                Some(GpuVendor::Nvidia),
+                DeviceAccessProbe {
+                    readable_render_nodes: 1,
+                    inaccessible_render_nodes: 0,
+                    nvidia_ctl_present: true,
+                },
+                WorkerExit,
+            ),
+            // (AMD, readable_render == 0) -> Unsupported regardless of nvidiactl/inaccessible count
+            (
+                Some(GpuVendor::Amd),
+                DeviceAccessProbe {
+                    readable_render_nodes: 0,
+                    inaccessible_render_nodes: 0,
+                    nvidia_ctl_present: false,
+                },
+                Unsupported,
+            ),
+            (
+                Some(GpuVendor::Amd),
+                DeviceAccessProbe {
+                    readable_render_nodes: 0,
+                    inaccessible_render_nodes: 1,
+                    nvidia_ctl_present: false,
+                },
+                Unsupported,
+            ),
+            (
+                Some(GpuVendor::Amd),
+                DeviceAccessProbe {
+                    readable_render_nodes: 0,
+                    inaccessible_render_nodes: 0,
+                    nvidia_ctl_present: true,
+                },
+                Unsupported,
+            ),
+            // (AMD, readable_render > 0) -> WorkerExit
+            (
+                Some(GpuVendor::Amd),
+                DeviceAccessProbe {
+                    readable_render_nodes: 1,
+                    inaccessible_render_nodes: 0,
+                    nvidia_ctl_present: false,
+                },
+                WorkerExit,
+            ),
+            (
+                Some(GpuVendor::Amd),
+                DeviceAccessProbe {
+                    readable_render_nodes: 2,
+                    inaccessible_render_nodes: 1,
+                    nvidia_ctl_present: true,
+                },
+                WorkerExit,
+            ),
+            // (Software, any) -> Unsupported
+            (
+                None,
+                DeviceAccessProbe {
+                    readable_render_nodes: 0,
+                    inaccessible_render_nodes: 0,
+                    nvidia_ctl_present: false,
+                },
+                Unsupported,
+            ),
+            (
+                None,
+                DeviceAccessProbe {
+                    readable_render_nodes: 1,
+                    inaccessible_render_nodes: 0,
+                    nvidia_ctl_present: true,
+                },
+                Unsupported,
+            ),
+            (
+                None,
+                DeviceAccessProbe {
+                    readable_render_nodes: 0,
+                    inaccessible_render_nodes: 1,
+                    nvidia_ctl_present: false,
+                },
+                Unsupported,
+            ),
+        ];
+
+        for (vendor, probe, expected) in cases {
+            assert_eq!(
+                classify_vk_discovery(vk::Result::ERROR_INITIALIZATION_FAILED, vendor, &probe),
+                expected,
+                "vendor={vendor:?} probe={probe:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn classify_vk_discovery_delegates_non_init_errors_to_classify_vk() {
+        let probes = [
+            DeviceAccessProbe::default(),
+            DeviceAccessProbe {
+                readable_render_nodes: 1,
+                inaccessible_render_nodes: 0,
+                nvidia_ctl_present: true,
+            },
+            DeviceAccessProbe {
+                readable_render_nodes: 0,
+                inaccessible_render_nodes: 2,
+                nvidia_ctl_present: false,
+            },
+        ];
+        let errors = [
+            vk::Result::TIMEOUT,
+            vk::Result::ERROR_DEVICE_LOST,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_INCOMPATIBLE_DRIVER,
+            vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            vk::Result::ERROR_EXTENSION_NOT_PRESENT,
+            vk::Result::ERROR_LAYER_NOT_PRESENT,
+            vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+            vk::Result::ERROR_MEMORY_MAP_FAILED,
+            vk::Result::ERROR_UNKNOWN,
+        ];
+        for vendor in [None, Some(GpuVendor::Nvidia), Some(GpuVendor::Amd)] {
+            for probe in probes {
+                for error in errors {
+                    assert_eq!(
+                        classify_vk_discovery(error, vendor, &probe),
+                        classify_vk(error),
+                        "error={error:?} vendor={vendor:?} probe={probe:?}",
+                    );
+                }
+            }
         }
     }
 }

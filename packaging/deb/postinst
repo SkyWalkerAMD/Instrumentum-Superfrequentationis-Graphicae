@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export LC_ALL=C
 
 invalid_identity() {
     echo "isg: $*" >&2
@@ -7,12 +8,37 @@ invalid_identity() {
 }
 
 group_id() {
-    gid=$(getent group "$1" | cut -d: -f3)
-    if [ -z "$gid" ] || [ "$gid" -eq 0 ] || [ "$(getent group "$gid" | cut -d: -f1)" != "$1" ]; then
+    entry=$(getent group "$1") || invalid_identity "missing group $1"
+    local_entry=$(getent -s files group "$1") ||
+        invalid_identity "group $1 must originate from local /etc/group"
+    IFS=: read -r g_name g_pw gid g_rest <<EOF
+$entry
+EOF
+    case "$gid" in ''|*[!0-9]*) invalid_identity "group $1 must have its own nonzero GID" ;; esac
+    if [ "$gid" -le 0 ]; then
         invalid_identity "group $1 must have its own nonzero GID"
     fi
-    if ! awk -F: -v name="$1" -v gid="$gid" '$3 == gid && $1 != name { exit 1 }' /etc/group; then
-        invalid_identity "group $1 shares a local GID"
+    IFS=: read -r lg_name lg_pw local_gid lg_rest <<EOF
+$local_entry
+EOF
+    if [ "$gid" != "$local_gid" ]; then
+        invalid_identity "group $1 must originate from local /etc/group"
+    fi
+    if [ "$1" = isg-compute ] && [ "$entry" != "$local_entry" ]; then
+        invalid_identity "isg-compute group must be purely local"
+    fi
+    while IFS=: read -r f_name f_pw f_gid f_rest || [ -n "${f_name:-}" ]; do
+        case "$f_gid" in ''|*[!0-9]*) continue ;; esac
+        if [ "$f_gid" -eq "$gid" ] && [ "$f_name" != "$1" ]; then
+            invalid_identity "group $1 shares a local GID"
+        fi
+    done < /etc/group
+    by_gid=$(getent group "$gid") || invalid_identity "group $1 must have its own nonzero GID"
+    IFS=: read -r rev_name rev_rest <<EOF
+$by_gid
+EOF
+    if [ "$rev_name" != "$1" ]; then
+        invalid_identity "group $1 must have its own nonzero GID"
     fi
     printf '%s\n' "$gid"
 }
@@ -24,7 +50,7 @@ configure_identity() {
     admin_gid=$(group_id isg-admin)
     compute_gid=$(group_id isg-compute)
     render_gid=$(group_id render)
-    if [ "$compute_gid" = "$admin_gid" ] || [ "$render_gid" = "$admin_gid" ] || [ "$compute_gid" = "$render_gid" ]; then
+    if [ "$compute_gid" -eq "$admin_gid" ] || [ "$render_gid" -eq "$admin_gid" ] || [ "$compute_gid" -eq "$render_gid" ]; then
         invalid_identity 'isg-admin, isg-compute and render must have distinct GIDs'
     fi
 
@@ -32,27 +58,66 @@ configure_identity() {
         useradd --system --gid isg-compute --home-dir /nonexistent --no-create-home \
             --shell /usr/sbin/nologin --no-log-init isg-compute
     fi
-    uid=$(id -u isg-compute)
-    if [ "$uid" -eq 0 ] || [ "$(id -g isg-compute)" != "$compute_gid" ] ||
-        [ "$(getent passwd "$uid" | cut -d: -f1)" != isg-compute ] ||
-        [ "$(getent passwd isg-compute)" != "$(getent -s files passwd isg-compute)" ]; then
+    passwd_entry=$(getent passwd isg-compute) ||
+        invalid_identity 'isg-compute must own a local, non-root UID and its primary group'
+    local_passwd=$(getent -s files passwd isg-compute) ||
+        invalid_identity 'isg-compute must originate from local /etc/passwd'
+    if [ "$passwd_entry" != "$local_passwd" ]; then
         invalid_identity 'isg-compute must own a local, non-root UID and its primary group'
     fi
-    if ! awk -F: -v uid="$uid" '$3 == uid && $1 != "isg-compute" { exit 1 }' /etc/passwd; then
-        invalid_identity 'isg-compute shares a local UID'
+    IFS=: read -r p_name p_pw p_uid p_gid p_gecos p_home p_shell <<EOF
+$local_passwd
+EOF
+    uid=$(id -u isg-compute)
+    case "$uid" in ''|*[!0-9]*) invalid_identity 'isg-compute must own a local, non-root UID and its primary group' ;; esac
+    if [ "$uid" -le 0 ] || [ "$p_uid" != "$uid" ] ||
+        [ "$(id -g isg-compute)" -ne "$compute_gid" ] || [ "$p_gid" != "$compute_gid" ]; then
+        invalid_identity 'isg-compute must own a local, non-root UID and its primary group'
     fi
-    case "$(getent passwd isg-compute | cut -d: -f7)" in
+    while IFS=: read -r f_name f_pw f_uid f_rest || [ -n "${f_name:-}" ]; do
+        case "$f_uid" in ''|*[!0-9]*) continue ;; esac
+        if [ "$f_uid" -eq "$uid" ] && [ "$f_name" != isg-compute ]; then
+            invalid_identity 'isg-compute shares a local UID'
+        fi
+    done < /etc/passwd
+    by_uid=$(getent passwd "$uid") ||
+        invalid_identity 'isg-compute must own a local, non-root UID and its primary group'
+    IFS=: read -r rev_uid_name rev_uid_rest <<EOF
+$by_uid
+EOF
+    if [ "$rev_uid_name" != isg-compute ]; then
+        invalid_identity 'isg-compute must own a local, non-root UID and its primary group'
+    fi
+    case "$p_shell" in
         /sbin/nologin|/usr/sbin/nologin|/bin/false|/usr/bin/false) ;;
         *) invalid_identity 'isg-compute requires a non-login shell' ;;
     esac
-    if ! LC_ALL=C passwd -S isg-compute | awk '$1 == "isg-compute" && $2 == "L" { locked=1 } END { exit !locked }'; then
-        invalid_identity 'isg-compute requires a locked password'
+    if [ "$p_pw" != x ]; then
+        invalid_identity 'isg-compute requires a locked password (shadowed /etc/passwd entry)'
     fi
+    shadow_entry=$(getent -s files shadow isg-compute) ||
+        invalid_identity 'isg-compute requires a locked password in local /etc/shadow'
+    IFS=: read -r s_name shadow_hash s_rest <<EOF
+$shadow_entry
+EOF
+    case "$shadow_hash" in
+        '!'*|'*'*) ;;
+        *) invalid_identity 'isg-compute requires a locked password in local /etc/shadow' ;;
+    esac
+    pw_status=$(passwd -S isg-compute) ||
+        invalid_identity 'isg-compute requires a locked password'
+    read -r pw_user pw_state pw_rest <<EOF
+$pw_status
+EOF
+    case "${pw_user:-}:${pw_state:-}" in
+        isg-compute:L|isg-compute:LK) ;;
+        *) invalid_identity 'isg-compute requires a locked password' ;;
+    esac
     # systemd also includes the account's configured NSS group memberships.
     groups=$(id -G isg-compute)
     for gid in $groups; do
         case "$gid" in "$compute_gid"|"$render_gid") ;;
-            *) invalid_identity "isg-compute has unexpected supplementary GID $gid" ;;
+            *) invalid_identity "isg-compute has unexpected supplementary GID $gid (use an opt-in systemd drop-in instead of adding isg-compute to /etc/group)" ;;
         esac
     done
 }

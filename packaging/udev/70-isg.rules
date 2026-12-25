@@ -1,6 +1,8 @@
-# Mark NVIDIA PCI display controllers for inventory. Permissions and driver
-# binding follow the host's existing rules. The control endpoint is isgd.sock.
-SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03*", ENV{ISG_GPU_CANDIDATE}="1"
+# Mark NVIDIA and AMD PCI display and processing-accelerator controllers for
+# inventory. Permissions and driver binding follow the host's existing rules.
+# The control endpoint is isgd.sock.
+SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03*|0x12*", ENV{ISG_GPU_CANDIDATE}="1"
+SUBSYSTEM=="pci", ATTR{vendor}=="0x1002", ATTR{class}=="0x03*|0x12*", ENV{ISG_GPU_CANDIDATE}="1"
 
 # A site rule selects a verified passive device and its dedicated plugin group.
 SUBSYSTEM=="hidraw", ENV{ISG_PASSIVE_HID}=="1", TAG-="uaccess", OWNER="root", MODE="0440"

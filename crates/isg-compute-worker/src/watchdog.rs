@@ -1,6 +1,7 @@
 use std::{
     io,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -11,26 +12,49 @@ enum Notice {
     Finished,
 }
 
-pub(crate) struct Watchdog(Sender<Notice>);
+pub(crate) struct Watchdog {
+    send: Sender<Notice>,
+    thread: Option<JoinHandle<()>>,
+}
 
 impl Watchdog {
     pub(crate) fn arm(job_duration: Duration) -> io::Result<Self> {
+        Self::arm_with(
+            job_duration,
+            CLEANUP_GRACE,
+            || {
+                // A blocked ICD call, output pipe or driver destructor cannot keep the
+                // one-job process alive after the broker vanished or the deadline expired.
+                crate::job::exit_after_abandon(1);
+            },
+            || {},
+        )
+    }
+
+    fn arm_with(
+        job_duration: Duration,
+        grace: Duration,
+        on_timeout: impl FnOnce() + Send + 'static,
+        on_exit: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
         let (send, receive) = mpsc::channel();
-        let deadline = Instant::now() + job_duration + CLEANUP_GRACE;
-        std::thread::Builder::new()
+        let deadline = Instant::now() + job_duration + grace;
+        let thread = std::thread::Builder::new()
             .name("worker-watchdog".into())
             .spawn(move || {
-                if needs_exit(receive, deadline, CLEANUP_GRACE) {
-                    // A blocked ICD call, output pipe or driver destructor cannot keep the
-                    // one-job process alive after the broker vanished or the deadline expired.
-                    crate::job::exit_after_abandon(1);
+                if needs_exit(receive, deadline, grace) {
+                    on_timeout();
                 }
+                on_exit();
             })?;
-        Ok(Self(send))
+        Ok(Self {
+            send,
+            thread: Some(thread),
+        })
     }
 
     pub(crate) fn control_ended(&self) -> impl FnOnce() + Send + 'static {
-        let send = self.0.clone();
+        let send = self.send.clone();
         move || {
             let _ = send.send(Notice::ControlEnded);
         }
@@ -39,7 +63,10 @@ impl Watchdog {
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        let _ = self.0.send(Notice::Finished);
+        let _ = self.send.send(Notice::Finished);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -80,5 +107,34 @@ mod tests {
                 !finished
             );
         }
+    }
+
+    #[test]
+    fn drop_joins_watchdog_thread_promptly_after_completion() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let timed_out_flag = Arc::clone(&timed_out);
+        let exited_flag = Arc::clone(&exited);
+        let watchdog = Watchdog::arm_with(
+            Duration::from_secs(60),
+            CLEANUP_GRACE,
+            move || timed_out_flag.store(true, Ordering::SeqCst),
+            move || {
+                std::thread::sleep(Duration::from_millis(20));
+                exited_flag.store(true, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+        let control_ended = watchdog.control_ended();
+        control_ended();
+        let start = Instant::now();
+        drop(watchdog);
+        assert!(exited.load(Ordering::SeqCst));
+        assert!(!timed_out.load(Ordering::SeqCst));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

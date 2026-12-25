@@ -58,6 +58,30 @@ fn acceptance_mode_flags_are_exclusive_and_connection_errors_omit_socket_details
             "0",
             "--json",
         ],
+        vec!["accept", "--hardware", "--stress-work", "0", "--json"],
+        vec![
+            "accept",
+            "--hardware",
+            "--stress-work",
+            "1073741825",
+            "--json",
+        ],
+        vec![
+            "accept",
+            "--hardware",
+            "--readonly",
+            "--stress-work",
+            "65536",
+            "--json",
+        ],
+        vec![
+            "accept",
+            "--hardware",
+            "--readonly",
+            "--reversible-trial-secs",
+            "15",
+            "--json",
+        ],
     ] {
         let result = cli(&arguments);
         assert_eq!(result.status.code(), Some(2), "{arguments:?} -> {result:?}");
@@ -72,10 +96,44 @@ fn acceptance_mode_flags_are_exclusive_and_connection_errors_omit_socket_details
     assert_eq!(result.status.code(), Some(1));
     let value: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(value["mode"], "hardware");
+    assert!(value.get("profile").is_none());
+    assert_eq!(value["reversible_trial_secs"], 15);
     assert_eq!(value["steps"][0]["reason"], "connection_unavailable");
     assert!(!String::from_utf8(result.stdout)
         .unwrap()
         .contains("private"));
+
+    let readonly = cli(&[
+        "--socket",
+        "missing-private-test-location",
+        "accept",
+        "--hardware",
+        "--readonly",
+        "--json",
+    ]);
+    assert_eq!(readonly.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&readonly.stdout).unwrap();
+    assert_eq!(value["mode"], "hardware");
+    assert_eq!(value["profile"], "v04_readonly");
+    assert_eq!(value["reversible_trial_secs"], 0);
+    assert_eq!(value["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(value["steps"][0]["reason"], "connection_unavailable");
+    assert!(!String::from_utf8(readonly.stdout)
+        .unwrap()
+        .contains("private"));
+
+    for valid_work in ["1", "1073741824"] {
+        let result = cli(&[
+            "--socket",
+            "missing-private-test-location",
+            "accept",
+            "--hardware",
+            "--stress-work",
+            valid_work,
+            "--json",
+        ]);
+        assert_eq!(result.status.code(), Some(1), "{valid_work}");
+    }
 }
 
 #[test]

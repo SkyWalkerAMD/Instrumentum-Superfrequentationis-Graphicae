@@ -1,9 +1,11 @@
 //! Authenticate and track one socket-activated, unprivileged worker instance.
+use crate::systemd_bus::{self, PROPERTIES, SERVICE, UNIT};
 use isg_protocol::{write_worker_message_async, WorkerHandshake};
 use nix::sys::socket::{
     connect as connect_fd, recvmsg, setsockopt, socket, sockopt, AddressFamily,
     ControlMessageOwned, MsgFlags, SockFlag, SockType, UnixAddr, UnixCredentials,
 };
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, IoSliceMut, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -13,36 +15,54 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
-use zbus::proxy::{Builder, CacheProperties};
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{Connection, Proxy};
+use zbus::names::OwnedUniqueName;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::Proxy;
 
+const PARENT: &str = "/run/isg-compute";
 const SOCKET: &str = "/run/isg-compute/worker.sock";
-const BUS_NAME: &str = "org.freedesktop.systemd1";
-const MANAGER: &str = "org.freedesktop.systemd1.Manager";
-const UNIT: &str = "org.freedesktop.systemd1.Unit";
-const SERVICE: &str = "org.freedesktop.systemd1.Service";
-const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
-const BUS_WAIT: Duration = Duration::from_millis(500);
+const BUS_WAIT: Duration = Duration::from_millis(1_000);
+const MIN_BUS_WAIT: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitProbe {
+    Running,
+    Exited(bool),
+    TransientBusError,
+}
 
 fn denied(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
-fn authenticated_path() -> io::Result<()> {
-    let parent = fs::symlink_metadata("/run/isg-compute")?;
-    let socket = fs::symlink_metadata(SOCKET)?;
+fn authenticated_paths(
+    parent_path: &Path,
+    socket_path: &Path,
+    expected_uid: u32,
+    expected_gid: u32,
+) -> io::Result<()> {
+    let parent = fs::symlink_metadata(parent_path)?;
+    let socket = fs::symlink_metadata(socket_path)?;
     if !parent.is_dir()
-        || parent.uid() != 0
-        || parent.mode() & 0o022 != 0
+        || parent.uid() != expected_uid
+        || parent.gid() != expected_gid
+        || parent.mode() & 0o7777 != 0o700
         || !socket.file_type().is_socket()
-        || socket.uid() != 0
-        || socket.gid() != 0
-        || socket.mode() & 0o777 != 0o600
+        || socket.uid() != expected_uid
+        || socket.gid() != expected_gid
+        || socket.mode() & 0o7777 != 0o600
     {
         return Err(denied("untrusted packaged compute socket or directory"));
     }
     Ok(())
+}
+
+fn authenticated_path() -> io::Result<()> {
+    let run = fs::symlink_metadata("/run")?;
+    if !run.is_dir() || run.uid() != 0 || run.mode() & 0o022 != 0 {
+        return Err(denied("untrusted /run runtime directory"));
+    }
+    authenticated_paths(Path::new(PARENT), Path::new(SOCKET), 0, 0)
 }
 
 async fn open_socket() -> io::Result<UnixStream> {
@@ -68,7 +88,7 @@ async fn open_socket() -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-async fn hello(stream: &mut UnixStream, uid: u32) -> io::Result<i32> {
+async fn hello(stream: &mut UnixStream, uid: u32, gid: u32) -> io::Result<i32> {
     let mut first = [0; 1];
     let cred = loop {
         stream.readable().await?;
@@ -100,7 +120,7 @@ async fn hello(stream: &mut UnixStream, uid: u32) -> io::Result<i32> {
                 }
             }
             credentials
-                .filter(|c| !invalid && c.pid() > 1 && c.uid() == uid)
+                .filter(|c| !invalid && c.pid() > 1 && c.uid() == uid && c.gid() == gid)
                 .ok_or_else(|| {
                     denied("compute sender credentials did not match the worker account")
                 })
@@ -134,6 +154,28 @@ fn instance_name(name: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.:\\".contains(&b))
         })
+}
+
+fn parse_service_exit_ok(props: &HashMap<String, OwnedValue>) -> bool {
+    let Some(code) = props
+        .get("ExecMainCode")
+        .and_then(|value| i32::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(status) = props
+        .get("ExecMainStatus")
+        .and_then(|value| i32::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(result) = props
+        .get("Result")
+        .and_then(|value| <&str>::try_from(value).ok())
+    else {
+        return false;
+    };
+    code == libc::CLD_EXITED && status == 0 && result == "success"
 }
 
 struct Group {
@@ -228,25 +270,11 @@ fn pidfd(pid: i32) -> Option<OwnedFd> {
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-async fn proxy(bus: &Connection, path: String, iface: &'static str) -> io::Result<Proxy<'static>> {
-    let proxy = Builder::<Proxy<'_>>::new(bus)
-        .destination(BUS_NAME)
-        .map_err(io::Error::other)?
-        .path(path)
-        .map_err(io::Error::other)?
-        .interface(iface)
-        .map_err(io::Error::other)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(io::Error::other)?;
-    Ok(proxy)
-}
-
 pub(crate) struct PhysicalScope {
+    _owner: OwnedUniqueName,
     manager: Proxy<'static>,
     unit: Proxy<'static>,
-    service: Proxy<'static>,
+    props: Proxy<'static>,
     name: String,
     group: Group,
     main: Option<OwnedFd>,
@@ -259,30 +287,28 @@ pub(crate) async fn connect() -> io::Result<(UnixStream, PhysicalScope)> {
 }
 
 async fn scoped_connection() -> io::Result<(UnixStream, PhysicalScope)> {
-    let uid = nix::unistd::User::from_name("isg-compute")?
-        .filter(|u| u.uid.as_raw() != 0)
-        .ok_or_else(|| denied("dedicated compute worker account is unavailable"))?
-        .uid
-        .as_raw();
+    let account = nix::unistd::User::from_name("isg-compute")?
+        .filter(|u| u.uid.as_raw() != 0 && u.gid.as_raw() != 0)
+        .ok_or_else(|| denied("dedicated compute worker account is unavailable"))?;
+    let (uid, gid) = (account.uid.as_raw(), account.gid.as_raw());
     let mut stream = open_socket().await?;
-    let pid = hello(&mut stream, uid).await?;
+    let pid = hello(&mut stream, uid, gid).await?;
     let main = pidfd(pid);
-    let bus = zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")
-        .map_err(io::Error::other)?
-        .build()
-        .await
-        .map_err(io::Error::other)?;
-    let manager = proxy(&bus, MANAGER_PATH.to_owned(), MANAGER).await?;
+    let (conn, owner, manager) = systemd_bus::connect_systemd().await?;
     let object: OwnedObjectPath = manager
         .call("GetUnitByPID", &(pid as u32))
         .await
         .map_err(io::Error::other)?;
-    let unit = proxy(&bus, object.to_string(), UNIT).await?;
+    let unit = systemd_bus::proxy(&conn, &owner, object.clone(), UNIT)
+        .await
+        .map_err(io::Error::other)?;
     let name: String = unit.get_property("Id").await.map_err(io::Error::other)?;
     if !instance_name(&name) {
         return Err(denied("unexpected compute service instance"));
     }
-    let service = proxy(&bus, object.to_string(), SERVICE).await?;
+    let service = systemd_bus::proxy(&conn, &owner, object.clone(), SERVICE)
+        .await
+        .map_err(io::Error::other)?;
     let main_pid: u32 = service
         .get_property("MainPID")
         .await
@@ -290,24 +316,28 @@ async fn scoped_connection() -> io::Result<(UnixStream, PhysicalScope)> {
     if main_pid != pid as u32 {
         return Err(denied("compute sender is not the service main process"));
     }
+    let props = systemd_bus::proxy(&conn, &owner, object, PROPERTIES)
+        .await
+        .map_err(io::Error::other)?;
     let group = Group::member(pid, &name)?;
     // A per-run bus connection holds this reference through main-process exit,
     // so a successful result can verify the actual exit code before collection.
-    manager
-        .call::<_, _, ()>("RefUnit", &name)
-        .await
-        .map_err(io::Error::other)?;
+    if let Err(error) = manager.call::<_, _, ()>("RefUnit", &name).await {
+        tracing::warn!(unit = %name, %error, "RefUnit rejected by systemd");
+        return Err(io::Error::other(error));
+    }
     write_worker_message_async(&mut stream, &WorkerHandshake::Hello).await?;
-    if hello(&mut stream, uid).await? != pid {
+    if hello(&mut stream, uid, gid).await? != pid {
         return Err(denied("compute scope changed during handshake"));
     }
     // No Start has been sent until all checks, including the second live reply.
     Ok((
         stream,
         PhysicalScope {
+            _owner: owner,
             manager,
             unit,
-            service,
+            props,
             name,
             group,
             main,
@@ -316,28 +346,25 @@ async fn scoped_connection() -> io::Result<(UnixStream, PhysicalScope)> {
 }
 
 impl PhysicalScope {
-    /// Some(true) requires actual normal exit and an empty service cgroup.
-    pub(crate) async fn try_exit(&self) -> io::Result<Option<bool>> {
+    /// `ExitProbe::Exited(true)` requires actual normal exit and an empty service cgroup.
+    pub(crate) async fn try_exit(&self, budget: Duration) -> io::Result<ExitProbe> {
         if self.group.populated()? {
-            return Ok(None);
+            return Ok(ExitProbe::Running);
         }
-        let state = timeout(BUS_WAIT, async {
+        let wait = budget.min(BUS_WAIT).max(MIN_BUS_WAIT);
+        let state = timeout(wait, async {
             let state: String = self.unit.get_property("ActiveState").await?;
             if !matches!(state.as_str(), "inactive" | "failed") {
-                return Ok(None);
+                return Ok::<_, zbus::Error>(ExitProbe::Running);
             }
-            let code: i32 = self.service.get_property("ExecMainCode").await?;
-            let status: i32 = self.service.get_property("ExecMainStatus").await?;
-            let result: String = self.service.get_property("Result").await?;
-            Ok::<_, zbus::Error>(Some(
-                code == libc::CLD_EXITED && status == 0 && result == "success",
-            ))
+            let props: HashMap<String, OwnedValue> = self.props.call("GetAll", &(SERVICE,)).await?;
+            Ok(ExitProbe::Exited(parse_service_exit_ok(&props)))
         })
         .await;
         match state {
-            Ok(Ok(exit)) => Ok(exit),
-            // The pinned scope is empty. Lost exit evidence can never pass a job.
-            _ => Ok(Some(false)),
+            Ok(Ok(probe)) => Ok(probe),
+            // Retry within the grace window; caller fails closed once grace expires.
+            _ => Ok(ExitProbe::TransientBusError),
         }
     }
 
@@ -382,6 +409,12 @@ impl PhysicalScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc, Mutex,
+    };
 
     #[test]
     fn accepts_only_a_single_worker_instance() {
@@ -398,23 +431,270 @@ mod tests {
         }
     }
 
+    #[test]
+    fn authenticated_paths_require_exact_owner_group_modes_and_types() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("isg-compute");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket_path = parent.join("worker.sock");
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let uid = nix::unistd::geteuid().as_raw();
+        let gid = nix::unistd::getegid().as_raw();
+
+        assert!(authenticated_paths(&parent, &socket_path, uid, gid).is_ok());
+
+        for bad_dir_mode in [0o755, 0o750, 0o711, 0o770, 0o2700, 0o1700] {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(bad_dir_mode)).unwrap();
+            let err = authenticated_paths(&parent, &socket_path, uid, gid).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "directory mode {bad_dir_mode:#o} must be rejected"
+            );
+        }
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for bad_sock_mode in [0o660, 0o644, 0o606, 0o1600] {
+            fs::set_permissions(&socket_path, fs::Permissions::from_mode(bad_sock_mode)).unwrap();
+            let err = authenticated_paths(&parent, &socket_path, uid, gid).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "socket mode {bad_sock_mode:#o} must be rejected"
+            );
+        }
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert_eq!(
+            authenticated_paths(&parent, &socket_path, uid.wrapping_add(1), gid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            authenticated_paths(&parent, &socket_path, uid, gid.wrapping_add(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let parent_link = root.path().join("parent-link");
+        symlink(&parent, &parent_link).unwrap();
+        assert_eq!(
+            authenticated_paths(&parent_link, &socket_path, uid, gid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let socket_link = parent.join("socket-link");
+        symlink(&socket_path, &socket_link).unwrap();
+        assert_eq!(
+            authenticated_paths(&parent, &socket_link, uid, gid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let regular = parent.join("regular");
+        fs::write(&regular, b"not a socket").unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            authenticated_paths(&parent, &regular, uid, gid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
     #[tokio::test]
     async fn kernel_authenticates_the_process_that_writes_the_greeting() {
         let (mut broker, mut worker) = UnixStream::pair().unwrap();
         setsockopt(&broker, sockopt::PassCred, &true).unwrap();
         let uid = nix::unistd::geteuid().as_raw();
+        let gid = nix::unistd::getegid().as_raw();
         write_worker_message_async(&mut worker, &WorkerHandshake::Hello)
             .await
             .unwrap();
         assert_eq!(
-            hello(&mut broker, uid).await.unwrap(),
+            hello(&mut broker, uid, gid).await.unwrap(),
             std::process::id() as i32
         );
         write_worker_message_async(&mut worker, &WorkerHandshake::Hello)
             .await
             .unwrap();
-        let err = hello(&mut broker, uid.wrapping_add(1)).await.unwrap_err();
+        let err = hello(&mut broker, uid.wrapping_add(1), gid)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        write_worker_message_async(&mut worker, &WorkerHandshake::Hello)
+            .await
+            .unwrap();
+        let err = hello(&mut broker, uid, gid.wrapping_add(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn parse_service_exit_ok_requires_exact_cldexited_zero_and_success() {
+        let valid = || {
+            HashMap::from([
+                (
+                    "ExecMainCode".to_owned(),
+                    OwnedValue::from(libc::CLD_EXITED),
+                ),
+                ("ExecMainStatus".to_owned(), OwnedValue::from(0_i32)),
+                (
+                    "Result".to_owned(),
+                    OwnedValue::try_from(zbus::zvariant::Value::from("success")).unwrap(),
+                ),
+            ])
+        };
+        assert!(parse_service_exit_ok(&valid()));
+
+        for missing in ["ExecMainCode", "ExecMainStatus", "Result"] {
+            let mut props = valid();
+            props.remove(missing);
+            assert!(
+                !parse_service_exit_ok(&props),
+                "missing {missing} must fail closed"
+            );
+        }
+
+        let mut wrong_code_type = valid();
+        wrong_code_type.insert(
+            "ExecMainCode".to_owned(),
+            OwnedValue::from(libc::CLD_EXITED as u32),
+        );
+        assert!(!parse_service_exit_ok(&wrong_code_type));
+
+        let mut wrong_status_type = valid();
+        wrong_status_type.insert("ExecMainStatus".to_owned(), OwnedValue::from(0_u32));
+        assert!(!parse_service_exit_ok(&wrong_status_type));
+
+        let mut wrong_result_type = valid();
+        wrong_result_type.insert("Result".to_owned(), OwnedValue::from(0_i32));
+        assert!(!parse_service_exit_ok(&wrong_result_type));
+
+        let mut killed = valid();
+        killed.insert(
+            "ExecMainCode".to_owned(),
+            OwnedValue::from(libc::CLD_KILLED),
+        );
+        assert!(!parse_service_exit_ok(&killed));
+
+        let mut nonzero = valid();
+        nonzero.insert("ExecMainStatus".to_owned(), OwnedValue::from(1_i32));
+        assert!(!parse_service_exit_ok(&nonzero));
+
+        for bad_result in ["exit-code", "signal", "oom-kill", "timeout", ""] {
+            let mut props = valid();
+            props.insert(
+                "Result".to_owned(),
+                OwnedValue::try_from(zbus::zvariant::Value::from(bad_result)).unwrap(),
+            );
+            assert!(!parse_service_exit_ok(&props));
+        }
+    }
+
+    struct ServiceExitFixture {
+        code: Arc<AtomicI32>,
+        status: Arc<AtomicI32>,
+        result: Arc<Mutex<String>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Service")]
+    impl ServiceExitFixture {
+        #[zbus(property, name = "ExecMainCode")]
+        fn exec_main_code(&self) -> i32 {
+            self.code.load(Ordering::SeqCst)
+        }
+
+        #[zbus(property, name = "ExecMainStatus")]
+        fn exec_main_status(&self) -> i32 {
+            self.status.load(Ordering::SeqCst)
+        }
+
+        #[zbus(property, name = "Result")]
+        fn result(&self) -> String {
+            self.result.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn properties_proxy_get_all_decodes_service_exit_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("bus");
+        let address = format!("unix:path={}", socket.display());
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--nofork",
+                "--nopidfile",
+                "--address",
+                &address,
+            ])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        timeout(Duration::from_secs(4), async {
+            while !socket.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let code = Arc::new(AtomicI32::new(libc::CLD_EXITED));
+        let status = Arc::new(AtomicI32::new(0));
+        let result = Arc::new(Mutex::new("success".to_owned()));
+        let unit_path: OwnedObjectPath = "/org/freedesktop/systemd1/unit/test".try_into().unwrap();
+        let source = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .serve_at(
+                unit_path.as_str(),
+                ServiceExitFixture {
+                    code: code.clone(),
+                    status: status.clone(),
+                    result: result.clone(),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let owner: OwnedUniqueName = source.unique_name().unwrap().to_owned();
+        let props = systemd_bus::proxy(&client, &owner, unit_path, PROPERTIES)
+            .await
+            .unwrap();
+
+        let map: HashMap<String, OwnedValue> = props.call("GetAll", &(SERVICE,)).await.unwrap();
+        assert!(parse_service_exit_ok(&map));
+
+        *result.lock().unwrap() = "exit-code".to_owned();
+        let map: HashMap<String, OwnedValue> = props.call("GetAll", &(SERVICE,)).await.unwrap();
+        assert!(!parse_service_exit_ok(&map));
+
+        *result.lock().unwrap() = "success".to_owned();
+        status.store(1, Ordering::SeqCst);
+        let map: HashMap<String, OwnedValue> = props.call("GetAll", &(SERVICE,)).await.unwrap();
+        assert!(!parse_service_exit_ok(&map));
+
+        status.store(0, Ordering::SeqCst);
+        code.store(libc::CLD_KILLED, Ordering::SeqCst);
+        let map: HashMap<String, OwnedValue> = props.call("GetAll", &(SERVICE,)).await.unwrap();
+        assert!(!parse_service_exit_ok(&map));
+
+        daemon.kill().await.unwrap();
     }
 
     #[tokio::test]
@@ -424,10 +704,12 @@ mod tests {
         drop(stream);
         let exited_cleanly = timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(exit) = scope.try_exit().await.unwrap() {
-                    break exit;
+                match scope.try_exit(BUS_WAIT).await.unwrap() {
+                    ExitProbe::Exited(exit) => break exit,
+                    ExitProbe::Running | ExitProbe::TransientBusError => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await

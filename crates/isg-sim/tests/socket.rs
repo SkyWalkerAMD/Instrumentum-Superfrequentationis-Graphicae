@@ -162,11 +162,11 @@ fn socket_paths_refuse_unsafe_directories_and_existing_entries() {
 }
 
 #[test]
+#[ignore = "child helper spawned by root listener test"]
 fn foreign_listener_fixture() {
     use std::{fs, io::Read, os::unix::net::UnixListener};
-    let Some(dir) = std::env::var_os("ISG_TEST_FOREIGN_LISTENER_DIR") else {
-        return;
-    };
+    let dir = std::env::var_os("ISG_TEST_FOREIGN_LISTENER_DIR")
+        .expect("ISG_TEST_FOREIGN_LISTENER_DIR must be set");
     let dir = Path::new(&dir);
     // This is a purpose-built child test process. The kernel records its new UID on listen().
     assert_eq!(unsafe { libc::setgid(65534) }, 0);
@@ -185,11 +185,10 @@ fn foreign_listener_fixture() {
 }
 
 #[test]
+#[ignore = "requires root to test foreign listener peer UID"]
 fn kernel_listener_uid_is_checked_before_the_first_frame_when_run_as_root() {
     use std::{fs, os::unix::fs::chown};
-    if unsafe { libc::geteuid() } != 0 {
-        return;
-    }
+    assert_eq!(unsafe { libc::geteuid() }, 0, "must run as root");
     let fixture = common::private_dir();
     fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o711)).unwrap();
     let dir = fixture.path().join("listener");
@@ -197,7 +196,7 @@ fn kernel_listener_uid_is_checked_before_the_first_frame_when_run_as_root() {
     chown(&dir, Some(65534), Some(65534)).unwrap();
     let mut child = Running(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "foreign_listener_fixture"])
+            .args(["--ignored", "--exact", "foreign_listener_fixture"])
             .env("ISG_TEST_FOREIGN_LISTENER_DIR", &dir)
             .spawn()
             .unwrap(),

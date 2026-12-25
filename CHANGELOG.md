@@ -1,14 +1,40 @@
 # 版本变更
 
-## Unreleased (2026-12-25 JST)
+## Unreleased (2026-12-26 JST)
 
-本批次仅包含 `v0.4.0` 发布后的文档修订、审计记录、复验与验收方案及工程整改设计，未修改 `v0.4.0` 已发布的运行时代码或打包脚本。
+本分支在 `v0.4.0`（`d1ff6b9`）基线上落地发布后第一阶段（核心运行时、协议与安全对齐）与第二阶段（无条件 SELinux、打包卫生、多厂商 CLI 与 CI 盲区闭环）整改，并同步更新操作与架构文档；所有依赖实卡遥测基线的第三阶段项均保持显式门控未启用。
+
+### 运行时、协议与安全对齐（Stage 1）
+
+- **协议校验与回读单一事实来源（`isg-protocol`）**：在 `DeviceCaps` 下沉共享 `matches_readback` 判定（`step == None` 保持严格 `diff == 0`，`step == Some(q)` 遵循半步长容差，供 `isg-nvml-hal`、`isgd` 与 `isgctl` 共用）；新增向后兼容 `AcceptanceProfile`（`amd_v04`、`v04_readonly`）及 `AcceptanceReport.profile`（默认 NVIDIA 路径省略以维持 v0.3 线缆字节兼容）；加固 `StressStatus::validate`，当 `measurement` 非空时即便 `vram_gib_s` 与 `interconnect_gb_s` 同时为 `null`，仍拒绝零工作量／零字节、零时长或时间基准失配的异常样本（同时保留 `termination_reason: null` 过渡窗与 `GpuObservation::validate` 非 `ok` 保留上次报告值的既有契约）。
+- **插件保留提供者黑名单（`isg-telemetry-bus` / `isgd`）**：将 `RESERVED_NATIVE_PROVIDERS` 扩展为全部 10 个原生提供者（`nvml`、`hid-psu`、`sim.nvml`、`sim.hid-psu`、`sim.tachometer`、`sim.scanner`、`sim.pcie`、`amdgpu-sysfs`、`sim-amdgpu`、`drm-sysfs`）并采用 ASCII 大小写不敏感匹配返回 `Permission`，新增跨 crate 守卫测试覆盖全部原生发射源。
+- **NVIDIA 量化写回滚与测试夹具（`isg-nvml-hal` / `isgd`）**：新增 `plausible_quantized_change`（仅限 `PowerLimit`、`ClockOffset`、`TemperatureLimit`，显式排除 `Fan` 与 `LockedClocks`），修复物理 NVIDIA `step_* == None` 下 `trials.rs::recover()` 拒绝认领已确认量化写入并导致脏值滞留与 `NeedsRecovery` 锁死的缺陷；在严格满足当前硬件读数等于前向回读、同 `boot_id`、合法范围以及既有二次复读／Safeguard+／`enforced_power_limit` 护栏下恢复基线，并在 `step.detail` 追加 `forward_readback` 诊断（不改动 `StepReport` 线缆字段）；扩充 `public_nvml.c` 量化与外部修改夹具及跨驱动分支单元／子进程测试。[NVIDIA 说明](docs/V04-NVIDIA.md)
+- **GPU 失联／换卡后压测查询与取消（`isgd` / `isgctl` / `isg-gui`）**：`isgd` 对 `stress.status` 与 `stress.cancel` 改为仅先核模式再按原始 `(run_id, binding)` 检索，保留掉卡或换卡后的 `device_lost` 终态证据与已完成工作量（`stress.start` 仍强制实时绑定核验）；`isgctl stress status|cancel` 新增 `--binding <JSON|@FILE|->`（可直接传 `--binding @job.json` 绕过实时枚举并经 `whoami` 校验模式），未传 `--binding` 时仅在非致命传感器／帧错下回落 `gpu.inventory` 并在 `-32005` 提示使用 `--binding @job.json`；`isg-gui` 允许已保留的运行句柄在设备失联未复验期间继续轮询至终态；新增客户端中途断连不取消运行任务的 IPC 与 E2E 测试。[工作进程说明](docs/V04-COMPUTE-WORKER.md)
+- **Vulkan 计时、尾批与自适应缓冲（`isg-compute-worker`）**：时间戳查询启用 `QUERY_FLAGS`（`TYPE_64 | WAIT`，保留 `NOT_READY` 防御回落）；改为跨批累加原始 `timestamp_ticks`（允许微小尾批如 3 字为 0 tick，单次终态 `ticks_to_ns` 转换仍要求总计时为正且任一无效批污染全局）；为缓冲分配加入紧预算自适应折半收缩（`Unsupported` 立即中止；`Target::Software` 保持 65,536 批上限以维持软件自检双批契约）。
+- **退出宽限、D-Bus 钉死与 `/run/isg-compute` 安全对齐（`isgd` / `isg-compute-worker`）**：新增共享 `crates/isgd/src/systemd_bus.rs`（校验系统总线套接字 `SO_PEERCRED` 为 PID 1 / UID 0，并将所有代理钉死于 `org.freedesktop.systemd1` 的 `OwnedUniqueName`），供 `plugins/manager.rs` 与 `stress_physical04.rs` 共用；收紧 `/run/isg-compute`（`0o700`）与 `worker.sock`（`0o600`，`0o7777` 掩码、`uid==0, gid==0`）及 `Hello` 握手 `gid` 校验；`stress_transport04.rs` 与 `stress_physical04.rs` 引入 `CLEAN_EXIT_GRACE`（2 秒）、单次 `org.freedesktop.DBus.Properties.GetAll` 服务退出三元组校验（`parse_service_exit_ok`）与 `ExitProbe::TransientBusError` 宽限重试／到期 fail-closed，工作进程退出前显式关闭流并 join 看门狗线程，`RefUnit` 拒绝显式记录 `tracing::warn!`。
+- **Vulkan 发现阶段零 AVC 诊断（`isg-compute-worker`）**：新增 `DeviceAccessProbe`（零 AVC `read_dir("/dev")` 检测 `nvidiactl` 与 `/dev/dri/renderD*` RW/`EACCES` 计数）与 `classify_vk_discovery`，将缺失 `/dev/nvidiactl`（NVIDIA）或无可读渲染节点（AMD）导致的发现阶段 `VK_ERROR_INITIALIZATION_FAILED` 准确映射为 `unsupported` 并输出脱敏 `stderr` 诊断，同时维持节点可读或设备创建阶段故障的 `worker_exit` 语义。
+
+### SELinux、systemd、打包、CLI 与 CI 闭环（Stage 2）
+
+- **SELinux 策略升级至 `module isg 1.3;`**：为 `isgd_t -> isg_compute_unit_t:service` 补充 `start` 以支持 PID 1 `RefUnit` 引用保持（直接 `StartUnit` 在工作进程侧 fail-closed，且显式断言拒绝 `isg_compute_unit_t:file`）；为 `isg_compute_t` 补充 `etc_t:lnk_file` 只读权限；在 `class dir` 与 `init_t -> isg_service_runtime:dir` 补充 `mounton`；`packaging/selinux/check-compute-policy.py` 同步校验 `service { start status stop }`、`etc_t`、`execmem` 拒绝及 7 类 `init_t` `mounton` 规则。[打包与策略说明](docs/V04-PACKAGING.md)
+- **systemd 单元卫生与可选 `video` 组兼容**：`isg-compute@.service` 新增 `__GL_SHADER_DISK_CACHE=0` 与 `MemoryAccounting=yes`／`TasksAccounting=yes`／`CPUAccounting=yes` 记账准备项；核心包 `isg` 新增默认不启用的 `/usr/share/isg/compute-video-group.conf`（`0644`，不拆分新包、绝不向 `/etc/group` 添加 `video` 成员），配套 `scripts/test-installed-compute.py --allow-video-group` 验证。
+- **RPM `%pre`、DEB `postinst` 与 udev 对齐**：对齐 `packaging/rpm/isg.spec` `%pre`（保持 `Requires(pre): shadow-utils, glibc-common, coreutils` 兼容 EL8/9/10）与 `packaging/deb/postinst` 的本地 `files` 来源、重复 UID/GID、非登录 shell、密码锁定双检（兼容 EL8/9 `LK` 与 EL10/Debian `L`）及 `{isg-compute, render}` 补充组校验，新增 Rocky 容器负向脚本 `scripts/test-rpm-pre-hygiene.sh`；更新 `packaging/udev/70-isg.rules` 同时标记 NVIDIA（`0x10de`）与 AMD（`0x1002`）的 `0x03*|0x12*` PCI 设备且不改权限。
+- **多厂商 `isgctl accept --hardware` 与 NVIDIA 阶梯试用**：`isgctl accept` 通过 `gpu.inventory` 按厂商分发（多卡与混插强制 `--device`，零 GPU 0 回落，保留 v0.3 `-32601` 兼容与 `accept --sim` 默认输出格式），新增 AMD 7 步 `amd_v04` 流程、`--readonly` 5 步 `v04_readonly` 模式与 `--stress-work <N>`；NVIDIA 6 步路径升级为有界纯向下候选梯队（功率 `[1000, 5000, 10000] mW`、图形偏移 `[15, 30] MHz`）、接受 `"verified: ..."` `power.write` 状态、贯通候选 `transaction_id` 并以 `DeviceCaps::matches_readback` 核对独立快照。[实机验收手册](docs/HARDWARE-ACCEPTANCE.md)
+- **CI 盲区闭环与静态回归门禁**：新增三项静态回归门禁与变异测试套件——将 `scripts/check-systemd-units.py` 与 `scripts/check-udev-rules.py` 同时接入 RPM `%check`、DEB 构建脚本与 CI，并在 CI 中运行 `scripts/check-shader.py --require-compiler`、`tests/test_check_*.py` 变异测试套件与 `udevadm verify`；扩充 `scripts/test-installed-compute.py`（`mountinfo`、`ns/{mnt,net}`、`dev/dri/card0`/`dev/video0`/`dev/fb0` 隐匿核验、`RefUnit` 保持与直接 `StartUnit` fail-closed）；在 CI 接入非 root `software_readback_bit_error`、EL8 测试二进制驱动的 `packaged_scope_confirms_clean_exit_without_dispatching_gpu_work`（CI 专用产物，不进入发布资产）、`isg-sim` root 权限测试（由静默空跑改为显式 `#[ignore]` + root 断言并在 CI 以 `sudo` 执行）及 Rocky `test-rpm-pre-hygiene.sh`。
+
+### 仍受实卡基线遥测门控、未在本分支启用的后续阶段项（Stage 3）
+
+- **`isg_compute_t` / seccomp 基线门控项**：`isg_compute_tmp_t` 私有临时类型、`proc_t` 只读放行、`self:process setsched` 与 `~@debug` 之后的 `SystemCallFilter=kcmp` 均待原版 `v0.4.0` 实卡 Enforcing `ausearch` 审计回执确认最小集合后再择项启用。
+- **工作进程硬性 cgroup 资源上限**：`MemoryHigh`、`MemoryMax`、`MemorySwapMax=0`、`TasksMax`、`CPUQuota`、`LimitNOFILE` 待实卡 RADV/ACO、APU 与多核工作站峰值 `memory.peak`／`pids.peak`／`cpu.stat` 采样标定后启用。
+- **物理大工作集拆分与 NVIDIA 可选扩展**：物理模式 16 MiB 暂存 + 128 MiB `DEVICE_LOCAL` 显存工作集拆分（与 `MemoryMax` 协同标定）、`StepReport.forward_readback` 类型化网格探测（仅当实卡基线发现非标准分数步长 VBIOS 时启用），以及可选专有 NVIDIA Vulkan 沙箱叠加层（Option B：`isg_nvidia_compute.pp`、`isg_compute_nv_t` 与 `compute-nvidia-proprietary.conf`，待实卡跟踪确认 `/dev/nvidia-uvm` 精确审计 ioctl 集合与 MDWE/`execmem` 需求后决定）。
+
+### 前序文档、审计与规划记录（2026-12-25 JST）
 
 - 文档同步与纠偏：移除 `README.md`、`CHANGELOG.md`、`docs/V04-PACKAGING.md` 与 `scripts/README.md` 中残留的候选版表述；将安装命令、升级基线（含手动降级回 `0.3.0` 前先停 `isg-compute.socket` 提示）、无头四包构建示例、五件发布 ELF 数量及无卡演示（`sim-v04.sh`、`isg-admin` 与 `umask 022` 要求）更新为 `0.4.0` 正式口径；修正 `docs/V04-AMD.md` 中关于实体 `amd.tuning.read` 与实际只读实现相冲突的描述；清理 `packaging/rpm/README.md` 的临时构建输出路径示例，并补齐各文档交叉链接。
 - 新增 `v0.4.0` 交接与净室审计记录：核对 `v0.4.0`（`d1ff6b9`）源码归档（378 文件、16 个 workspace crate、唯一非 UTF-8 文件 `stress.spv` 为无调试信息的 SPIR-V 1.3 编译产物）及第三方许可声明，并明确区分三类验证范围（托管 CI 已通过的正式提交 `d1ff6b9`、修复前候选提交 `42792ff` 的本地四机矩阵，以及尚未执行的实体 GPU 验收）。[0.4 交接与净室审计](docs/audits/10-v04-handoff-and-cleanroom-audit.md)
 - 新增四机最终产物复验手册：面向一次性虚拟机上的 Rocky Linux 8／9／10（SELinux Enforcing + `auditd`）与 Ubuntu 24.04，固化 `v0.4.0`（`d1ff6b9`）正式发布件 SHA-256 校验、离线依赖清单、审计窗口判定标准与回执归档步骤（四机最终产物实机复验尚未执行）。[0.4 四机最终产物复验](docs/V04-FOUR-MACHINE-REVERIFICATION.md)
 - 新增实体 NVIDIA 与 AMD GPU 验收方案（先基线采证、后代码整改）：在未修改 `v0.4.0` 代码的基线上，按只读遥测、受控计算基线采证、以及持卡者授权与回退保护下的可逆写入顺序组织验收，并定义脱敏的标准化回执格式 `physical-gpu-receipt.v1`（实体 GPU 现场测试尚未执行）。[0.4 实体 GPU 验收方案](docs/V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md)
-- 新增发布后问题整改设计（仅设计，尚未实施代码改动）：系统梳理待实机基线采证后择期推进的修复与变异测试方案，涵盖 SELinux `RefUnit` 与 `isg_compute_t` Vulkan ICD 策略边界、实体 NVIDIA `RealGpu` 缺失量化步长（`step=None`）引发的 `trials.rs` 回滚拒收问题、NVIDIA 专有 Vulkan ICD 沙箱与工作进程资源配额、GPU 失联后压测状态查询及 Vulkan 计时／尾批／退出宽限边界、以及 AMD 实机 `accept` 自动化、安全校验对齐与 CI 覆盖补齐。[0.4 发布后整改设计](docs/V04-POST-RELEASE-REMEDIATION-DESIGN.md)
+- 新增发布后问题整改设计：系统梳理各阶段修复与变异测试方案，涵盖 SELinux `RefUnit` 与 `isg_compute_t` Vulkan ICD 策略边界、实体 NVIDIA `RealGpu` 缺失量化步长（`step=None`）引发的 `trials.rs` 回滚拒收问题、NVIDIA 专有 Vulkan ICD 沙箱与工作进程资源配额、GPU 失联后压测状态查询及 Vulkan 计时／尾批／退出宽限边界、以及 AMD 实机 `accept` 自动化、安全校验对齐与 CI 覆盖补齐。[0.4 发布后整改设计](docs/V04-POST-RELEASE-REMEDIATION-DESIGN.md)
 
 ## 0.4.0 (2026-12-23)
 

@@ -78,8 +78,55 @@ fn memory_type(
     })
 }
 
+fn plan_allocations(
+    reqs: &[vk::MemoryRequirements; 4],
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    available: &[u64; vk::MAX_MEMORY_HEAPS],
+) -> Result<[u32; 4], TerminationReason> {
+    let mut remaining = *available;
+    let mut total = 0u64;
+    let mut types = [0u32; 4];
+    for index in [SOURCE, DESTINATION, UPLOAD, READBACK] {
+        let req = reqs[index];
+        let ty = memory_type(index, req, memory, &remaining)?;
+        total = total
+            .checked_add(req.size)
+            .ok_or(TerminationReason::InsufficientWork)?;
+        if total > MAX_ALLOCATED {
+            return Err(TerminationReason::InsufficientWork);
+        }
+        types[index] = ty;
+        remaining[memory.memory_types[ty as usize].heap_index as usize] -= req.size;
+    }
+    Ok(types)
+}
+
+fn try_with_adaptive_capacity<T>(
+    mut capacity: u32,
+    mut attempt: impl FnMut(u32) -> Result<T, TerminationReason>,
+) -> Result<(u32, T), TerminationReason> {
+    if capacity == 0 {
+        return Err(TerminationReason::Unsupported);
+    }
+    loop {
+        match attempt(capacity) {
+            Ok(value) => return Ok((capacity, value)),
+            Err(TerminationReason::InsufficientWork) if capacity > 1 => {
+                capacity /= 2;
+            }
+            Err(reason) => return Err(reason),
+        }
+    }
+}
+
 impl Buffers {
-    pub(crate) fn new(ctx: &Device, capacity: u32) -> Result<Self, TerminationReason> {
+    pub(crate) fn new(ctx: &Device, max_capacity: u32) -> Result<Self, TerminationReason> {
+        let (_, buffers) =
+            try_with_adaptive_capacity(max_capacity, |capacity| Self::try_new(ctx, capacity))?;
+        Ok(buffers)
+    }
+
+    fn try_new(ctx: &Device, capacity: u32) -> Result<Self, TerminationReason> {
         use vk::BufferUsageFlags as Usage;
         let device = &ctx.handle;
         let mut buffers = Self {
@@ -106,21 +153,7 @@ impl Buffers {
 
         // Charge actual allocation requirements, including alignment and shared heap use,
         // before allocating any Vulkan memory.
-        let mut remaining = ctx.available;
-        let mut total = 0u64;
-        let mut types = [0u32; 4];
-        for index in [SOURCE, DESTINATION, UPLOAD, READBACK] {
-            let req = reqs[index];
-            total = total
-                .checked_add(req.size)
-                .ok_or(TerminationReason::InsufficientWork)?;
-            if total > MAX_ALLOCATED {
-                return Err(TerminationReason::InsufficientWork);
-            }
-            let ty = memory_type(index, req, &ctx.memory, &remaining)?;
-            types[index] = ty;
-            remaining[ctx.memory.memory_types[ty as usize].heap_index as usize] -= req.size;
-        }
+        let types = plan_allocations(&reqs, &ctx.memory, &ctx.available)?;
         for (index, slot) in buffers.slots.iter_mut().enumerate() {
             let ty = types[index];
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(slot.buffer);
@@ -144,6 +177,10 @@ impl Buffers {
             }
         }
         Ok(buffers)
+    }
+
+    pub(crate) fn capacity(&self) -> u32 {
+        self.capacity
     }
 
     pub(crate) fn handle(&self, index: usize) -> vk::Buffer {
@@ -267,5 +304,130 @@ mod tests {
             memory_type(UPLOAD, only_local, &memory, &remaining),
             Err(TerminationReason::Unsupported)
         );
+    }
+
+    #[test]
+    fn adaptive_capacity_shrinks_on_tight_heap_budget() {
+        use vk::MemoryPropertyFlags as Flags;
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 2,
+            memory_heap_count: 1,
+            ..Default::default()
+        };
+        memory.memory_types[0].property_flags = Flags::DEVICE_LOCAL;
+        memory.memory_types[1].property_flags = Flags::HOST_VISIBLE | Flags::HOST_COHERENT;
+        let mut available = [0; vk::MAX_MEMORY_HEAPS];
+        available[0] = 64 * 1024;
+        let mut tried = Vec::new();
+        let (chosen, types) = try_with_adaptive_capacity(65_536, |cap| {
+            tried.push(cap);
+            let req = vk::MemoryRequirements {
+                size: u64::from(cap) * 4,
+                alignment: 4,
+                memory_type_bits: 0b11,
+            };
+            plan_allocations(&[req; 4], &memory, &available)
+        })
+        .unwrap();
+        assert_eq!(chosen, 4_096);
+        assert_eq!(tried, [65_536, 32_768, 16_384, 8_192, 4_096]);
+        assert_eq!(types, [1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn adaptive_capacity_shrinks_on_max_allocated_alignment_budget() {
+        use vk::MemoryPropertyFlags as Flags;
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 2,
+            memory_heap_count: 2,
+            ..Default::default()
+        };
+        memory.memory_types[0].property_flags = Flags::DEVICE_LOCAL;
+        memory.memory_types[0].heap_index = 0;
+        memory.memory_types[1].property_flags = Flags::HOST_VISIBLE | Flags::HOST_COHERENT;
+        memory.memory_types[1].heap_index = 1;
+        let mut available = [0; vk::MAX_MEMORY_HEAPS];
+        available[0] = 1024 * 1024 * 1024;
+        available[1] = 1024 * 1024 * 1024;
+
+        let mut tried = Vec::new();
+        let (chosen, types) = try_with_adaptive_capacity(65_536, |cap| {
+            tried.push(cap);
+            // Simulate a driver whose allocation alignment pushes 65,536 words past MAX_ALLOCATED
+            // (4 * 3 MiB = 12 MiB > 8 MiB) while 32,768 words fits (4 * 2 MiB = 8 MiB).
+            let aligned_size = if cap > 32_768 {
+                3 * 1024 * 1024
+            } else {
+                2 * 1024 * 1024
+            };
+            let req = vk::MemoryRequirements {
+                size: aligned_size,
+                alignment: 4096,
+                memory_type_bits: 0b11,
+            };
+            plan_allocations(&[req; 4], &memory, &available)
+        })
+        .unwrap();
+        assert_eq!(chosen, 32_768);
+        assert_eq!(tried, [65_536, 32_768]);
+        assert_eq!(types, [1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn adaptive_capacity_aborts_immediately_on_unsupported_and_non_budget_errors() {
+        use vk::MemoryPropertyFlags as Flags;
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 1,
+            memory_heap_count: 1,
+            ..Default::default()
+        };
+        memory.memory_types[0].property_flags = Flags::DEVICE_LOCAL;
+        let mut available = [0; vk::MAX_MEMORY_HEAPS];
+        available[0] = 1024 * 1024 * 1024;
+
+        // Even when total > MAX_ALLOCATED, missing HOST_VISIBLE must abort immediately as Unsupported.
+        let mut attempts = 0;
+        let result = try_with_adaptive_capacity(65_536, |cap| {
+            attempts += 1;
+            let req = vk::MemoryRequirements {
+                size: (u64::from(cap) * 4).max(4 * 1024 * 1024),
+                alignment: 4,
+                memory_type_bits: 0b1,
+            };
+            plan_allocations(&[req; 4], &memory, &available)
+        });
+        assert_eq!(result, Err(TerminationReason::Unsupported));
+        assert_eq!(attempts, 1);
+
+        for terminal in [
+            TerminationReason::OutOfMemory,
+            TerminationReason::DeviceLost,
+            TerminationReason::WorkerExit,
+        ] {
+            let mut calls = 0;
+            let res: Result<(u32, ()), _> = try_with_adaptive_capacity(65_536, |_| {
+                calls += 1;
+                Err(terminal)
+            });
+            assert_eq!(res, Err(terminal));
+            assert_eq!(calls, 1);
+        }
+
+        // Exhausted budget at capacity == 1 terminates with InsufficientWork.
+        let mut tried = Vec::new();
+        let exhausted: Result<(u32, ()), _> = try_with_adaptive_capacity(4, |cap| {
+            tried.push(cap);
+            Err(TerminationReason::InsufficientWork)
+        });
+        assert_eq!(exhausted, Err(TerminationReason::InsufficientWork));
+        assert_eq!(tried, [4, 2, 1]);
+
+        let zero_calls = std::cell::Cell::new(0);
+        let zero: Result<(u32, ()), _> = try_with_adaptive_capacity(0, |_| {
+            zero_calls.set(zero_calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(zero, Err(TerminationReason::Unsupported));
+        assert_eq!(zero_calls.get(), 0);
     }
 }

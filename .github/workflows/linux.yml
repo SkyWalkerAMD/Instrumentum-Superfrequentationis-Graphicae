@@ -38,7 +38,8 @@ jobs:
       - name: Prepare Linux build dependencies and locked crates
         run: |
           sudo apt-get update
-          sudo apt-get -y install pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libgl-dev
+          sudo apt-get -y install pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libgl-dev \
+            libvulkan1 mesa-vulkan-drivers glslang-tools spirv-tools udev
           rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
           cargo "+$RUST_VERSION" fetch --locked --target x86_64-unknown-linux-gnu
       - name: Check formatting and replay the 89 existing vectors and the scanner vectors
@@ -47,8 +48,27 @@ jobs:
           RUSTUP_TOOLCHAIN="$RUST_VERSION" bash tests/run-golden.sh
           python3 -B crates/isg-scanner-engine/tests/golden.py
           cargo "+$RUST_VERSION" test --locked --offline -p isg-scanner-engine
+      - name: Run static unit, shader, udev and audit-rejection gates
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check-systemd-units.py packaging/systemd --video-dropin packaging/systemd/compute-video-group.conf
+          python3 -B tests/test_check_systemd_units.py
+          python3 -B scripts/check-shader.py --require-compiler
+          python3 -B tests/test_check_shader.py
+          python3 -B scripts/check-udev-rules.py packaging/udev/70-isg.rules
+          python3 -B tests/test_check_udev_rules.py
+          udevadm verify packaging/udev/70-isg.rules
+          python3 -B scripts/test-package-audit-rejections.py
       - name: Test daemon, protocol, simulator and CLI
         run: cargo "+$RUST_VERSION" test --locked --offline --workspace --exclude isg-gui
+      - name: Verify software Vulkan readback bit-error detection
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          cargo "+$RUST_VERSION" test --locked --offline -p isg-compute-worker -- --list --ignored \
+            | grep -Fx -- 'self_check::tests::software_readback_bit_error: test'
+          cargo "+$RUST_VERSION" test --locked --offline -p isg-compute-worker \
+            -- --ignored --exact self_check::tests::software_readback_bit_error --nocapture
       - name: Exercise state directory ownership with a distinct UID
         run: |
           executable=$(cargo "+$RUST_VERSION" test --locked --offline -p isg-config \
@@ -71,6 +91,28 @@ jobs:
           trap 'sudo -n rmdir -- "$scratch"' EXIT
           sudo -n chmod 0711 "$scratch"
           sudo -n env LC_ALL=C TMPDIR="$scratch" "$executable" --test-threads=1 --nocapture
+      - name: Exercise simulator root socket peer-UID and foreign storage ownership checks
+        run: |
+          set -euo pipefail
+          bin_list=$(cargo "+$RUST_VERSION" test --locked --offline -p isg-sim \
+            --test socket --test storage_paths --no-run --message-format=json | python3 -B -c '
+          import json, sys
+          found = {
+              r["target"]["name"]: r["executable"]
+              for r in (json.loads(line) for line in sys.stdin)
+              if r.get("executable") and r.get("target", {}).get("name") in ("socket", "storage_paths")
+          }
+          print(found["socket"])
+          print(found["storage_paths"])')
+          mapfile -t bins <<< "$bin_list"
+          [[ ${#bins[@]} -eq 2 && -x ${bins[0]} && -x ${bins[1]} ]]
+          "${bins[0]}" --list --ignored | grep -Fx -- 'kernel_listener_uid_is_checked_before_the_first_frame_when_run_as_root: test'
+          "${bins[1]}" --list --ignored | grep -Fx -- 'foreign_owned_synthetic_entries_are_refused_when_run_as_root: test'
+          scratch=$(sudo -n mktemp -d /var/tmp/isg-sim-root.XXXXXXXX)
+          trap 'sudo -n rm -rf -- "$scratch"' EXIT
+          sudo -n chmod 0711 "$scratch"
+          sudo -n env LC_ALL=C TMPDIR="$scratch" "${bins[0]}" --ignored --exact kernel_listener_uid_is_checked_before_the_first_frame_when_run_as_root --nocapture
+          sudo -n env LC_ALL=C TMPDIR="$scratch" "${bins[1]}" --ignored --exact foreign_owned_synthetic_entries_are_refused_when_run_as_root --nocapture
       - name: Test GUI state, editors and gui_interactions without a display
         run: env -u DISPLAY -u WAYLAND_DISPLAY cargo "+$RUST_VERSION" test --locked --offline -p isg-gui
       - name: Lint all targets and features
@@ -190,6 +232,39 @@ jobs:
               python3 scripts/test-elf-rejections.py /out/release
               bash packaging/rpm/build.sh /out/release /out/rpm
             '
+      - name: Build the EL8 isgd scope test executable offline
+        run: |
+          sdk=$(rustc "+$RUST_VERSION" --print sysroot)
+          docker run -i --rm --platform linux/amd64 --network none -w /src \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/isg-out:/out" \
+            -v "$sdk:/opt/isg-rust:ro" -v "$RUNNER_TEMP/isg-cargo:/cargo" \
+            -e RUST_VERSION -e CARGO_HOME=/cargo -e CARGO_NET_OFFLINE=true -e CARGO_BUILD_JOBS=3 \
+            isg-rocky8-build bash -euo pipefail <<'EOF'
+          export PATH=/opt/isg-rust/bin:$PATH
+          export CARGO_TARGET_DIR=/tmp/isgd-scope-target
+          export CARGO_INCREMENTAL=0
+          export CARGO_PROFILE_DEV_DEBUG=0
+          export CARGO_PROFILE_TEST_DEBUG=0
+          export RUSTFLAGS="-Ctarget-cpu=x86-64-v2 -Clinker=/usr/bin/gcc"
+          export CC=/usr/bin/gcc
+          export CFLAGS="-march=x86-64 -mtune=generic"
+          scope_bin=$(cargo test --locked --offline -p isgd --bin isgd \
+            --target x86_64-unknown-linux-gnu --no-run --message-format=json | python3 -B -c '
+          import json, sys
+          entries = (json.loads(line) for line in sys.stdin)
+          binary, = (
+              r["executable"] for r in entries
+              if r.get("profile", {}).get("test")
+              and r.get("target", {}).get("name") == "isgd"
+              and "bin" in r.get("target", {}).get("kind", [])
+              and r.get("executable")
+          )
+          print(binary)')
+          "$scope_bin" --list --ignored | grep -Fx -- \
+            'stress_physical04::tests::packaged_scope_confirms_clean_exit_without_dispatching_gpu_work: test'
+          install -D -m 0755 -- "$scope_bin" /out/scope-test/isgd-scope-test
+          env -i LC_ALL=C /lib64/ld-linux-x86-64.so.2 --list /out/scope-test/isgd-scope-test
+          EOF
       - name: Boot Rocky 8 and run the native release E2E on Nehalem-v1
         timeout-minutes: 95
         run: |
@@ -200,6 +275,12 @@ jobs:
         with:
           name: rocky8-release-and-rpm
           path: ${{ runner.temp }}/isg-release.tar.gz
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
+        with:
+          name: isgd-scope-test-bin
+          path: ${{ runner.temp }}/isg-out/scope-test/isgd-scope-test
           if-no-files-found: error
           overwrite: true
 
@@ -302,6 +383,11 @@ jobs:
         with:
           name: published-upgrade-packages
           path: ${{ runner.temp }}/baseline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, node24
+        if: matrix.kind == 'deb' || matrix.kind == 'rhel'
+        with:
+          name: isgd-scope-test-bin
+          path: ${{ runner.temp }}/scope-test
       - name: Extract the common release files
         run: tar -C "$RUNNER_TEMP/isg-download" -xzf "$RUNNER_TEMP/isg-download/isg-release.tar.gz"
       - name: Upgrade both v0.3.0 DEBs, exercise systemd, downgrade and purge
@@ -315,8 +401,10 @@ jobs:
           sudo apt-get -y install udev systemd dbus-daemon python3-dbus python3-gi util-linux binutils diffutils
           bindir="$RUNNER_TEMP/isg-download/release"
           out="$RUNNER_TEMP/isg-deb"
+          scope_bin="$RUNNER_TEMP/scope-test/isgd-scope-test"
+          chmod 0755 "$scope_bin"
           bash packaging/deb/build.sh "$bindir" "$out"
-          sudo bash scripts/test-package.sh deb "$bindir" \
+          sudo env ISG_INSTALLED_SCOPE_TEST_BIN="$scope_bin" bash scripts/test-package.sh deb "$bindir" \
             "$out/isg_${PKG_VERSION}-1_amd64.deb" "$out/isg-gui_${PKG_VERSION}-1_amd64.deb" \
             --upgrade-from "$RUNNER_TEMP/baseline/v0.3.0/isg_0.3.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" \
             --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.3.0/isg-gui_0.3.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" --systemd
@@ -353,6 +441,15 @@ jobs:
                 [[ $ID = rocky ]]
                 dnf -y install binutils diffutils findutils python3 shadow-utils util-linux
                 bash scripts/test-package.sh rpm "${packages[@]}"
+                bash scripts/test-rpm-pre-hygiene.sh "/bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm"
+                dnf -y install checkpolicy python3-setools python3-libselinux
+                dnf -y --setopt=tsflags= install "/bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm"
+                shopt -s nullglob
+                policies=(/etc/selinux/targeted/policy/policy.*)
+                [[ ${#policies[@]} -eq 1 ]]
+                python3 -B packaging/selinux/check-compute-policy.py \
+                  --policy "${policies[0]}" \
+                  --file-contexts /etc/selinux/targeted/contexts/files/file_contexts
               else
                 [[ $KIND = ubi && $ID = rhel ]]
                 bash scripts/test-ubi.sh "${packages[@]}"
@@ -375,7 +472,10 @@ jobs:
             display=x11
           fi
           bundle="$RUNNER_TEMP/isg-download"
-          sudo env ISG_SELINUX_GUI_DISPLAY="$display" bash scripts/test-package.sh rpm "$bundle/release" \
+          scope_bin="$RUNNER_TEMP/scope-test/isgd-scope-test"
+          chmod 0755 "$scope_bin"
+          sudo env ISG_SELINUX_GUI_DISPLAY="$display" ISG_INSTALLED_SCOPE_TEST_BIN="$scope_bin" \
+            bash scripts/test-package.sh rpm "$bundle/release" \
             "$bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm" "$bundle/rpm/isg-gui-$PKG_VERSION-1.el8.x86_64.rpm" \
             --upgrade-from "$RUNNER_TEMP/baseline/v0.3.0/isg-0.3.0-1.el8.x86_64.rpm" \
             --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.3.0/isg-gui-0.3.0-1.el8.x86_64.rpm" --enforcing

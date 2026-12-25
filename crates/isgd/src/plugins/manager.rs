@@ -1,18 +1,14 @@
 use super::{identity, trusted_file, unit, Manifest};
+use crate::systemd_bus::{connect_systemd, proxy, SERVICE, UNIT};
 use futures_util::StreamExt;
 use std::{fs, io, os::unix::fs::MetadataExt, path::Path, time::Duration};
 use tokio::time::timeout;
 use zbus::{
     names::OwnedUniqueName,
-    proxy::{Builder, CacheProperties},
     zvariant::{OwnedObjectPath, OwnedValue, Value},
     Connection, Proxy,
 };
 
-const SYSTEMD: &str = "org.freedesktop.systemd1";
-const MANAGER: &str = "org.freedesktop.systemd1.Manager";
-const UNIT: &str = "org.freedesktop.systemd1.Unit";
-const SERVICE: &str = "org.freedesktop.systemd1.Service";
 const DEADLINE: Duration = Duration::from_secs(4);
 
 pub(super) struct ManagedUnit {
@@ -50,21 +46,6 @@ async fn bounded<T>(operation: impl std::future::Future<Output = io::Result<T>>)
             "systemd provider operation timed out",
         )
     })?
-}
-
-async fn proxy(
-    conn: &Connection,
-    owner: &OwnedUniqueName,
-    path: OwnedObjectPath,
-    interface: &'static str,
-) -> zbus::Result<Proxy<'static>> {
-    Builder::new(conn)
-        .destination(owner.clone())?
-        .path(path)?
-        .interface(interface)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
 }
 
 async fn field<T>(proxy: &Proxy<'_>, key: &str) -> io::Result<T>
@@ -205,47 +186,7 @@ async fn host_root(
 impl ManagedUnit {
     pub(super) async fn open(name: &str) -> io::Result<Self> {
         bounded(async {
-            let socket = tokio::net::UnixStream::connect("/run/dbus/system_bus_socket").await?;
-            // All supported systems use PID 1's socket-activated system bus.
-            // Authenticate this descriptor before trusting the broker's replies.
-            let peer = socket.peer_cred()?;
-            if peer.pid() != Some(1) || peer.uid() != 0 {
-                return Err(io::Error::other(
-                    "system bus listener does not belong to system PID 1",
-                ));
-            }
-            let conn = zbus::connection::Builder::unix_stream(socket)
-                .build()
-                .await
-                .map_err(io::Error::other)?;
-            let broker = zbus::fdo::DBusProxy::new(&conn)
-                .await
-                .map_err(io::Error::other)?;
-            let owner = broker
-                .get_name_owner(SYSTEMD.try_into().map_err(io::Error::other)?)
-                .await
-                .map_err(io::Error::other)?;
-            let pid = broker
-                .get_connection_unix_process_id((&owner).into())
-                .await
-                .map_err(io::Error::other)?;
-            let uid = broker
-                .get_connection_unix_user((&owner).into())
-                .await
-                .map_err(io::Error::other)?;
-            if (pid, uid) != (1, 0) {
-                return Err(io::Error::other("systemd bus owner is not system PID 1"));
-            }
-            let manager = proxy(
-                &conn,
-                &owner,
-                "/org/freedesktop/systemd1"
-                    .try_into()
-                    .map_err(io::Error::other)?,
-                MANAGER,
-            )
-            .await
-            .map_err(io::Error::other)?;
+            let (conn, owner, manager) = connect_systemd().await?;
             host_root(&conn, &owner, &manager).await?;
             // This reference outlives both validations, the accepted provider
             // socket, and the final stop. The private connection releases it on drop.
@@ -605,6 +546,7 @@ fn job_number(path: &OwnedObjectPath) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::systemd_bus::MANAGER;
     use std::sync::{
         atomic::{AtomicU32, Ordering},
         Arc,

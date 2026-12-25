@@ -3,15 +3,210 @@ use isg_protocol::{
     v04::{GpuBinding, GpuVendor, TerminationReason},
     PciBdf,
 };
-use std::{ffi::CStr, path::Path};
+use std::{
+    ffi::{CStr, OsStr},
+    fmt::Write as _,
+    fs,
+    path::Path,
+};
 
-use crate::fence::classify_vk;
+use crate::fence::{classify_vk, classify_vk_discovery, DeviceAccessProbe};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Target<'a> {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Physical(&'a GpuBinding),
     Software,
+}
+
+impl Target<'_> {
+    fn vendor(self) -> Option<GpuVendor> {
+        match self {
+            Self::Physical(binding) => Some(binding.vendor),
+            Self::Software => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum RenderAccess {
+    ReadWrite,
+    PermissionDenied,
+    OtherError,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_render_node_name(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|text| text.strip_prefix("renderD"))
+        .is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn check_render_access(path: &Path) -> RenderAccess {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return RenderAccess::OtherError;
+    };
+    if unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK) } == 0 {
+        return RenderAccess::ReadWrite;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EACCES | libc::EPERM) => RenderAccess::PermissionDenied,
+        _ => RenderAccess::OtherError,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+fn check_render_access(path: &Path) -> RenderAccess {
+    match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(_) => RenderAccess::ReadWrite,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            RenderAccess::PermissionDenied
+        }
+        Err(_) => RenderAccess::OtherError,
+    }
+}
+
+impl DeviceAccessProbe {
+    pub(crate) fn collect() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::collect_from(Path::new("/dev"), Path::new("/dev/dri"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::default()
+        }
+    }
+
+    /// Inspect `/dev` via directory entries only (never `open()` or `stat()` on `/dev/nvidiactl`,
+    /// avoiding SELinux AVCs) and count RW vs `EACCES`/`EPERM` `/dev/dri/renderD<digits>` nodes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn collect_from(dev_dir: &Path, dri_dir: &Path) -> Self {
+        Self::collect_with(dev_dir, dri_dir, check_render_access)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn collect_with(
+        dev_dir: &Path,
+        dri_dir: &Path,
+        mut check_access: impl FnMut(&Path) -> RenderAccess,
+    ) -> Self {
+        let nvidia_ctl_present = fs::read_dir(dev_dir).ok().is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name() == OsStr::new("nvidiactl"))
+        });
+        let mut readable_render_nodes = 0;
+        let mut inaccessible_render_nodes = 0;
+        if let Ok(entries) = fs::read_dir(dri_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !is_render_node_name(&name) {
+                    continue;
+                }
+                match check_access(&entry.path()) {
+                    RenderAccess::ReadWrite => readable_render_nodes += 1,
+                    RenderAccess::PermissionDenied => inaccessible_render_nodes += 1,
+                    RenderAccess::OtherError => {}
+                }
+            }
+        }
+        Self {
+            readable_render_nodes,
+            inaccessible_render_nodes,
+            nvidia_ctl_present,
+        }
+    }
+}
+
+fn target_label(vendor: Option<GpuVendor>) -> &'static str {
+    match vendor {
+        Some(GpuVendor::Nvidia) => "physical_nvidia",
+        Some(GpuVendor::Amd) => "physical_amd",
+        None => "software",
+    }
+}
+
+fn discovery_diagnostic(
+    stage: &'static str,
+    error: Option<vk::Result>,
+    vendor: Option<GpuVendor>,
+    mapped: TerminationReason,
+    probe: &DeviceAccessProbe,
+) -> String {
+    let mut line = format!(
+        "isg-compute-worker: vulkan stage={stage} target={} mapped={mapped:?} nvidia_ctl_present={} readable_render={} inaccessible_render={}",
+        target_label(vendor),
+        probe.nvidia_ctl_present,
+        probe.readable_render_nodes,
+        probe.inaccessible_render_nodes,
+    );
+    if let Some(err) = error {
+        let _ = write!(&mut line, " vk={err:?}");
+    }
+    if probe.readable_render_nodes == 0 && probe.inaccessible_render_nodes > 0 {
+        line.push_str(
+            " hint=\"/dev/dri/renderD* inaccessible; check render/video group or /usr/share/isg/compute-video-group.conf\"",
+        );
+    }
+    line
+}
+
+fn classify_discovery_with_probe(
+    stage: &'static str,
+    error: vk::Result,
+    target: Target<'_>,
+    probe: impl FnOnce() -> DeviceAccessProbe,
+) -> (TerminationReason, Option<String>) {
+    if error != vk::Result::ERROR_INITIALIZATION_FAILED {
+        return (classify_vk(error), None);
+    }
+    let vendor = target.vendor();
+    let snapshot = probe();
+    let mapped = classify_vk_discovery(error, vendor, &snapshot);
+    let diag = discovery_diagnostic(stage, Some(error), vendor, mapped, &snapshot);
+    (mapped, Some(diag))
+}
+
+fn classify_discovery(
+    stage: &'static str,
+    error: vk::Result,
+    target: Target<'_>,
+) -> TerminationReason {
+    let (mapped, diag) =
+        classify_discovery_with_probe(stage, error, target, DeviceAccessProbe::collect);
+    if let Some(line) = diag {
+        eprintln!("{line}");
+    }
+    mapped
+}
+
+fn no_matching_device(
+    target: Target<'_>,
+    probe: impl FnOnce() -> DeviceAccessProbe,
+) -> (TerminationReason, Option<String>) {
+    let diag = match target {
+        Target::Physical(binding) => {
+            let snapshot = probe();
+            Some(discovery_diagnostic(
+                "select_physical_device",
+                None,
+                Some(binding.vendor),
+                TerminationReason::Unsupported,
+                &snapshot,
+            ))
+        }
+        Target::Software => None,
+    };
+    (TerminationReason::Unsupported, diag)
 }
 
 struct LoadedInstance {
@@ -177,11 +372,14 @@ impl Device {
             .api_version(vk::API_VERSION_1_1);
         let options = vk::InstanceCreateInfo::default().application_info(&app);
         let instance = LoadedInstance {
-            handle: unsafe { entry.create_instance(&options, None) }.map_err(classify_vk)?,
+            handle: unsafe { entry.create_instance(&options, None) }
+                .map_err(|err| classify_discovery("create_instance", err, target))?,
             _entry: entry,
         };
         let mut selected = None;
-        for gpu in unsafe { instance.handle.enumerate_physical_devices() }.map_err(classify_vk)? {
+        for gpu in unsafe { instance.handle.enumerate_physical_devices() }
+            .map_err(|err| classify_discovery("enumerate_physical_devices", err, target))?
+        {
             let props = unsafe { instance.handle.get_physical_device_properties(gpu) };
             if props.api_version < vk::API_VERSION_1_1 {
                 continue;
@@ -196,7 +394,16 @@ impl Device {
                 return Err(TerminationReason::Unsupported);
             }
         }
-        let (gpu, props) = selected.ok_or(TerminationReason::Unsupported)?;
+        let (gpu, props) = match selected {
+            Some(choice) => choice,
+            None => {
+                let (reason, diag) = no_matching_device(target, DeviceAccessProbe::collect);
+                if let Some(line) = diag {
+                    eprintln!("{line}");
+                }
+                return Err(reason);
+            }
+        };
         let families = unsafe {
             instance
                 .handle
@@ -228,8 +435,18 @@ impl Device {
             .queue_family_index(family)
             .queue_priorities(&priorities)];
         let device_create = vk::DeviceCreateInfo::default().queue_create_infos(&queue_create);
-        let handle = unsafe { instance.handle.create_device(gpu, &device_create, None) }
-            .map_err(classify_vk)?;
+        let handle = unsafe { instance.handle.create_device(gpu, &device_create, None) }.map_err(
+            |err| {
+                let mapped = classify_vk(err);
+                if err == vk::Result::ERROR_INITIALIZATION_FAILED {
+                    eprintln!(
+                        "isg-compute-worker: vulkan stage=create_device target={} mapped={mapped:?} vk={err:?}",
+                        target_label(target.vendor()),
+                    );
+                }
+                mapped
+            },
+        )?;
         let queue = unsafe { handle.get_device_queue(family, 0) };
         Ok(Self {
             handle,
@@ -301,5 +518,346 @@ mod tests {
         budget.heap_usage[0] = 500 * MIB;
         assert_eq!(heap_allowances(&memory, Some(&budget))[0], 0);
         assert_eq!(heap_allowances(&memory, None)[0], 64 * MIB);
+    }
+
+    struct TempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            loop {
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path =
+                    std::env::temp_dir().join(format!("isg-compute-worker-{label}-{pid}-{id}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create temp dir {}: {err}", path.display()),
+                }
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn restore_writable_recursive(dir: &Path) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if meta.is_dir() {
+                        restore_writable_recursive(&path);
+                    }
+                    if !meta.file_type().is_symlink() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+                            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let mut perms = meta.permissions();
+                            if perms.readonly() {
+                                #[allow(clippy::permissions_set_readonly_false)]
+                                perms.set_readonly(false);
+                                let _ = fs::set_permissions(&path, perms);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            restore_writable_recursive(&self.path);
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_inaccessible(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn device_access_probe_collect_from_detects_nvidiactl_and_render_nodes() {
+        let root = TempDir::new("probe-from");
+        let saved_path = root.path().to_path_buf();
+        let dev_dir = root.path().join("dev");
+        let dri_dir = dev_dir.join("dri");
+        fs::create_dir_all(&dri_dir).unwrap();
+
+        // Empty directories report no devices.
+        assert_eq!(
+            DeviceAccessProbe::collect_from(&dev_dir, &dri_dir),
+            DeviceAccessProbe::default()
+        );
+
+        // Missing directories fail gracefully with zeroed counts.
+        assert_eq!(
+            DeviceAccessProbe::collect_from(
+                &root.path().join("no-dev"),
+                &root.path().join("no-dri")
+            ),
+            DeviceAccessProbe::default()
+        );
+
+        // Make nvidiactl inaccessible to prove read_dir detection never opens it.
+        let nvidiactl = dev_dir.join("nvidiactl");
+        fs::write(&nvidiactl, b"").unwrap();
+        make_inaccessible(&nvidiactl);
+        fs::write(dev_dir.join("nvidia0"), b"").unwrap();
+
+        // Valid render nodes: one RW, one inaccessible.
+        fs::write(dri_dir.join("renderD128"), b"").unwrap();
+        let blocked = dri_dir.join("renderD129");
+        fs::write(&blocked, b"").unwrap();
+        make_inaccessible(&blocked);
+
+        // Non-matching entries must be ignored completely.
+        fs::write(dri_dir.join("card0"), b"").unwrap();
+        fs::write(dri_dir.join("renderD"), b"").unwrap();
+        fs::write(dri_dir.join("renderDfoo"), b"").unwrap();
+        fs::write(dri_dir.join("renderD128a"), b"").unwrap();
+        fs::create_dir(dri_dir.join("by-path")).unwrap();
+
+        let probe = DeviceAccessProbe::collect_from(&dev_dir, &dri_dir);
+        assert!(probe.nvidia_ctl_present);
+        assert_eq!(
+            probe.readable_render_nodes + probe.inaccessible_render_nodes,
+            2
+        );
+
+        #[cfg(target_os = "linux")]
+        let enforce_dac = unsafe { libc::geteuid() != 0 };
+        #[cfg(not(target_os = "linux"))]
+        let enforce_dac = true;
+
+        if enforce_dac {
+            assert_eq!(probe.readable_render_nodes, 1);
+            assert_eq!(probe.inaccessible_render_nodes, 1);
+        }
+
+        drop(root);
+        assert!(!saved_path.exists());
+    }
+
+    #[test]
+    fn device_access_probe_collect_with_counts_rw_eacces_and_ignores_non_render() {
+        let root = TempDir::new("probe-with");
+        let dev_dir = root.path().join("dev");
+        let dri_dir = dev_dir.join("dri");
+        fs::create_dir_all(&dri_dir).unwrap();
+
+        for name in [
+            "renderD128",
+            "renderD129",
+            "renderD130",
+            "card0",
+            "renderD",
+            "renderDfoo",
+            "renderD99x",
+        ] {
+            fs::write(dri_dir.join(name), b"").unwrap();
+        }
+        fs::create_dir(dri_dir.join("by-path")).unwrap();
+
+        let mut checked = Vec::new();
+        let probe = DeviceAccessProbe::collect_with(&dev_dir, &dri_dir, |path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            checked.push(name.clone());
+            match name.as_str() {
+                "renderD128" => RenderAccess::ReadWrite,
+                "renderD129" => RenderAccess::PermissionDenied,
+                "renderD130" => RenderAccess::OtherError,
+                other => panic!("unexpected non-render entry probed: {other}"),
+            }
+        });
+        checked.sort();
+        assert_eq!(checked, ["renderD128", "renderD129", "renderD130"]);
+        assert_eq!(
+            probe,
+            DeviceAccessProbe {
+                readable_render_nodes: 1,
+                inaccessible_render_nodes: 1,
+                nvidia_ctl_present: false,
+            }
+        );
+
+        fs::write(dev_dir.join("nvidiactl"), b"").unwrap();
+        let probe_with_nv = DeviceAccessProbe::collect_with(&dev_dir, &dri_dir, |path| match path
+            .file_name()
+            .and_then(OsStr::to_str)
+        {
+            Some("renderD128") => RenderAccess::ReadWrite,
+            Some("renderD129") => RenderAccess::PermissionDenied,
+            Some("renderD130") => RenderAccess::OtherError,
+            other => panic!("unexpected entry probed: {other:?}"),
+        });
+        assert!(probe_with_nv.nvidia_ctl_present);
+        assert_eq!(probe_with_nv.readable_render_nodes, 1);
+        assert_eq!(probe_with_nv.inaccessible_render_nodes, 1);
+    }
+
+    #[test]
+    fn discovery_classification_and_privacy_safe_diagnostics() {
+        let nv_bdf = "0000:81:00.0";
+        let nv_uuid = "GPU-12345678-9abc-def0-1234-56789abcdef0";
+        let nv_binding = GpuBinding {
+            bdf: nv_bdf.parse().unwrap(),
+            uuid: Some(nv_uuid.to_owned()),
+            generation: 7,
+            vendor: GpuVendor::Nvidia,
+        };
+        let amd_bdf = "0000:c1:00.0";
+        let amd_binding = GpuBinding {
+            bdf: amd_bdf.parse().unwrap(),
+            uuid: None,
+            generation: 3,
+            vendor: GpuVendor::Amd,
+        };
+
+        let (reason, diag) = classify_discovery_with_probe(
+            "enumerate_physical_devices",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            Target::Physical(&nv_binding),
+            || DeviceAccessProbe {
+                readable_render_nodes: 1,
+                inaccessible_render_nodes: 0,
+                nvidia_ctl_present: false,
+            },
+        );
+        assert_eq!(reason, TerminationReason::Unsupported);
+        let diag = diag.expect("diagnostic line");
+        assert!(diag.contains("stage=enumerate_physical_devices"));
+        assert!(diag.contains("target=physical_nvidia"));
+        assert!(diag.contains("mapped=Unsupported"));
+        assert!(diag.contains("nvidia_ctl_present=false"));
+        assert!(diag.contains("vk=ERROR_INITIALIZATION_FAILED"));
+        assert!(!diag.contains(nv_bdf));
+        assert!(!diag.contains(nv_uuid));
+        assert!(!diag.contains('\n'));
+
+        let (reason, diag) = classify_discovery_with_probe(
+            "create_instance",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            Target::Physical(&nv_binding),
+            || DeviceAccessProbe {
+                readable_render_nodes: 0,
+                inaccessible_render_nodes: 0,
+                nvidia_ctl_present: true,
+            },
+        );
+        assert_eq!(reason, TerminationReason::WorkerExit);
+        let diag = diag.expect("diagnostic line");
+        assert!(diag.contains("mapped=WorkerExit"));
+        assert!(diag.contains("nvidia_ctl_present=true"));
+        assert!(!diag.contains(nv_bdf));
+        assert!(!diag.contains(nv_uuid));
+
+        let (reason, diag) = classify_discovery_with_probe(
+            "enumerate_physical_devices",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            Target::Physical(&amd_binding),
+            || DeviceAccessProbe {
+                readable_render_nodes: 0,
+                inaccessible_render_nodes: 1,
+                nvidia_ctl_present: false,
+            },
+        );
+        assert_eq!(reason, TerminationReason::Unsupported);
+        let diag = diag.expect("diagnostic line");
+        assert!(diag.contains("target=physical_amd"));
+        assert!(diag.contains("readable_render=0"));
+        assert!(diag.contains("inaccessible_render=1"));
+        assert!(diag.contains("/usr/share/isg/compute-video-group.conf"));
+        assert!(!diag.contains(amd_bdf));
+
+        let (reason, diag) = classify_discovery_with_probe(
+            "create_instance",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            Target::Physical(&amd_binding),
+            || DeviceAccessProbe {
+                readable_render_nodes: 1,
+                inaccessible_render_nodes: 0,
+                nvidia_ctl_present: false,
+            },
+        );
+        assert_eq!(reason, TerminationReason::WorkerExit);
+        let diag = diag.expect("diagnostic line");
+        assert!(diag.contains("mapped=WorkerExit"));
+        assert!(!diag.contains("compute-video-group.conf"));
+        assert!(!diag.contains(amd_bdf));
+
+        let (reason, diag) = classify_discovery_with_probe(
+            "create_instance",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            Target::Software,
+            || DeviceAccessProbe {
+                readable_render_nodes: 1,
+                inaccessible_render_nodes: 0,
+                nvidia_ctl_present: true,
+            },
+        );
+        assert_eq!(reason, TerminationReason::Unsupported);
+        assert!(diag.expect("diagnostic line").contains("target=software"));
+
+        // Non-initialization errors must skip probing and delegate to classify_vk.
+        let (reason, diag) = classify_discovery_with_probe(
+            "create_instance",
+            vk::Result::ERROR_INCOMPATIBLE_DRIVER,
+            Target::Physical(&nv_binding),
+            || panic!("probe must not run on non-init errors"),
+        );
+        assert_eq!(reason, TerminationReason::Unsupported);
+        assert!(diag.is_none());
+
+        let (reason, diag) = classify_discovery_with_probe(
+            "enumerate_physical_devices",
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            Target::Physical(&amd_binding),
+            || panic!("probe must not run on non-init errors"),
+        );
+        assert_eq!(reason, TerminationReason::OutOfMemory);
+        assert!(diag.is_none());
+
+        // Missing physical selection (e.g. lavapipe co-installed) emits privacy-safe probe summary.
+        let (reason, diag) =
+            no_matching_device(Target::Physical(&amd_binding), || DeviceAccessProbe {
+                readable_render_nodes: 0,
+                inaccessible_render_nodes: 1,
+                nvidia_ctl_present: false,
+            });
+        assert_eq!(reason, TerminationReason::Unsupported);
+        let diag = diag.expect("diagnostic line");
+        assert!(diag.contains("stage=select_physical_device"));
+        assert!(diag.contains("inaccessible_render=1"));
+        assert!(diag.contains("/usr/share/isg/compute-video-group.conf"));
+        assert!(!diag.contains(amd_bdf));
+
+        let (reason, diag) = no_matching_device(Target::Software, || {
+            panic!("probe must not run for software")
+        });
+        assert_eq!(reason, TerminationReason::Unsupported);
+        assert!(diag.is_none());
     }
 }

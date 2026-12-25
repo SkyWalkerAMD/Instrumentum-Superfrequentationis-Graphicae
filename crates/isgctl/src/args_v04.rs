@@ -40,6 +40,9 @@ pub enum Command {
         device: PciBdf,
         #[arg(long, value_name = "ID", value_parser = clap::value_parser!(u64).range(1..))]
         run_id: u64,
+        /// Saved GpuBinding or StressStatus JSON as inline JSON, a file, @FILE, or - for stdin.
+        #[arg(long, value_name = "INPUT")]
+        binding: Option<String>,
     },
     /// Request cancellation of a specific run.
     Cancel {
@@ -47,6 +50,9 @@ pub enum Command {
         device: PciBdf,
         #[arg(long, value_name = "ID", value_parser = clap::value_parser!(u64).range(1..))]
         run_id: u64,
+        /// Saved GpuBinding or StressStatus JSON as inline JSON, a file, @FILE, or - for stdin.
+        #[arg(long, value_name = "INPUT")]
+        binding: Option<String>,
     },
 }
 
@@ -90,16 +96,93 @@ mod tests {
             .unwrap();
             assert!(cli.sim);
             match (subcommand, cli.command.prepare(cli.sim).unwrap()) {
-                ("status", Task::V04(Command::Status { device, run_id }))
-                | ("cancel", Task::V04(Command::Cancel { device, run_id })) => {
+                (
+                    "status",
+                    Task::V04(Command::Status {
+                        device,
+                        run_id,
+                        binding,
+                    }),
+                )
+                | (
+                    "cancel",
+                    Task::V04(Command::Cancel {
+                        device,
+                        run_id,
+                        binding,
+                    }),
+                ) => {
                     assert_eq!(device.as_str(), BDF);
                     assert_eq!(run_id, u64::MAX);
+                    assert_eq!(binding, None);
                 }
                 _ => panic!("unexpected stress command"),
             }
         }
         assert!(parse(&["stress", "observations"]).is_err());
         assert!(parse(&["stress", "cancel", "--device", BDF, "--run-id", "0"]).is_err());
+    }
+
+    #[test]
+    fn status_and_cancel_parse_optional_binding_source() {
+        for (subcommand, source) in [
+            ("status", "@job.json"),
+            (
+                "cancel",
+                r#"{"bdf":"0000:01:00.0","generation":1,"vendor":"amd"}"#,
+            ),
+        ] {
+            let cli = parse(&[
+                "stress",
+                subcommand,
+                "--device",
+                BDF,
+                "--run-id",
+                "42",
+                "--binding",
+                source,
+            ])
+            .unwrap();
+            assert!(!cli.sim);
+            match (subcommand, cli.command.prepare(cli.sim).unwrap()) {
+                (
+                    "status",
+                    Task::V04(Command::Status {
+                        device,
+                        run_id,
+                        binding,
+                    }),
+                )
+                | (
+                    "cancel",
+                    Task::V04(Command::Cancel {
+                        device,
+                        run_id,
+                        binding,
+                    }),
+                ) => {
+                    assert_eq!(device.as_str(), BDF);
+                    assert_eq!(run_id, 42);
+                    assert_eq!(binding.as_deref(), Some(source));
+                }
+                _ => panic!("unexpected stress command"),
+            }
+        }
+        assert!(parse(&[
+            "stress",
+            "start",
+            "--device",
+            BDF,
+            "--workload",
+            "vram",
+            "--expected-min-work",
+            "1",
+            "--timeout-ms",
+            "100",
+            "--binding",
+            "@job.json",
+        ])
+        .is_err());
     }
 
     #[test]

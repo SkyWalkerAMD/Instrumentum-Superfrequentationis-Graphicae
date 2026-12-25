@@ -216,6 +216,13 @@ pub enum AcceptanceMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum AcceptanceProfile {
+    AmdV04,
+    V04Readonly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StepOutcome {
     Passed,
     Failed,
@@ -235,6 +242,8 @@ pub struct AcceptanceStep {
 pub struct AcceptanceReport {
     pub version: u32,
     pub mode: AcceptanceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<AcceptanceProfile>,
     pub reversible_trial_secs: u32,
     pub passed: bool,
     pub steps: Vec<AcceptanceStep>,
