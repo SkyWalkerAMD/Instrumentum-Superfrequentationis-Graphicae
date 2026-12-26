@@ -1229,10 +1229,29 @@ fn download_recording_sync(service: &service::Service, id: u64, expected_bytes: 
     payload
 }
 
+fn open_with_state(rig: &Rig, state_root: &Path) -> service::Service {
+    let state_dir = state_root.join("state");
+    let store = ConfigStore::open(&state_dir).unwrap();
+    let opts = Options::try_parse_from([
+        "isgd",
+        "--sim",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--sim-socket",
+        rig.socket().to_str().unwrap(),
+    ])
+    .unwrap();
+    let mut service = service::Service::new(opts, store).unwrap();
+    service.connect().unwrap();
+    service.load_policies().unwrap();
+    service
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_recording_resets_clock_across_sessions_after_nvml_disconnect() {
     let rig = Rig::new();
-    let rpc = RpcWorker::start(rig.open()).await;
+    let state_root = tempfile::tempdir().unwrap();
+    let rpc = RpcWorker::start(open_with_state(&rig, state_root.path())).await;
     let mut monitor = rpc.monitor();
     let mut admin = rpc.admin();
 
@@ -1356,7 +1375,8 @@ fn v2_recording_keeps_monotonic_clock_across_offline_online_and_scan_guard_event
 
     // Part 2: publish_scan and guard_event advance the v2 clock floor before NVML disconnects.
     let rig = Rig::new();
-    let mut service = rig.open();
+    let state_root = tempfile::tempdir().unwrap();
+    let mut service = open_with_state(&rig, state_root.path());
     let started: RecordStatus = submit_recording_sync(
         &service,
         V03Command::RecordStart(RecordStartParams {

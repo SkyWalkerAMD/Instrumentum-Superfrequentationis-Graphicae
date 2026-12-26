@@ -186,6 +186,7 @@ pub(crate) fn worker(
     while let Some(msg) = rx.blocking_recv() {
         let mut acquired_frame = matches!(&msg, Work::Poll(_) | Work::Plugin(_) | Work::Sleep(..));
         let mut record_v2_poll = matches!(&msg, Work::Poll(_));
+        let mut poll_reply = None;
         match msg {
             Work::Request(cmd, admin, reply) => {
                 let is_sim_inject = matches!(cmd.as_ref(), Method::Existing(Command::SimInject(_)));
@@ -221,7 +222,7 @@ pub(crate) fn worker(
                 } else {
                     last_poll_error = None;
                 }
-                let _ = reply.send(());
+                poll_reply = Some(reply);
             }
             Work::Sleep(s, reply) => {
                 if s {
@@ -297,6 +298,9 @@ pub(crate) fn worker(
         }
         if record_v2_poll {
             service.record_v2_tick();
+        }
+        if let Some(reply) = poll_reply {
+            let _ = reply.send(());
         }
     }
     if let Err(e) = service.cleanup() {
