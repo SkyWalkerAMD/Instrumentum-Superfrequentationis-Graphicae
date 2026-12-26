@@ -186,6 +186,22 @@ struct Group {
 impl Group {
     fn member(pid: i32, unit: &str) -> io::Result<Self> {
         let memberships = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        Self::member_from(
+            pid,
+            unit,
+            &memberships,
+            Path::new("/sys/fs/cgroup"),
+            Path::new("/sys/fs/cgroup/systemd"),
+        )
+    }
+
+    fn member_from(
+        pid: i32,
+        unit: &str,
+        memberships: &str,
+        unified_root: &Path,
+        legacy_root: &Path,
+    ) -> io::Result<Self> {
         for line in memberships.lines() {
             let mut fields = line.splitn(3, ':');
             let (Some(id), Some(controllers), Some(path)) =
@@ -207,13 +223,9 @@ impl Group {
             {
                 continue;
             }
-            let root = if unified {
-                "/sys/fs/cgroup"
-            } else {
-                "/sys/fs/cgroup/systemd"
-            };
+            let root = if unified { unified_root } else { legacy_root };
             let group = Self {
-                directory: File::open(Path::new(root).join(relative))?,
+                directory: File::open(root.join(relative))?,
                 unified,
             };
             let members = group.read("cgroup.procs")?;
@@ -740,5 +752,238 @@ mod tests {
         assert!(legacy.populated().unwrap());
         fs::write(dir.path().join("cgroup.procs"), "").unwrap();
         assert!(!legacy.populated().unwrap());
+    }
+
+    #[tokio::test]
+    async fn hello_rejects_scm_rights_and_closes_received_fds_without_leaking() {
+        use nix::fcntl::OFlag;
+        use nix::sys::socket::{sendmsg, ControlMessage};
+        use nix::unistd::{pipe2, read};
+        use std::io::IoSlice;
+
+        let (mut broker, worker) = UnixStream::pair().unwrap();
+        setsockopt(&broker, sockopt::PassCred, &true).unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        let gid = nix::unistd::getegid().as_raw();
+
+        let (read_a, write_a) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        let (read_b, write_b) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        let mut greeting = serde_json::to_vec(&WorkerHandshake::Hello).unwrap();
+        greeting.push(b'\n');
+        let fds = [write_a.as_raw_fd(), write_b.as_raw_fd()];
+        let cmsgs = [ControlMessage::ScmRights(&fds)];
+        let iov = [IoSlice::new(&greeting)];
+        let sent = sendmsg::<()>(worker.as_raw_fd(), &iov, &cmsgs, MsgFlags::empty(), None)
+            .expect("send greeting with SCM_RIGHTS");
+        assert_eq!(sent, greeting.len());
+        // Drop sender write ends so the only live write-end references are in-flight rights.
+        drop(write_a);
+        drop(write_b);
+        let mut probe = [0_u8; 1];
+        assert_eq!(read(&read_a, &mut probe), Err(nix::errno::Errno::EAGAIN));
+        assert_eq!(read(&read_b, &mut probe), Err(nix::errno::Errno::EAGAIN));
+
+        let err = hello(&mut broker, uid, gid).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        // Both pipes must immediately hit EOF, proving hello() closed every received FD.
+        assert_eq!(read(&read_a, &mut probe), Ok(0));
+        assert_eq!(read(&read_b, &mut probe), Ok(0));
+    }
+
+    #[tokio::test]
+    async fn hello_rejects_malformed_truncated_and_empty_greetings() {
+        use tokio::io::AsyncWriteExt;
+
+        let uid = nix::unistd::geteuid().as_raw();
+        let gid = nix::unistd::getegid().as_raw();
+        let mut expected = serde_json::to_vec(&WorkerHandshake::Hello).unwrap();
+        expected.push(b'\n');
+
+        // Same-length greeting with corrupted payload byte -> InvalidData.
+        {
+            let (mut broker, mut worker) = UnixStream::pair().unwrap();
+            setsockopt(&broker, sockopt::PassCred, &true).unwrap();
+            let mut corrupted = expected.clone();
+            let last = corrupted.len() - 1;
+            corrupted[last] = b' ';
+            worker.write_all(&corrupted).await.unwrap();
+            let err = hello(&mut broker, uid, gid).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Same-length greeting with invalid leading byte -> InvalidData.
+        {
+            let (mut broker, mut worker) = UnixStream::pair().unwrap();
+            setsockopt(&broker, sockopt::PassCred, &true).unwrap();
+            let wrong = vec![b'X'; expected.len()];
+            worker.write_all(&wrong).await.unwrap();
+            let err = hello(&mut broker, uid, gid).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Truncated greeting followed by EOF -> UnexpectedEof.
+        {
+            let (mut broker, mut worker) = UnixStream::pair().unwrap();
+            setsockopt(&broker, sockopt::PassCred, &true).unwrap();
+            worker.write_all(&expected[..3]).await.unwrap();
+            drop(worker);
+            let err = hello(&mut broker, uid, gid).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+
+        // Immediate EOF with zero bytes -> PermissionDenied.
+        {
+            let (mut broker, worker) = UnixStream::pair().unwrap();
+            setsockopt(&broker, sockopt::PassCred, &true).unwrap();
+            drop(worker);
+            let err = hello(&mut broker, uid, gid).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn group_member_rejects_path_traversal_and_wrong_unit_names() {
+        let root = tempfile::tempdir().unwrap();
+        let unified_root = root.path().join("unified");
+        let legacy_root = root.path().join("legacy");
+        let unit = "isg-compute@1.service";
+        let pid = 4242_i32;
+
+        let valid_unified = unified_root.join("system.slice").join(unit);
+        fs::create_dir_all(&valid_unified).unwrap();
+        fs::write(valid_unified.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+        fs::write(valid_unified.join("cgroup.events"), "populated 1\n").unwrap();
+
+        // Populate a traversal decoy at unified_root/<unit> so path traversal would resolve
+        // to a populated directory if Component::Normal validation were ever bypassed.
+        let decoy = unified_root.join(unit);
+        fs::create_dir_all(&decoy).unwrap();
+        fs::write(decoy.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+        fs::write(decoy.join("cgroup.events"), "populated 1\n").unwrap();
+
+        let sub = valid_unified.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+        fs::write(sub.join("cgroup.events"), "populated 1\n").unwrap();
+
+        let valid_legacy = legacy_root.join("system.slice").join(unit);
+        fs::create_dir_all(&valid_legacy).unwrap();
+        fs::write(valid_legacy.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+
+        let group = Group::member_from(
+            pid,
+            unit,
+            "0::/system.slice/isg-compute@1.service\n",
+            &unified_root,
+            &legacy_root,
+        )
+        .unwrap();
+        assert!(group.populated().unwrap());
+
+        let legacy_group = Group::member_from(
+            pid,
+            unit,
+            "1:name=systemd:/system.slice/isg-compute@1.service\n",
+            &unified_root,
+            &legacy_root,
+        )
+        .unwrap();
+        assert!(legacy_group.populated().unwrap());
+
+        for (case, memberships, query_unit, query_pid) in [
+            (
+                "parent traversal",
+                "0::/system.slice/../isg-compute@1.service\n",
+                unit,
+                pid,
+            ),
+            (
+                "root traversal",
+                "0::/../isg-compute@1.service\n",
+                unit,
+                pid,
+            ),
+            (
+                "relative path",
+                "0::system.slice/isg-compute@1.service\n",
+                unit,
+                pid,
+            ),
+            (
+                "wrong unit name",
+                "0::/system.slice/isg-compute@other.service\n",
+                unit,
+                pid,
+            ),
+            (
+                "nested sub-cgroup",
+                "0::/system.slice/isg-compute@1.service/sub\n",
+                unit,
+                pid,
+            ),
+            (
+                "non-systemd controller",
+                "2:cpu,memory:/system.slice/isg-compute@1.service\n",
+                unit,
+                pid,
+            ),
+            (
+                "traversal in unit argument",
+                "0::/system.slice/isg-compute@1.service\n",
+                "../isg-compute@1.service",
+                pid,
+            ),
+            (
+                "slash in unit argument",
+                "0::/system.slice/isg-compute@1.service\n",
+                "system.slice/isg-compute@1.service",
+                pid,
+            ),
+            (
+                "mismatched pid",
+                "0::/system.slice/isg-compute@1.service\n",
+                unit,
+                pid + 1,
+            ),
+        ] {
+            let err = Group::member_from(
+                query_pid,
+                query_unit,
+                memberships,
+                &unified_root,
+                &legacy_root,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{case} must be rejected"));
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{case}");
+        }
+
+        // Unpopulated unified cgroup must also be rejected even when PID is listed.
+        fs::write(valid_unified.join("cgroup.events"), "populated 0\n").unwrap();
+        assert_eq!(
+            Group::member_from(
+                pid,
+                unit,
+                "0::/system.slice/isg-compute@1.service\n",
+                &unified_root,
+                &legacy_root,
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Live /proc/self/cgroup check refuses nonexistent and traversal unit names.
+        let self_pid = std::process::id() as i32;
+        for bad_unit in [
+            "isg-compute@nonexistent.service",
+            "../isg-compute@1.service",
+        ] {
+            assert_eq!(
+                Group::member(self_pid, bad_unit).err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }

@@ -39,6 +39,15 @@ pub struct AcceptArgs {
         value_parser = clap::value_parser!(u64).range(1..=MAX_EXPECTED_WORK)
     )]
     stress_work: Option<u64>,
+    /// Stress workload deadline in milliseconds for AMD v0.4 compute stress steps.
+    #[arg(
+        long,
+        value_name = "MS",
+        conflicts_with = "readonly",
+        value_parser = clap::value_parser!(u64)
+            .range(crate::accept::MIN_STRESS_TIMEOUT_MS..=MAX_STRESS_TIMEOUT_MS)
+    )]
+    stress_timeout_ms: Option<u64>,
     /// Duration of the unconfirmed reversible trial in seconds.
     #[arg(
         long,
@@ -64,7 +73,9 @@ impl AcceptArgs {
             stress_work: self
                 .stress_work
                 .unwrap_or(crate::accept::DEFAULT_STRESS_WORK),
-            stress_timeout_ms: crate::accept::DEFAULT_STRESS_TIMEOUT_MS,
+            stress_timeout_ms: self
+                .stress_timeout_ms
+                .unwrap_or(crate::accept::DEFAULT_STRESS_TIMEOUT_MS),
         })
     }
 }
@@ -452,6 +463,10 @@ mod tests {
         assert!(!opts.readonly);
         assert_eq!(opts.seconds, 15);
         assert_eq!(opts.stress_work, crate::accept::DEFAULT_STRESS_WORK);
+        assert_eq!(
+            opts.stress_timeout_ms,
+            crate::accept::DEFAULT_STRESS_TIMEOUT_MS
+        );
 
         let cli = parse(&["accept", "--hardware", "--readonly"]).unwrap();
         let Task::Accept(opts) = cli.command.prepare(cli.sim).unwrap() else {
@@ -477,6 +492,20 @@ mod tests {
             assert_eq!(opts.stress_work, expected);
         }
 
+        let max_timeout = MAX_STRESS_TIMEOUT_MS.to_string();
+        for (raw, expected) in [
+            ("1000", crate::accept::MIN_STRESS_TIMEOUT_MS),
+            ("45000", 45_000),
+            (max_timeout.as_str(), MAX_STRESS_TIMEOUT_MS),
+        ] {
+            let cli = parse(&["accept", "--hardware", "--stress-timeout-ms", raw]).unwrap();
+            let Task::Accept(opts) = cli.command.prepare(cli.sim).unwrap() else {
+                panic!("expected accept task");
+            };
+            assert!(!opts.readonly);
+            assert_eq!(opts.stress_timeout_ms, expected);
+        }
+
         let cli = parse(&["accept", "--sim", "--reversible-trial-secs", "25"]).unwrap();
         let Task::Accept(opts) = cli.command.prepare(cli.sim).unwrap() else {
             panic!("expected accept task");
@@ -488,9 +517,13 @@ mod tests {
     #[test]
     fn accept_rejects_out_of_range_work_and_readonly_conflicts() {
         let over_max = (MAX_EXPECTED_WORK + 1).to_string();
+        let over_timeout = (MAX_STRESS_TIMEOUT_MS + 1).to_string();
         for args in [
             vec!["accept", "--hardware", "--stress-work", "0"],
             vec!["accept", "--hardware", "--stress-work", &over_max],
+            vec!["accept", "--hardware", "--stress-timeout-ms", "0"],
+            vec!["accept", "--hardware", "--stress-timeout-ms", "999"],
+            vec!["accept", "--hardware", "--stress-timeout-ms", &over_timeout],
             vec![
                 "accept",
                 "--hardware",
@@ -502,10 +535,24 @@ mod tests {
                 "accept",
                 "--hardware",
                 "--readonly",
+                "--stress-timeout-ms",
+                "30000",
+            ],
+            vec![
+                "accept",
+                "--hardware",
+                "--readonly",
                 "--reversible-trial-secs",
                 "15",
             ],
             vec!["accept", "--sim", "--readonly", "--stress-work", "1"],
+            vec![
+                "accept",
+                "--sim",
+                "--readonly",
+                "--stress-timeout-ms",
+                "1000",
+            ],
             vec![
                 "accept",
                 "--sim",

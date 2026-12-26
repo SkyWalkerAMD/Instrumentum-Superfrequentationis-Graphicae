@@ -22,9 +22,18 @@ pub(crate) use request::{classify, fits_frame, Queued, Route};
 
 const REQUEST_LIMIT: usize = 32;
 
+fn is_global_key(key: &str) -> bool {
+    key.starts_with("record.") || key.starts_with("sim.amd.")
+}
+
+fn is_global_dirty_section(section: &str) -> bool {
+    matches!(section, "amd_tuning" | "vf_exact")
+}
+
 struct Pending {
     write: bool,
     holds_watchdog: bool,
+    global_scope: bool,
 }
 
 /// A bus address can be reused after unplug, driver reload, or device replacement.
@@ -71,10 +80,12 @@ pub struct Store {
     connection: u64,
     selection: u64,
     cancelled: Arc<AtomicBool>,
+    connection_cancelled: Arc<AtomicBool>,
     preferred: Option<PciBdf>,
     replies: BTreeMap<String, Value>,
     pending: BTreeMap<String, Pending>,
     dirty: BTreeMap<DraftKey, BTreeSet<String>>,
+    global_dirty: BTreeSet<String>,
     outgoing: VecDeque<Queued>,
     gpu_lanes: [gpu::GpuIo; GpuScope::ALL.len()],
     polls: Polls,
@@ -142,9 +153,13 @@ impl Store {
         self.cancelled = Arc::default();
         self.selection = self.selection.wrapping_add(1);
         self.selected = None;
-        self.replies.clear();
-        self.pending.clear();
-        self.outgoing.clear();
+        self.replies.retain(|key, _| is_global_key(key));
+        self.pending.retain(|_, pending| pending.global_scope);
+        self.outgoing.retain(|work| {
+            self.pending
+                .get(&work.call.key)
+                .is_some_and(|pending| pending.global_scope)
+        });
         self.history.clear();
         self.status = None;
         self.telemetry = None;
@@ -158,11 +173,21 @@ impl Store {
         self.polls.reset_selection();
     }
 
+    fn reset_connection_requests(&mut self) {
+        self.connection_cancelled.store(true, Ordering::Release);
+        self.connection_cancelled = Arc::default();
+        self.replies.clear();
+        self.pending.clear();
+        self.outgoing.clear();
+        self.global_dirty.clear();
+    }
+
     pub(crate) fn online(&mut self, connection: u64, peer: Result<WhoAmI, String>) {
         if connection <= self.connection {
             return;
         }
         self.clear_selection();
+        self.reset_connection_requests();
         for lane in &mut self.gpu_lanes {
             lane.reset_connection();
         }
@@ -225,6 +250,7 @@ impl Store {
                 self.uncertain_write = Some(uncertain.join(" "));
             }
             self.clear_selection();
+            self.reset_connection_requests();
             for lane in &mut self.gpu_lanes {
                 lane.reset_connection();
             }
@@ -269,14 +295,28 @@ impl Store {
             self.notice = "The current session does not have permission for this request.".into();
             return false;
         }
+        let global_scope = policy.global
+            || policy.amd_sim_inject
+            || matches!(
+                call.method.as_str(),
+                "record-status" | "record-read" | "plugin-list" | "plugin-status"
+            );
         let pending = Pending {
             write: call.write,
-            holds_watchdog: call.write && call.method != "sim-scenario",
+            holds_watchdog: call.write
+                && call.method != "sim-scenario"
+                && !policy.global
+                && !policy.amd_sim_inject,
+            global_scope,
         };
         if pending.holds_watchdog {
             self.watchdog = None;
         }
-        let work = self.queued(call, Route::View, Instant::now());
+        let work = if global_scope {
+            self.queued_global(call, Instant::now())
+        } else {
+            self.queued(call, Route::View, Instant::now())
+        };
         self.replies.remove(key);
         self.pending.insert(key.into(), pending);
         self.outgoing.push_back(work);
@@ -297,6 +337,14 @@ impl Store {
     }
 
     pub fn set_dirty(&mut self, section: &str, dirty: bool) {
+        if is_global_dirty_section(section) {
+            if dirty {
+                self.global_dirty.insert(section.into());
+            } else {
+                self.global_dirty.remove(section);
+            }
+            return;
+        }
         let Some(device) = self.draft_key() else {
             return;
         };
@@ -311,6 +359,9 @@ impl Store {
     }
 
     pub fn dirty(&self, section: &str) -> bool {
+        if is_global_dirty_section(section) {
+            return self.global_dirty.contains(section);
+        }
         self.draft_key()
             .as_ref()
             .and_then(|key| self.dirty.get(key))
@@ -325,6 +376,19 @@ impl Store {
             selection: self.selection,
             device: self.draft_key(),
             cancelled: self.cancelled.clone(),
+            readonly: self.readonly || self.readonly_at_start,
+            queued_at: now,
+        }
+    }
+
+    fn queued_global(&self, call: RpcCall, now: Instant) -> Queued {
+        Queued {
+            call,
+            route: Route::View,
+            connection: self.connection,
+            selection: 0,
+            device: None,
+            cancelled: self.connection_cancelled.clone(),
             readonly: self.readonly || self.readonly_at_start,
             queued_at: now,
         }
@@ -358,55 +422,65 @@ impl Store {
             Route::Gpu(route) => {
                 self.gpu_lanes[route.scope.index()].complete(work.selection, *route, result, at);
             }
+            Route::View
+                if self
+                    .pending
+                    .get(&work.call.key)
+                    .is_some_and(|pending| pending.global_scope) =>
+            {
+                self.complete_view(work, result, true);
+            }
             _ if work.selection != self.selection => {}
             Route::Poll(poll, base) => {
                 self.poll_result(poll, base, result, at);
             }
             Route::View => {
-                self.pending.remove(&work.call.key);
-                if work.call.write {
-                    self.watchdog = None;
-                    self.status = None;
-                    self.guard = None;
-                    self.bootguard = None;
-                    self.polls.refresh();
-                }
-                let result = result.and_then(|value| {
-                    if matches!(work.call.method.as_str(), "scan-start" | "scan-cancel") {
-                        let progress: ScanProgress = serde_json::from_value(value.clone())
-                            .map_err(|e| {
-                                RpcError::new(-32603, format!("Invalid scanner reply: {e}"))
-                            })?;
-                        if progress.job_id.is_none()
-                            || (work.call.method == "scan-cancel"
-                                && work.call.params.get("job_id").and_then(Value::as_u64)
-                                    != progress.job_id)
-                        {
-                            return Err(RpcError::new(
-                                -32010,
-                                "Reply identifies a different scan job.",
-                            ));
-                        }
-                        self.adopt_scan(progress)?;
-                    }
-                    Ok(value)
-                });
-                let value = match result {
-                    Ok(value) => value,
-                    Err(e) => {
-                        if e.code == -32005 {
-                            self.clear_selection();
-                            self.devices.clear();
-                            self.notice = e.message;
-                            return;
-                        }
-                        self.notice = format!("{}: {}", work.call.method, e.message);
-                        json!({ "error": e })
-                    }
-                };
-                self.replies.insert(work.call.key, value);
+                self.complete_view(work, result, false);
             }
         }
+    }
+
+    fn complete_view(&mut self, work: Queued, result: Result<Value, RpcError>, global_scope: bool) {
+        self.pending.remove(&work.call.key);
+        if work.call.write && !global_scope {
+            self.watchdog = None;
+            self.status = None;
+            self.guard = None;
+            self.bootguard = None;
+            self.polls.refresh();
+        }
+        let result = result.and_then(|value| {
+            if matches!(work.call.method.as_str(), "scan-start" | "scan-cancel") {
+                let progress: ScanProgress = serde_json::from_value(value.clone())
+                    .map_err(|e| RpcError::new(-32603, format!("Invalid scanner reply: {e}")))?;
+                if progress.job_id.is_none()
+                    || (work.call.method == "scan-cancel"
+                        && work.call.params.get("job_id").and_then(Value::as_u64)
+                            != progress.job_id)
+                {
+                    return Err(RpcError::new(
+                        -32010,
+                        "Reply identifies a different scan job.",
+                    ));
+                }
+                self.adopt_scan(progress)?;
+            }
+            Ok(value)
+        });
+        let value = match result {
+            Ok(value) => value,
+            Err(e) => {
+                if e.code == -32005 && !global_scope {
+                    self.clear_selection();
+                    self.devices.clear();
+                    self.notice = e.message;
+                    return;
+                }
+                self.notice = format!("{}: {}", work.call.method, e.message);
+                json!({ "error": e })
+            }
+        };
+        self.replies.insert(work.call.key, value);
     }
 }
 

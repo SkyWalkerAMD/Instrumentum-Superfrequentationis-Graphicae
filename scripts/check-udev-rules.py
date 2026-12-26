@@ -44,6 +44,11 @@ FORBIDDEN_PCI_KEYS = frozenset((
     "SECLABEL",
 ))
 
+FORBIDDEN_HID_KEYS = frozenset((
+    "RUN",
+    "GROUP",
+))
+
 EXPECTED_HID_SECLABEL = "system_u:object_r:isg_plugin_hid_device_t:s0"
 EXPECTED_HID_POLICY_TEST = "/usr/share/selinux/packages/isg.pp"
 
@@ -211,6 +216,9 @@ def check_udev_rules(path):
             for key, param, op, value in tokens:
                 if op in ("==", "!="):
                     continue
+                if key in FORBIDDEN_HID_KEYS:
+                    errors.append(
+                        "line {}: forbidden hidraw assignment {}{}{!r}".format(lineno, key, op, value))
                 if key == "TAG" and op in ("+=", "=", ":=") and value == "uaccess":
                     errors.append("line {}: hidraw rule must not grant TAG+=\"uaccess\"".format(lineno))
                 if key == "MODE" and value != "0440":

@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 mod export;
 mod recording;
 mod replay;
-pub use export::{export_json, export_prometheus};
+pub use export::{export_json, export_prometheus, export_v2_json, export_v2_prometheus};
 pub use isg_plugin_sdk::PLUGIN_PROTOCOL_VERSION;
 pub use recording::{Recorder, MAX_RECORD_BYTES, MAX_RECORD_PAGE};
-pub use replay::Replay;
+pub use replay::{Replay, ReplaySummary};
 
 #[cfg(target_os = "linux")]
 mod plugin;
@@ -73,6 +73,20 @@ fn within_ttl(sample: &Sample, now_ns: u64) -> bool {
 /// Recheck a published sample at its actual point of use, including the TTL boundary.
 pub fn sample_is_fresh(sample: &Sample, now_ns: u64) -> bool {
     !sample.stale && within_ttl(sample, now_ns)
+}
+
+/// Recheck a raw reading at its actual point of use, mirroring `sample_is_fresh`
+/// TTL semantics (`age < ttl_ns`, rejecting future timestamps, unknown time bases,
+/// non-finite values, zero TTL, and any non-`Ok` status).
+pub fn reading_is_fresh(reading: &Reading, now_ns: u64) -> bool {
+    reading.status == SampleStatus::Ok
+        && reading.value.is_some_and(f64::is_finite)
+        && reading.time_basis != TimeBasis::Unknown
+        && reading.ttl_ns > 0
+        && reading
+            .collected_at_mono_ns
+            .and_then(|collected| now_ns.checked_sub(collected))
+            .is_some_and(|age| age < reading.ttl_ns)
 }
 
 fn stale(message: &str) -> IsgError {

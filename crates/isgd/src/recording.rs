@@ -30,6 +30,7 @@ struct V2State {
     last_obs_at: Option<Instant>,
     last_obs_mono_ns: Option<u64>,
     obs_emitted: bool,
+    last_obs_device_count: usize,
     clock_domain: Option<SimClockDomain>,
     last_emitted_ns: Option<u64>,
 }
@@ -148,6 +149,7 @@ impl Service {
         self.recording.v2.last_obs_at = None;
         self.recording.v2.last_obs_mono_ns = None;
         self.recording.v2.obs_emitted = false;
+        self.recording.v2.last_obs_device_count = 0;
         self.recording.v2.clock_domain = None;
         self.recording.v2.last_emitted_ns = None;
     }
@@ -273,6 +275,7 @@ impl Service {
             self.recording.v2.last_obs_at = None;
             self.recording.v2.last_obs_mono_ns = None;
             self.recording.v2.obs_emitted = false;
+            self.recording.v2.last_obs_device_count = 0;
             self.recording.v2.clock_domain = None;
             self.recording.v2.last_emitted_ns = None;
             // Seed runs that already reached a terminal state before this session started
@@ -380,6 +383,14 @@ impl Service {
         }
     }
 
+    fn all_gpus_absent_now(&mut self) -> bool {
+        if !self.caps.is_empty() {
+            return false;
+        }
+        self.amd_bindings()
+            .is_ok_and(|bindings| bindings.is_empty())
+    }
+
     pub(crate) fn record_v2_observations(&mut self, force: bool) {
         if self.sync_v2_recording_session().is_none() || self.paused() {
             return;
@@ -397,7 +408,8 @@ impl Service {
             .v2
             .last_obs_mono_ns
             .is_none_or(|prev| at_mono_ns.saturating_sub(prev) >= V2_OBSERVATIONS_MONO_NS);
-        if !force && self.recording.v2.obs_emitted && !wall_due && !mono_due {
+        let disappeared = self.recording.v2.last_obs_device_count > 0 && self.all_gpus_absent_now();
+        if !force && !disappeared && self.recording.v2.obs_emitted && !wall_due && !mono_due {
             return;
         }
         let query = GpuQuery {
@@ -407,9 +419,10 @@ impl Service {
         let Ok(observations) = self.gpu_observations(query, true) else {
             return;
         };
-        if observations.devices.is_empty() {
+        if observations.devices.is_empty() && self.recording.v2.last_obs_device_count == 0 {
             return;
         }
+        let device_count = observations.devices.len();
         let Ok(stamped_ns) = self.recording_now_ns() else {
             return;
         };
@@ -423,6 +436,7 @@ impl Service {
         self.recording.v2.last_obs_at = Some(Instant::now());
         self.recording.v2.last_obs_mono_ns = Some(stamped_ns);
         self.recording.v2.obs_emitted = true;
+        self.recording.v2.last_obs_device_count = device_count;
     }
 
     pub(crate) fn record_v2_tick(&mut self) {
@@ -438,7 +452,9 @@ impl Service {
         if self.sync_v2_recording_session().is_none() {
             return;
         }
-        if !self.recording.v2.obs_emitted {
+        if !self.recording.v2.obs_emitted
+            || (self.recording.v2.last_obs_device_count > 0 && self.all_gpus_absent_now())
+        {
             self.record_v2_observations(true);
         }
         self.record_v2_stress();
@@ -448,7 +464,10 @@ impl Service {
         if self.sync_v2_recording_session().is_none() {
             return;
         }
-        if !self.recording.v2.obs_emitted && !self.sleeping {
+        if !self.sleeping
+            && (!self.recording.v2.obs_emitted
+                || (self.recording.v2.last_obs_device_count > 0 && self.all_gpus_absent_now()))
+        {
             let was_gated = self.suspend_gate.swap(false, Ordering::AcqRel);
             self.record_v2_observations(true);
             self.suspend_gate.store(was_gated, Ordering::Release);

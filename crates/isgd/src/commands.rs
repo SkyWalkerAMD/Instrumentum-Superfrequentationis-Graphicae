@@ -522,11 +522,51 @@ impl Service {
             ProfileRequest::Maintenance { device, enabled } => {
                 // Maintenance can be asserted for a missing or conflicted card.
                 if enabled {
+                    let _ = self.amd_bindings();
                     self.finish_scan(&device, "maintenance");
                 }
                 if !enabled {
-                    let c = self.cap(&device)?;
-                    self.gpu()?.verify_identity(&c.identity)?;
+                    let is_nvml_card = self.blocked.contains_key(&device)
+                        || self.caps.iter().any(|c| c.identity.bdf == device);
+                    if is_nvml_card {
+                        let c = self.cap(&device)?;
+                        self.gpu()?.verify_identity(&c.identity)?;
+                    } else {
+                        let amd_binding = self
+                            .amd_bindings()
+                            .ok()
+                            .and_then(|bindings| bindings.into_iter().find(|b| b.bdf == device));
+                        if let Some(binding) = amd_binding {
+                            self.check_gpu_binding(&binding, false)?;
+                        } else {
+                            let is_known_amd =
+                                self.gpu04.targets_sim_amd(&device) || self.gpu04.saw_amd(&device);
+                            let has_nvml_state = self.gpu04.saw_nv(&device)
+                                || self.scan_journals.contains_key(&device)
+                                || self.trial_for(&device)?.is_some()
+                                || !self.store.list_profiles(&device)?.is_empty()
+                                || !self.store.fan_policies(&device)?.is_empty()
+                                || !self.store.safeguard_policies(&device)?.is_empty()
+                                || self.store.protection_ceiling(&device)?.is_some()
+                                || self
+                                    .store
+                                    .owned_fans()?
+                                    .iter()
+                                    .any(|owner| owner.identity.bdf == device)
+                                || self
+                                    .store
+                                    .optional_caps()?
+                                    .iter()
+                                    .any(|owner| owner.identity.bdf == device);
+                            if !(is_known_amd
+                                && !has_nvml_state
+                                && self.store.maintenance(&device)?)
+                            {
+                                let c = self.cap(&device)?;
+                                self.gpu()?.verify_identity(&c.identity)?;
+                            }
+                        }
+                    }
                 }
                 self.store.set_maintenance(&device, enabled)?;
                 if enabled {

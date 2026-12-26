@@ -37,7 +37,7 @@ print(next(d["binding"]["bdf"] for d in cards if d["binding"]["vendor"] == "nvid
 isgctl --sim --json telemetry gpu --device "$gpu"
 ```
 
-每个 `devices[]` 条目都有提供者 `provider`，以及由 `vendor`、`bdf`、可选的 `uuid` 和服务分配的设备代次 `generation` 组成的设备身份。成功枚举但没有可见 GPU 时，`devices` 为空。若用 `--device` 指定的 BDF 已经消失，服务会返回设备丢失错误（`-32005`）。每条读数用 `key` 中的 `provider`、`device_id`、`channel_id`、`metric`、`unit` 标识。同一卡上可以同时有正常和不可用的读数，请逐条看 `status`。状态为 `ok` 且 `value` 为 `0` 表示测得零值，`value` 为 `null` 表示没有数值，表格中显示为 `-`。采样时间及其依据见 `collected_at_mono_ns`、`time_basis`，有效期见 `ttl_ns`。
+每个 `devices[]` 条目都有提供者 `provider`，以及由 `vendor`、`bdf`、可选的 `uuid` 和服务分配的设备代次 `generation` 组成的设备身份。成功枚举但没有可见 GPU 时，`devices` 为空。若用 `--device` 指定的 BDF 已经消失，服务会返回设备丢失错误（`-32005`）。每条读数用 `key` 中的 `provider`、`device_id`、`channel_id`、`metric`、`unit` 标识。同一卡上可以同时有正常和不可用的读数，请逐条看 `status`。状态为 `ok` 且 `value` 为 `0` 表示测得零值，`value` 为 `null` 表示没有数值，表格中显示为 `-`。采样时间及其依据见 `collected_at_mono_ns`、`time_basis`，有效期见 `ttl_ns`；默认文本表格按 `SOURCE`、`CHANNEL`、`METRIC`、`VALUE`、`UNIT`、`STATUS`、`MONOTONIC ns`、`TIME BASIS`（`direct_read`／`source_sample`／`unknown`）、`SEQ`（十进制序号或 `-`）与 `TTL ns` 分列输出（`--json` 线缆结构保持不变）。
 
 ## 启动、查询和取消压力测试
 
@@ -87,7 +87,23 @@ isgctl --sim --json amd-tuning write --device 0000:7e:00.0 \
 - **`vf write`**：`isgctl [--sim] vf write --device <BDF> [--domain <graphics|memory|crossbar|system|video>] (--point <INDEX=OFFSET_MHZ>... | --points <INPUT>) [--binding <INPUT>]`；`--point` 与 `--points` 互斥，接受 1 至 256 个不重复的 `0..=255` 索引，CLI 强制核验回包 `cached == false` 且每个已写索引的偏移与请求一致。
 - **`amd-tuning read`**：`isgctl [--sim] amd-tuning read --device <BDF> [--binding <INPUT>]`。
 - **`amd-tuning write`**：`isgctl [--sim] amd-tuning write --device <BDF> [--tuning <INPUT>] [--core-min-mhz <U32>] [--core-max-mhz <U32>] [--voltage-offset-mv <I32>] [--fan-point <TEMP_C=DUTY_PERCENT>]... [--clamp] [--binding <INPUT>]`。不传 `--tuning` 时四类参数必填且须提供恰好 5 个 `--fan-point`；传入 `--tuning`（`AmdTuning` 或 `AmdTuningState`）时各标量参数仅覆盖对应字段，若同时传 `--fan-point` 仍须给出全部 5 个锚点。默认严格拒绝越界或非步长对齐请求（`-32602`）并核对回包与请求完全一致；显式传 `--clamp` 时由模拟器按设备范围与步长钳位并返回实际生效设置。
-- **模拟 AMD 故障注入（仅 `--sim`）**：使用既有 `isgctl sim-inject --device 0000:7e:00.0 --fault <JSON>` 可在内存中注入 `amd_scenario`（`overdrive_clamp`、`read_unsupported`、`write_unsupported`、`device_loss`、`generation_change`、`reset`）、`amd_tuning_fault`、`amd_tuning_caps`、`temperature`、`stale` 与 `clear_faults` 等场景，完全独立于实体只读 `amdgpu-sysfs`。[AMD 模拟控制与故障注入](V04-AMD.md#simulated-controls) · [NVIDIA 精确 V/F 表](V04-NVIDIA.md)
+- **模拟 AMD 故障注入（连接 `isgd --sim`）**：`isgctl sim-inject --device 0000:7e:00.0` 在保留原有 `--fault <INPUT>` 原始 JSON 入口的同时，提供互斥的类型化参数并纳入 Bash／Zsh／Fish 补全（命令在 I/O 前拒绝顶层 `--sim`，仍由守护进程校验模拟模式与写权限）：
+  - `--amd-scenario <overdrive_clamp|read_unsupported|write_unsupported|device_loss|generation_change|reset>`：触发预设 AMD 模拟场景。
+  - `--amd-read-fault <KIND>` 与 `--amd-write-fault <KIND>`（二者可组合使用，取值 `none|invalid|unsupported|permission|unavailable|device_lost|conflict|timeout|stale|readback|io|internal`）：构造 `amd_tuning_fault` 读写故障。
+  - `--amd-tuning-caps <INPUT>`：传入自定义 `AmdTuningCaps` JSON（内联、文件、`@FILE` 或 `-`）。
+  - `--clear-faults`：清除所有已注入的模拟故障。
+  ```sh
+  isgctl --json sim-inject --device 0000:7e:00.0 --amd-scenario overdrive_clamp
+  isgctl --json sim-inject --device 0000:7e:00.0 --amd-read-fault unsupported --amd-write-fault permission
+  isgctl --json sim-inject --device 0000:7e:00.0 --clear-faults
+  ```
+  上述故障注入完全留在模拟器内存中，不影响实体只读 `amdgpu-sysfs`。[AMD 模拟控制与故障注入](V04-AMD.md#simulated-controls) · [NVIDIA 精确 V/F 表](V04-NVIDIA.md)
+
+- **只读看门狗与启动保护状态查询**：新增只读子命令 `isgctl watchdog-status --device <BDF>`（调用 `watchdog-status` RPC，校验设备与截止时间一致性）与 `isgctl profile status --device <BDF>`（调用 `bootguard-status` RPC，返回 `startup_profile` 与 `inhibited` 状态）。两条命令均支持 `--json` 与 `FIELD`/`VALUE` 文本表、已纳入 shell 补全，且在 I/O 前拒绝 `--sim`（如需读取模拟服务状态，直接通过 `--socket` 或 `ISG_SOCKET` 连接 `isgd --sim` 即可）。
+  ```sh
+  isgctl --json watchdog-status --device "$gpu"
+  isgctl --json profile status --device "$gpu"
+  ```
 
 ## v2 录制与离线回放
 
@@ -97,14 +113,17 @@ isgctl --sim --json amd-tuning write --device 0000:7e:00.0 \
 isgctl --json record start --format v2 --max-duration-secs 120 --max-bytes 4194304
 # 在录制期间执行一次或多次独立压测后停止并原子下载
 isgctl --json record stop --output "$run/v2-session.jsonl"
-# 无需守护进程即可离线查看全时间线或按游标定位
+# 无需守护进程即可离线查看全时间线、按游标定位或导出 JSON / Prometheus
 isgctl --json record replay "$run/v2-session.jsonl"
 isgctl --json record replay "$run/v2-session.jsonl" --position-ns 0
 isgctl --json record replay "$run/v2-session.jsonl" --seek-ms 500
+isgctl record replay "$run/v2-session.jsonl" --export json > "$run/v2-metrics.json"
+isgctl record replay "$run/v2-session.jsonl" --export prometheus > "$run/v2-metrics.prom"
 ```
 
 - 请求 `--format v2` 时，CLI 要求守护进程回执确认 `version == 2`（旧版守护进程拒绝未知字段并返回 `-32602`）；`record stop --output` 与 `record download` 在原子落盘前完整校验 JSONL 与版本一致性。
-- 离线 `record replay` 对 v1 文件保持原有 4 字段／6 字段 JSON 格式；对 v2 文件输出 `version: 2`、游标处的 `gpu_observations`（`captured_at_mono_ns` 与多厂商 `observations`，遇 `gap` 失效）与 `stress_runs`（每条含 `at_mono_ns`、`position_ns`、完整 `status` 与 `gap_after`，终态在后续 `gap` 后保留，非终态标记 `gap_after: true`），并在人类可读表格中分列 `VRAM (GiB/s)` 与 `INTERCONNECT (GB/s)`。[录制协议与时间线](V04-GPU-COMPUTE-SPEC.md) · [桌面离线回放](V04-GUI.md#离线回放)
+- 离线 `record replay` 对 v1 文件保持原有 4 字段／6 字段 JSON 格式及 `--export json|prometheus` 逐字节兼容；对 v2 文件输出 `version: 2`、游标处的 `gpu_observations`（`captured_at_mono_ns` 与多厂商 `observations`，遇 `gap` 失效）与 `stress_runs`（每条含 `at_mono_ns`、`position_ns`、完整 `status` 与 `gap_after`，终态在后续 `gap` 后保留，非终态标记 `gap_after: true`），并在人类可读表格中分列 `VRAM (GiB/s)` 与 `INTERCONNECT (GB/s)`。
+- **v2 `--export json|prometheus`**：同时支持纯 AMD（零 `Frame` 事件）与混合 NVIDIA＋AMD 的 v2 录制（仅在游标处 `frame`、`gpu_observations` 与 `stress_runs` 全部为空时返回输入错误）。v2 JSON 导出包含 `version: 2`、`cursor_mono_ns`、`frame`（可为 `null`）、按游标评估新鲜度（`fresh`）的 `gpu_observations` 及 `stress_runs`；v2 Prometheus 导出按需输出 `isg_telemetry_{fresh,value}`、`isg_gpu_observation_{fresh,value}`（保留 `0` 值，省略过期或非 `ok` 数值）、`isg_stress_{passed,completed_work,expected_min_work,data_errors,gap_after}` 以及严格分列的 `isg_stress_vram_gib_s`／`isg_stress_interconnect_gb_s`（搭配 `--json` 时封装为 `{"format":"prometheus","metrics":"..."}`）。[录制协议与时间线](V04-GPU-COMPUTE-SPEC.md) · [桌面离线回放](V04-GUI.md#离线回放)
 
 CLI 退出码为 0 表示本次请求收到有效响应。`termination_reason` 为 `null` 表示任务尚未结束，此时 `passed` 为 `false`。在 Vulkan 上，工作进程等待 fence 完成，读回结果并逐个与 CPU 独立计算的参考值比对。`completed_work` 统计已比对的 `u32` 数量，`data_errors` 统计其中的不匹配数。只有终止原因为 `completed`、`completed_work` 达到正数 `expected_min_work` 且 `data_errors` 为零，`passed` 才为 `true`。`cancelled`、`timed_out`、`data_mismatch` 等终态也会保留已比对的数据量。
 
@@ -119,4 +138,4 @@ CLI 退出码为 0 表示本次请求收到有效响应。`termination_reason` �
 
 实机验收需要目标显卡、配套驱动与 Vulkan ICD，以及工作进程可访问的渲染节点。在该卡上实际运行后，核对设备身份、`simulated: false`、`backend: "vulkan_hardware"` 和最终判定。单独的软件 Vulkan 自检验证软件 ICD 上的计算与读回。[工作进程配置与验证](V04-PACKAGING.md)
 
-原有的可逆试用验收命令仍须选择一种模式。模拟验收用 `isgctl accept --sim` 或 `isgctl accept --mode sim`，实机验收用 `isgctl accept --hardware` 或 `isgctl accept --mode hardware`。[实机验收步骤](HARDWARE-ACCEPTANCE.md)
+原有的可逆试用验收命令仍须选择一种模式。模拟验收用 `isgctl accept --sim` 或 `isgctl accept --mode sim`，实机验收用 `isgctl accept --hardware` 或 `isgctl accept --mode hardware`；除 `--readonly`（5 步只读验收）与 `--stress-work <N>` 外，亦支持 `--stress-timeout-ms <MS>`（`1000..=3600000`，默认 `30000`，与 `--readonly` 互斥）调节 AMD `amd_v04` 压测步骤超时。[实机验收步骤](HARDWARE-ACCEPTANCE.md)

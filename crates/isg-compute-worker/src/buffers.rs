@@ -126,7 +126,10 @@ impl Buffers {
         Ok(buffers)
     }
 
-    fn try_new(ctx: &Device, capacity: u32) -> Result<Self, TerminationReason> {
+    fn create_slots(
+        ctx: &Device,
+        capacity: u32,
+    ) -> Result<(Self, [vk::MemoryRequirements; 4]), TerminationReason> {
         use vk::BufferUsageFlags as Usage;
         let device = &ctx.handle;
         let mut buffers = Self {
@@ -150,6 +153,27 @@ impl Buffers {
             buffers.slots[index].buffer = buffer;
             reqs[index] = unsafe { device.get_buffer_memory_requirements(buffer) };
         }
+        Ok((buffers, reqs))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_heap_budget(
+        ctx: &Device,
+        capacity: u32,
+    ) -> Result<[u64; vk::MAX_MEMORY_HEAPS], TerminationReason> {
+        let (_buffers, reqs) = Self::create_slots(ctx, capacity)?;
+        let types = plan_allocations(&reqs, &ctx.memory, &ctx.available)?;
+        let mut needed = [0u64; vk::MAX_MEMORY_HEAPS];
+        for index in [SOURCE, DESTINATION, UPLOAD, READBACK] {
+            let heap = ctx.memory.memory_types[types[index] as usize].heap_index as usize;
+            needed[heap] += reqs[index].size;
+        }
+        Ok(needed)
+    }
+
+    fn try_new(ctx: &Device, capacity: u32) -> Result<Self, TerminationReason> {
+        let device = &ctx.handle;
+        let (mut buffers, reqs) = Self::create_slots(ctx, capacity)?;
 
         // Charge actual allocation requirements, including alignment and shared heap use,
         // before allocating any Vulkan memory.

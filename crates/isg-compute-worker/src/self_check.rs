@@ -4,7 +4,8 @@ use std::{
 };
 
 use isg_protocol::v04::{
-    ComputeBackend, GpuBinding, GpuVendor, StressPlan, StressWorkload, TerminationReason,
+    BandwidthTimeBasis, ComputeBackend, GpuBinding, GpuVendor, StressPlan, StressWorkload,
+    TerminationReason,
 };
 use serde_json::{json, Value};
 
@@ -34,7 +35,9 @@ fn plan(workload: StressWorkload) -> StressPlan {
 }
 
 struct WorkloadCheck {
+    workload: StressWorkload,
     device_name: Option<String>,
+    timestamps_supported: bool,
     outcome: Outcome,
     progress: Vec<(u64, u64)>,
 }
@@ -46,9 +49,10 @@ impl WorkloadCheck {
         opened: Result<Vulkan, TerminationReason>,
     ) -> Self {
         let mut progress = Vec::new();
-        let (device_name, outcome) = match opened {
+        let (device_name, timestamps_supported, outcome) = match opened {
             Ok(device) => {
                 let name = device.device_name().to_owned();
+                let timestamps = device.supports_timestamps();
                 let outcome = device.execute(
                     plan,
                     deadline,
@@ -58,18 +62,40 @@ impl WorkloadCheck {
                         true
                     },
                 );
-                (Some(name), outcome)
+                (Some(name), timestamps, outcome)
             }
-            Err(reason) => (None, Outcome::empty(reason)),
+            Err(reason) => (None, false, Outcome::empty(reason)),
         };
         Self {
+            workload: plan.workload,
             device_name,
+            timestamps_supported,
             outcome,
             progress,
         }
     }
 
     fn passed(&self) -> bool {
+        let Some(name) = self.device_name.as_deref() else {
+            return false;
+        };
+        if name.trim().is_empty() {
+            return false;
+        }
+        let Some(measurement) = self.outcome.measurement else {
+            return false;
+        };
+        let expected_basis = match self.workload {
+            StressWorkload::Vram => {
+                if !self.timestamps_supported {
+                    return false;
+                }
+                BandwidthTimeBasis::DeviceTimestamp
+            }
+            StressWorkload::Interconnect => BandwidthTimeBasis::HostRoundTrip,
+        };
+        let expected_bytes = self.workload.bytes_for_work(self.outcome.completed_work);
+        let rate = measurement.rate(self.workload);
         self.outcome.reason == TerminationReason::Completed
             && self.outcome.completed_work == EXPECTED_WORDS
             && self.outcome.data_errors == 0
@@ -77,6 +103,11 @@ impl WorkloadCheck {
             && self.outcome.retired_batches == 2
             && !self.outcome.abandon_driver
             && self.progress == [(FIRST_BATCH_WORDS, 0), (EXPECTED_WORDS, 0)]
+            && expected_bytes == Some(measurement.bytes)
+            && measurement.bytes == 8 * self.outcome.completed_work
+            && measurement.elapsed_ns > 0
+            && measurement.time_basis == expected_basis
+            && rate.is_some_and(|value| value.is_finite() && value > 0.0)
     }
 
     fn report(&self, plan: &StressPlan) -> Value {
@@ -153,6 +184,111 @@ mod tests {
             assert_eq!(plan.expected_min_work, EXPECTED_WORDS);
             assert!(!plan.require_sim);
         }
+    }
+
+    #[test]
+    fn workload_check_passed_enforces_device_name_measurement_basis_and_bandwidth() {
+        use isg_protocol::v04::BandwidthSample;
+
+        fn valid_check(workload: StressWorkload) -> WorkloadCheck {
+            let time_basis = match workload {
+                StressWorkload::Vram => BandwidthTimeBasis::DeviceTimestamp,
+                StressWorkload::Interconnect => BandwidthTimeBasis::HostRoundTrip,
+            };
+            WorkloadCheck {
+                workload,
+                device_name: Some("llvmpipe (LLVM 19.1.1, 256 bits)".to_owned()),
+                timestamps_supported: true,
+                outcome: Outcome {
+                    completed_work: EXPECTED_WORDS,
+                    data_errors: 0,
+                    reason: TerminationReason::Completed,
+                    measurement: Some(BandwidthSample {
+                        bytes: 8 * EXPECTED_WORDS,
+                        elapsed_ns: 5_000_000,
+                        time_basis,
+                    }),
+                    abandon_driver: false,
+                    submitted_batches: 2,
+                    retired_batches: 2,
+                },
+                progress: vec![(FIRST_BATCH_WORDS, 0), (EXPECTED_WORDS, 0)],
+            }
+        }
+
+        // Valid VRAM check passes and reports only vram_gib_s.
+        let vram = valid_check(StressWorkload::Vram);
+        assert!(vram.passed());
+        let vram_report = vram.report(&plan(StressWorkload::Vram));
+        assert_eq!(vram_report["passed"], json!(true));
+        assert!(vram_report["vram_gib_s"]
+            .as_f64()
+            .is_some_and(|v| v.is_finite() && v > 0.0));
+        assert!(vram_report["interconnect_gb_s"].is_null());
+
+        // Valid Interconnect check passes and reports only interconnect_gb_s.
+        let inter = valid_check(StressWorkload::Interconnect);
+        assert!(inter.passed());
+        let inter_report = inter.report(&plan(StressWorkload::Interconnect));
+        assert_eq!(inter_report["passed"], json!(true));
+        assert!(inter_report["vram_gib_s"].is_null());
+        assert!(inter_report["interconnect_gb_s"]
+            .as_f64()
+            .is_some_and(|v| v.is_finite() && v > 0.0));
+
+        // Missing or blank device_name fails.
+        for bad_name in [None, Some(String::new()), Some("   \t ".to_owned())] {
+            let mut check = valid_check(StressWorkload::Vram);
+            check.device_name = bad_name;
+            assert!(!check.passed());
+        }
+
+        // Missing measurement fails for both workloads.
+        for workload in [StressWorkload::Vram, StressWorkload::Interconnect] {
+            let mut check = valid_check(workload);
+            check.outcome.measurement = None;
+            assert!(!check.passed());
+        }
+
+        // Wrong byte count fails.
+        for bad_bytes in [0, 8 * EXPECTED_WORDS - 1, 8 * EXPECTED_WORDS + 8] {
+            let mut check = valid_check(StressWorkload::Vram);
+            check.outcome.measurement.as_mut().unwrap().bytes = bad_bytes;
+            assert!(!check.passed());
+        }
+
+        // Zero elapsed_ns fails.
+        let mut zero_ns = valid_check(StressWorkload::Interconnect);
+        zero_ns.outcome.measurement.as_mut().unwrap().elapsed_ns = 0;
+        assert!(!zero_ns.passed());
+
+        // Mismatched time_basis fails for both workloads.
+        let mut wrong_vram_basis = valid_check(StressWorkload::Vram);
+        wrong_vram_basis
+            .outcome
+            .measurement
+            .as_mut()
+            .unwrap()
+            .time_basis = BandwidthTimeBasis::HostRoundTrip;
+        assert!(!wrong_vram_basis.passed());
+
+        let mut wrong_inter_basis = valid_check(StressWorkload::Interconnect);
+        wrong_inter_basis
+            .outcome
+            .measurement
+            .as_mut()
+            .unwrap()
+            .time_basis = BandwidthTimeBasis::DeviceTimestamp;
+        assert!(!wrong_inter_basis.passed());
+
+        // VRAM check requires device timestamp support; Interconnect does not.
+        let mut no_ts_vram = valid_check(StressWorkload::Vram);
+        no_ts_vram.timestamps_supported = false;
+        assert!(!no_ts_vram.passed());
+
+        let mut no_ts_inter = valid_check(StressWorkload::Interconnect);
+        no_ts_inter.timestamps_supported = false;
+        assert!(no_ts_inter.passed());
     }
 
     #[test]

@@ -3,14 +3,18 @@ use crate::stress04::StressRuns;
 use isg_amdgpu::{AmdObserver, SimAmd};
 use isg_protocol::*;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct GpuState {
     amd: AmdObserver,
+    #[cfg(test)]
+    drm_sys_root: Option<std::path::PathBuf>,
     sim_amd: Option<SimAmd>,
     // Some NV backends start local generations at one after reconnecting.
     // Public tokens are additionally scoped to the broker's own incarnation.
     nv: BTreeMap<PciBdf, (DeviceIdentity, GpuBinding)>,
+    seen_nv: BTreeSet<PciBdf>,
+    seen_amd: BTreeSet<PciBdf>,
     next_generation: u64,
     pub(crate) stress: StressRuns,
 }
@@ -19,11 +23,25 @@ impl GpuState {
     pub(crate) fn new(epoch: u64, simulated: bool) -> Self {
         Self {
             amd: AmdObserver::new(),
+            #[cfg(test)]
+            drm_sys_root: None,
             sim_amd: simulated.then(|| SimAmd::new(epoch)),
             nv: BTreeMap::new(),
+            seen_nv: BTreeSet::new(),
+            seen_amd: BTreeSet::new(),
             next_generation: epoch,
             stress: StressRuns::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_amd_observer(&mut self, amd: isg_amdgpu::AmdObserver) {
+        self.amd = amd;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_drm_sys_root(&mut self, root: std::path::PathBuf) {
+        self.drm_sys_root = Some(root);
     }
 
     pub(crate) fn new_epoch(&mut self, epoch: u64) {
@@ -45,6 +63,9 @@ impl GpuState {
     }
 
     pub(crate) fn retain_nv(&mut self, caps: &[DeviceCaps]) {
+        for cap in caps {
+            self.seen_nv.insert(cap.identity.bdf.clone());
+        }
         self.nv.retain(|bdf, (native, binding)| {
             let present = caps.iter().any(|c| {
                 c.identity.bdf == *bdf
@@ -56,6 +77,14 @@ impl GpuState {
             }
             present
         });
+    }
+
+    pub(crate) fn saw_nv(&self, bdf: &PciBdf) -> bool {
+        self.seen_nv.contains(bdf)
+    }
+
+    pub(crate) fn saw_amd(&self, bdf: &PciBdf) -> bool {
+        self.seen_amd.contains(bdf)
     }
 
     pub(crate) fn targets_sim_amd(&self, bdf: &PciBdf) -> bool {
@@ -120,12 +149,16 @@ impl Service {
         Ok(())
     }
 
-    fn amd_bindings(&mut self) -> IsgResult<Vec<GpuBinding>> {
-        match &self.gpu04.sim_amd {
-            Some(amd) if amd.is_online() => Ok(vec![amd.binding().clone()]),
-            Some(_) => Ok(Vec::new()),
-            None => self.gpu04.amd.enumerate(),
+    pub(crate) fn amd_bindings(&mut self) -> IsgResult<Vec<GpuBinding>> {
+        let bindings = match &self.gpu04.sim_amd {
+            Some(amd) if amd.is_online() => vec![amd.binding().clone()],
+            Some(_) => Vec::new(),
+            None => self.gpu04.amd.enumerate()?,
+        };
+        for binding in &bindings {
+            self.gpu04.seen_amd.insert(binding.bdf.clone());
         }
+        Ok(bindings)
     }
 
     fn verified_nv(&mut self, cap: &DeviceCaps) -> IsgResult<GpuBinding> {
@@ -161,7 +194,11 @@ impl Service {
         self.gpu04.nv_binding(id)
     }
 
-    fn check_gpu_binding(&mut self, binding: &GpuBinding, require_sim: bool) -> IsgResult<()> {
+    pub(crate) fn check_gpu_binding(
+        &mut self,
+        binding: &GpuBinding,
+        require_sim: bool,
+    ) -> IsgResult<()> {
         self.require_gpu_mode(require_sim)?;
         binding.validate()?;
         let actual = match binding.vendor {
@@ -211,10 +248,23 @@ impl Service {
         }
     }
 
-    fn with_display_state(&mut self, mut observation: GpuObservation) -> IsgResult<GpuObservation> {
-        if !self.opts.sim {
+    fn with_display_state(
+        &mut self,
+        mut observation: GpuObservation,
+        sim_now_ns: u64,
+    ) -> IsgResult<GpuObservation> {
+        if self.opts.sim {
+            crate::drm_display04::append_simulated(&mut observation, self.bus.epoch(), sim_now_ns);
+        } else {
             self.check_gpu_binding(&observation.binding, false)?;
             let now_ns = isg_telemetry_bus::boottime_ns()?;
+            #[cfg(test)]
+            if let Some(root) = self.gpu04.drm_sys_root.clone() {
+                crate::drm_display04::append_at(&mut observation, &root, self.bus.epoch(), now_ns);
+            } else {
+                crate::drm_display04::append(&mut observation, self.bus.epoch(), now_ns);
+            }
+            #[cfg(not(test))]
             crate::drm_display04::append(&mut observation, self.bus.epoch(), now_ns);
             self.check_gpu_binding(&observation.binding, false)?;
         }
@@ -245,8 +295,14 @@ impl Service {
         for cap in caps {
             let observation = self.verified_nv(&cap).and_then(|binding| {
                 if read_sensors {
-                    self.nv04_observe(&cap, binding)
-                        .and_then(|gpu| self.with_display_state(gpu))
+                    self.nv04_observe(&cap, binding).and_then(|gpu| {
+                        let sim_now = if self.opts.sim {
+                            self.recording_now_ns()?
+                        } else {
+                            0
+                        };
+                        self.with_display_state(gpu, sim_now)
+                    })
                 } else {
                     Ok(GpuObservation {
                         binding,
@@ -279,18 +335,29 @@ impl Service {
                         });
                         continue;
                     }
-                    // The in-process AMD simulator uses the broker's monotonic clock
-                    // for every sample, including during NV outages.
-                    let now = isg_telemetry_bus::boottime_ns()?;
                     let epoch = self.bus.epoch();
-                    if let Some(amd) = &self.gpu04.sim_amd {
-                        devices.push(amd.observe(epoch, now));
+                    if self.gpu04.sim_amd.is_some() {
+                        // Stamp simulated AMD observations on the same monotonic session clock
+                        // domain as simulated NVML and v2 recording lines (falling back to
+                        // CLOCK_BOOTTIME only when virtual NVML is offline).
+                        let now = self.recording_now_ns()?;
+                        let obs = self
+                            .gpu04
+                            .sim_amd
+                            .as_ref()
+                            .expect("checked above")
+                            .observe(epoch, now);
+                        match self.with_display_state(obs, now) {
+                            Ok(observation) => devices.push(observation),
+                            Err(e) => errors.push(e),
+                        }
                     } else {
+                        let now = isg_telemetry_bus::boottime_ns()?;
                         match self
                             .gpu04
                             .amd
                             .observe(&binding, epoch, now)
-                            .and_then(|gpu| self.with_display_state(gpu))
+                            .and_then(|gpu| self.with_display_state(gpu, 0))
                         {
                             Ok(observation) => devices.push(observation),
                             Err(e) => errors.push(e),
@@ -383,7 +450,9 @@ impl Service {
             }
             V04Command::VfWrite(q) => {
                 let id = self.nv_identity(&q.binding, q.require_sim)?;
-                self.nv04_write(q, &id).and_then(encode)
+                let result = self.nv04_write(q, &id)?;
+                self.record_v2_observations(true);
+                encode(result)
             }
             V04Command::AmdTuningRead(q) => {
                 self.check_gpu_binding(&q.binding, q.require_sim)?;
@@ -396,14 +465,16 @@ impl Service {
             V04Command::AmdTuningWrite(q) => {
                 self.check_gpu_binding(&q.binding, q.require_sim)?;
                 self.check_new_gpu_work(&q.binding.bdf)?;
-                self.gpu04
+                let state = self
+                    .gpu04
                     .sim_amd
                     .as_mut()
                     .ok_or_else(|| {
                         IsgError::unsupported("physical AMD tuning writes are unavailable")
                     })?
-                    .write(&q)
-                    .and_then(encode)
+                    .write(&q)?;
+                self.record_v2_observations(true);
+                encode(state)
             }
         }
     }

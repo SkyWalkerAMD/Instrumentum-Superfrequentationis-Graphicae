@@ -1695,3 +1695,600 @@ async fn v2_recording_flushes_on_sleep_reload_shutdown_and_ignores_errored_sim_i
         Some(TerminationReason::Cancelled)
     );
 }
+
+async fn send_raw_frame(s: &mut UnixStream, payload: &[u8]) -> Value {
+    use tokio::io::AsyncWriteExt;
+
+    s.write_all(&(payload.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    s.write_all(payload).await.unwrap();
+    s.flush().await.unwrap();
+    let bytes = tokio::time::timeout(Duration::from_secs(5), read_frame(s))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn worker_scan_step(tx: &ipc::Control) {
+    let (send, done) = oneshot::channel();
+    tx.send(ipc::Work::ScanStep(send)).await.unwrap();
+    done.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipc_connection_enforces_wire_frame_json_and_gpu_observations_limits() {
+    use tokio::io::AsyncWriteExt;
+
+    let rig = Rig::new();
+    let rpc = RpcWorker::start(rig.open()).await;
+
+    // 1. Frame length == 0 and MAX_FRAME + 1 terminate the connection with InvalidData.
+    for bad_len in [0_u32, (MAX_FRAME + 1) as u32] {
+        let (mut client, handle) = rpc.admin_with_handle();
+        client.write_all(&bad_len.to_be_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "len={bad_len}");
+    }
+
+    // 2. JSON depth > 20, duplicate keys, non-object params, nested unknown fields (known_keys),
+    //    id == 0, and unknown method all return structured JSON-RPC errors without dropping the link.
+    let mut admin = rpc.admin();
+
+    let mut deep = String::new();
+    for _ in 0..20 {
+        deep.push_str("{\"a\":");
+    }
+    deep.push('0');
+    for _ in 0..20 {
+        deep.push('}');
+    }
+    let reply = send_raw_frame(&mut admin, deep.as_bytes()).await;
+    assert!(reply["id"].is_null(), "depth>20: {reply}");
+    assert_eq!(reply["error"]["code"], -32600, "depth>20: {reply}");
+
+    for duplicate in [
+        br#"{"jsonrpc":"2.0","id":7,"id":7,"method":"whoami","params":{}}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":8,"method":"status","params":{"device":"0000:21:00.0","device":"0000:21:00.0"}}"#
+            .as_slice(),
+    ] {
+        let reply = send_raw_frame(&mut admin, duplicate).await;
+        assert!(reply["id"].is_null(), "duplicate: {reply}");
+        assert_eq!(reply["error"]["code"], -32600, "duplicate: {reply}");
+    }
+
+    for (id, raw) in [
+        (
+            11_u64,
+            br#"{"jsonrpc":"2.0","id":11,"method":"status","params":[1,2]}"#.as_slice(),
+        ),
+        (
+            12_u64,
+            br#"{"jsonrpc":"2.0","id":12,"method":"status","params":"bad"}"#.as_slice(),
+        ),
+    ] {
+        let reply = send_raw_frame(&mut admin, raw).await;
+        assert_eq!(reply["id"], id, "non-object params: {reply}");
+        assert_eq!(reply["error"]["code"], -32602, "non-object params: {reply}");
+    }
+
+    // ClockRange and Profile omit deny_unknown_fields, so these specifically hit ipc::known_keys().
+    for (id, raw) in [
+        (
+            13_u64,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "apply",
+                "params": {
+                    "device": a(),
+                    "transaction": "nested-extra-range",
+                    "settings": [
+                        {"kind": "locked_clocks", "range": {"min_mhz": 900, "max_mhz": 1800, "extra": 1}}
+                    ]
+                }
+            }),
+        ),
+        (
+            14_u64,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "profile",
+                "params": {
+                    "op": "save",
+                    "profile": {
+                        "version": SCHEMA_VERSION,
+                        "name": "nested-extra-profile",
+                        "bdf": a(),
+                        "uuid": "GPU-nested",
+                        "settings": [],
+                        "extra": true
+                    }
+                }
+            }),
+        ),
+    ] {
+        let payload = serde_json::to_vec(&raw).unwrap();
+        let reply = send_raw_frame(&mut admin, &payload).await;
+        assert_eq!(reply["id"], id, "known_keys: {reply}");
+        assert_eq!(reply["error"]["code"], -32602, "known_keys: {reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unknown nested request member"),
+            "expected known_keys rejection: {reply}"
+        );
+    }
+
+    for zero_id in [
+        br#"{"jsonrpc":"2.0","id":0,"method":"status","params":{}}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":0,"method":"gpu.inventory","params":{"require_sim":true}}"#
+            .as_slice(),
+    ] {
+        let reply = send_raw_frame(&mut admin, zero_id).await;
+        assert!(reply["id"].is_null(), "id==0: {reply}");
+        assert_eq!(reply["error"]["code"], -32600, "id==0: {reply}");
+    }
+
+    error(&mut admin, "unknown.method.v05", json!({}), -32601).await;
+    let alive = call(&mut admin, "whoami", json!({})).await;
+    assert_eq!(alive["result"]["can_write"], true);
+    rpc.stop().await;
+
+    // 3. Oversized gpu.observations returns -32603 with data:{"kind":"gpu_observations_frame_limit"},
+    //    whereas a generic oversized response returns -32603 without that data marker.
+    let (tx, mut rx) = mpsc::channel(8);
+    let (_publish, frames) = watch::channel(None);
+    let (mut client, peer) = UnixStream::pair().unwrap();
+    let conn = tokio::spawn(ipc::connection(
+        peer,
+        Some(nix::unistd::getegid().as_raw()),
+        tx,
+        frames,
+    ));
+    let responder = tokio::spawn(async move {
+        let first = rx.recv().await.expect("gpu.observations work");
+        match first {
+            ipc::Work::Request(cmd, _, reply) => {
+                assert!(matches!(
+                    *cmd,
+                    ipc::Method::V04(V04Command::GpuObservations(_))
+                ));
+                let _ = reply.send(Ok(ipc::Answer::Json(json!({
+                    "simulated": true,
+                    "devices": [{"padding": "x".repeat(MAX_FRAME)}]
+                }))));
+            }
+            _ => panic!("expected gpu.observations request"),
+        }
+        let second = rx.recv().await.expect("status work");
+        match second {
+            ipc::Work::Request(cmd, _, reply) => {
+                assert!(matches!(
+                    *cmd,
+                    ipc::Method::Existing(isg_protocol::Command::Status(_))
+                ));
+                let _ = reply.send(Ok(ipc::Answer::Json(json!({
+                    "padding": "y".repeat(MAX_FRAME)
+                }))));
+            }
+            _ => panic!("expected status request"),
+        }
+    });
+
+    let gpu_obs_req = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "gpu.observations",
+        "params": {"require_sim": true}
+    }))
+    .unwrap();
+    let reply = send_raw_frame(&mut client, &gpu_obs_req).await;
+    assert_eq!(reply["id"], 41);
+    assert_eq!(reply["error"]["code"], -32603, "{reply}");
+    assert_eq!(
+        reply["error"]["data"],
+        json!({"kind": "gpu_observations_frame_limit"}),
+        "{reply}"
+    );
+
+    let status_req = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "status",
+        "params": {}
+    }))
+    .unwrap();
+    let reply = send_raw_frame(&mut client, &status_req).await;
+    assert_eq!(reply["id"], 42);
+    assert_eq!(reply["error"]["code"], -32603, "{reply}");
+    assert!(reply["error"].get("data").is_none(), "{reply}");
+
+    drop(client);
+    responder.await.unwrap();
+    conn.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v04_write_interlocks_block_during_maintenance_sleep_trial_scan_and_scenario() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rig = Rig::new();
+    let mut service = rig.open();
+    let launched = Arc::new(AtomicUsize::new(0));
+    let launched_counter = Arc::clone(&launched);
+    service.gpu04.stress.set_test_launcher(move |_, _, _, run| {
+        launched_counter.fetch_add(1, Ordering::SeqCst);
+        run.cleaned(false);
+        Ok(())
+    });
+    let rpc = RpcWorker::start(service).await;
+    let mut monitor = rpc.monitor();
+    let mut admin = rpc.admin();
+
+    let inv = observations(&mut monitor, None).await;
+    let nv = inv
+        .devices
+        .iter()
+        .find(|d| d.binding.bdf == a())
+        .unwrap()
+        .binding
+        .clone();
+    let amd = inv
+        .devices
+        .iter()
+        .find(|d| d.binding.vendor == GpuVendor::Amd)
+        .unwrap()
+        .binding
+        .clone();
+    let amd_state: AmdTuningState =
+        result(&mut monitor, "amd.tuning.read", binding_query(&amd)).await;
+    let amd_write = |binding: &GpuBinding| json!({"binding": binding, "tuning": amd_state.tuning, "require_sim": true});
+
+    // 1. Maintenance mode on NVIDIA blocks stress.start and vf.write (-32003) while reads stay ok.
+    let _: Value = result(
+        &mut admin,
+        "profile",
+        json!({"op": "maintenance", "device": a(), "enabled": true}),
+    )
+    .await;
+    error(&mut admin, "stress.start", stress_plan(&nv), -32003).await;
+    error(&mut admin, "vf.write", vf_edit(&nv), -32003).await;
+    let _: VfResult = result(&mut monitor, "vf.read", binding_query(&nv)).await;
+    let _: Value = result(
+        &mut admin,
+        "profile",
+        json!({"op": "maintenance", "device": a(), "enabled": false}),
+    )
+    .await;
+
+    // 2. Active trial blocks vf.write (-32009); confirming the trial unblocks vf.write.
+    let applied: ApplyReport = result(
+        &mut admin,
+        "apply",
+        json!({
+            "device": a(),
+            "transaction": "vf-interlock-trial",
+            "timeout_s": 30,
+            "settings": [{"kind": "power_limit", "mw": 200_000}]
+        }),
+    )
+    .await;
+    assert_eq!(applied.outcome, ApplyOutcome::Applied);
+    error(&mut admin, "vf.write", vf_edit(&nv), -32009).await;
+    let _: Value = result(
+        &mut admin,
+        "confirm",
+        json!({"device": a(), "transaction": "vf-interlock-trial"}),
+    )
+    .await;
+    let _: VfResult = result(&mut admin, "vf.write", vf_edit(&nv)).await;
+
+    // 3. Active scan blocks vf.write (-32009); cancelling and completing recovery unblocks it.
+    let scan: ScanProgress = result(&mut admin, "scan-start", json!({"device": a()})).await;
+    let job_id = scan.job_id.expect("active scan job id");
+    error(&mut admin, "vf.write", vf_edit(&nv), -32009).await;
+    let _: ScanProgress = result(
+        &mut admin,
+        "scan-cancel",
+        json!({"device": a(), "job_id": job_id}),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        worker_scan_step(&rpc.tx).await;
+        let progress: ScanProgress =
+            result(&mut monitor, "scan-status", json!({"device": a()})).await;
+        if progress.phase == ScanPhase::Cancelled && progress.restored {
+            break;
+        }
+        assert!(Instant::now() < deadline, "scan cancel recovery timed out");
+    }
+    let _: VfResult = result(&mut admin, "vf.write", vf_edit(&nv)).await;
+
+    // 4. Active SimScenario blocks stress.start, vf.write, amd.tuning.write, and apply (-32009).
+    let mut scenario_admin = rpc.admin();
+    write_frame(
+        &mut scenario_admin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "sim-scenario",
+            "params": {"device": a(), "scenario": "watchdog-timeout"}
+        }),
+    )
+    .await
+    .unwrap();
+    let wait = Instant::now();
+    loop {
+        let status = call(&mut monitor, "watchdog-status", json!({"device": a()})).await;
+        if !status["result"]["transaction"].is_null() {
+            break;
+        }
+        assert!(
+            wait.elapsed() < Duration::from_secs(5),
+            "scenario did not start"
+        );
+        tokio::task::yield_now().await;
+    }
+    error(&mut admin, "stress.start", stress_plan(&nv), -32009).await;
+    error(&mut admin, "stress.start", stress_plan(&amd), -32009).await;
+    error(&mut admin, "vf.write", vf_edit(&nv), -32009).await;
+    error(&mut admin, "amd.tuning.write", amd_write(&amd), -32009).await;
+    error(
+        &mut admin,
+        "apply",
+        json!({
+            "device": a(),
+            "transaction": "scenario-blocked",
+            "timeout_s": 30,
+            "settings": [{"kind": "power_limit", "mw": 210_000}]
+        }),
+        -32009,
+    )
+    .await;
+    worker_poll(&rpc.tx).await;
+    worker_poll(&rpc.tx).await;
+    let scenario_reply_bytes =
+        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut scenario_admin))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    let scenario_reply: Value = serde_json::from_slice(&scenario_reply_bytes).unwrap();
+    assert_eq!(
+        scenario_reply["result"]["applied_steps"], 2,
+        "{scenario_reply}"
+    );
+
+    // 5. Sleep blocks v0.4 reads (-32001) and writes (-32001 for vf.write; -32009 for stress/amd).
+    let (tx, rx) = oneshot::channel();
+    rpc.tx.send(ipc::Work::Sleep(true, tx)).await.unwrap();
+    rx.await.unwrap().unwrap();
+    error(
+        &mut monitor,
+        "gpu.inventory",
+        json!({"require_sim": true}),
+        -32001,
+    )
+    .await;
+    error(
+        &mut monitor,
+        "gpu.observations",
+        json!({"require_sim": true}),
+        -32001,
+    )
+    .await;
+    error(&mut monitor, "vf.read", binding_query(&nv), -32001).await;
+    error(&mut admin, "vf.write", vf_edit(&nv), -32001).await;
+    error(&mut admin, "stress.start", stress_plan(&nv), -32009).await;
+    error(&mut admin, "stress.start", stress_plan(&amd), -32009).await;
+    error(&mut admin, "amd.tuning.write", amd_write(&amd), -32009).await;
+
+    let (tx, rx) = oneshot::channel();
+    rpc.tx.send(ipc::Work::Sleep(false, tx)).await.unwrap();
+    rx.await.unwrap().unwrap();
+
+    // 6. Maintenance mode on AMD blocks stress.start and amd.tuning.write (-32003) while reads stay ok.
+    let woke = observations(&mut monitor, None).await;
+    let fresh_amd = woke
+        .devices
+        .iter()
+        .find(|d| d.binding.vendor == GpuVendor::Amd)
+        .unwrap()
+        .binding
+        .clone();
+    let _: Value = result(
+        &mut admin,
+        "profile",
+        json!({"op": "maintenance", "device": fresh_amd.bdf, "enabled": true}),
+    )
+    .await;
+    error(&mut admin, "stress.start", stress_plan(&fresh_amd), -32003).await;
+    error(
+        &mut admin,
+        "amd.tuning.write",
+        amd_write(&fresh_amd),
+        -32003,
+    )
+    .await;
+    let _: AmdTuningState =
+        result(&mut monitor, "amd.tuning.read", binding_query(&fresh_amd)).await;
+
+    assert_eq!(launched.load(Ordering::SeqCst), 0);
+    rpc.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_admin_peer_is_denied_across_legacy_write_methods() {
+    let rig = Rig::new();
+    let rpc = RpcWorker::start(rig.open()).await;
+    let mut monitor = rpc.monitor();
+
+    let inv = observations(&mut monitor, Some(a())).await;
+    let nv_uuid = inv.devices[0].binding.uuid.clone().unwrap();
+    let writes_before = rig.observed()["writes"].clone();
+
+    let sample_curve = json!({
+        "points": [
+            {"mv": 800.0, "base_mhz": 1200.0, "offset_mhz": 0.0},
+            {"mv": 810.0, "base_mhz": 1230.0, "offset_mhz": 0.0},
+            {"mv": 820.0, "base_mhz": 1260.0, "offset_mhz": 0.0}
+        ],
+        "lock": {"kind": "none"}
+    });
+    let legacy_writes = [
+        (
+            "apply",
+            json!({
+                "device": a(),
+                "transaction": "deny-apply",
+                "timeout_s": 30,
+                "settings": [{"kind": "power_limit", "mw": 200_000}]
+            }),
+        ),
+        (
+            "confirm",
+            json!({"device": a(), "transaction": "deny-confirm"}),
+        ),
+        ("reset", json!({"device": a()})),
+        (
+            "vf",
+            json!({
+                "op": "apply",
+                "device": a(),
+                "curve": sample_curve,
+                "pstate": 0,
+                "transaction": "deny-vf"
+            }),
+        ),
+        (
+            "fan",
+            json!({"op": "manual", "device": a(), "index": 0, "percent": 50}),
+        ),
+        ("fan", json!({"op": "auto", "device": a(), "index": 0})),
+        (
+            "fan",
+            json!({
+                "op": "configure",
+                "device": a(),
+                "index": 0,
+                "policy": {
+                    "nodes": [
+                        {"temp_c": 40.0, "percent": 40.0},
+                        {"temp_c": 80.0, "percent": 80.0}
+                    ],
+                    "mode": "linear",
+                    "hysteresis_c": 2.0,
+                    "interval_ms": 1000,
+                    "force_refresh": false,
+                    "zero_auto": false
+                }
+            }),
+        ),
+        (
+            "safeguard",
+            json!({
+                "op": "configure",
+                "device": a(),
+                "policy": {
+                    "connector": "c0",
+                    "source": "either",
+                    "pin_limit_ma": 9000,
+                    "spread_limit_ma": 3000,
+                    "hold_ms": 1000,
+                    "recovery_ms": 5000,
+                    "ttl_ms": 2000,
+                    "average_four": false
+                }
+            }),
+        ),
+        (
+            "profile",
+            json!({
+                "op": "save",
+                "profile": {
+                    "version": SCHEMA_VERSION,
+                    "name": "deny-prof",
+                    "bdf": a(),
+                    "uuid": nv_uuid,
+                    "settings": [{"kind": "power_limit", "mw": 220_000}]
+                }
+            }),
+        ),
+        (
+            "profile",
+            json!({
+                "op": "apply",
+                "device": a(),
+                "name": "deny-prof",
+                "transaction": "deny-prof-tx"
+            }),
+        ),
+        (
+            "profile",
+            json!({"op": "set_startup", "device": a(), "name": "deny-prof"}),
+        ),
+        (
+            "profile",
+            json!({"op": "maintenance", "device": a(), "enabled": true}),
+        ),
+        (
+            "sim-inject",
+            json!({"device": a(), "fault": {"kind": "temperature", "c": 55}}),
+        ),
+    ];
+
+    let is_root = nix::unistd::geteuid().is_root();
+    for (method, params) in legacy_writes {
+        let cmd = isg_protocol::Command::decode(Request {
+            jsonrpc: "2.0".into(),
+            id: 7,
+            method: method.into(),
+            params: params.clone(),
+        })
+        .unwrap_or_else(|e| panic!("decode {method}: {e:?}"));
+        assert!(cmd.requires_write(), "{method} must require write");
+
+        // Unconditionally exercise non-admin denial in ipc::worker regardless of UID 0.
+        let (reply, answer) = oneshot::channel();
+        rpc.tx
+            .send(ipc::Work::Request(
+                Box::new(ipc::Method::Existing(cmd)),
+                false,
+                reply,
+            ))
+            .await
+            .unwrap();
+        let denied = answer.await.unwrap().err().expect("non-admin must fail");
+        assert_eq!(denied.kind, ErrorKind::Permission, "{method}: {denied}");
+        assert_eq!(RpcError::from(denied).code, -32003, "{method}");
+
+        // Exercise socket-level None-group peer denial when running as non-root.
+        if !is_root {
+            error(&mut monitor, method, params, -32003).await;
+        }
+    }
+
+    // Read-only legacy methods remain accessible to monitor peers.
+    for (method, params) in [
+        ("probe-caps", json!({"device": a()})),
+        ("status", json!({"device": a()})),
+        ("fan", json!({"op": "status", "device": a()})),
+        ("safeguard", json!({"op": "status", "device": a()})),
+        ("profile", json!({"op": "list", "device": a()})),
+    ] {
+        let _: Value = result(&mut monitor, method, params).await;
+    }
+    assert_eq!(rig.observed()["writes"], writes_before);
+    rpc.stop().await;
+}

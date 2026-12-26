@@ -9,7 +9,8 @@ use isg_protocol::{
     ReplayControl, ReplayedStressRun, TelemetryFrame, RECORDING_VERSION_V1, RECORDING_VERSION_V2,
 };
 use isg_telemetry_bus::{
-    export_json, export_prometheus, Replay, MAX_RECORD_BYTES, MAX_RECORD_PAGE,
+    export_json, export_prometheus, export_v2_json, export_v2_prometheus, Replay, MAX_RECORD_BYTES,
+    MAX_RECORD_PAGE,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -388,21 +389,60 @@ pub(crate) fn replay(
     let duration_ns = timeline.duration_ns();
     let at = options.position.unwrap_or(duration_ns).min(duration_ns);
     if let Some(format) = options.export {
-        let frame = timeline
-            .frame_at(at)
-            .ok_or_else(|| Error::Input("no telemetry frame at this position".into()))?;
-        match format {
-            Export::Json => {
-                let content = export_json(&frame).map_err(|e| Error::Protocol(e.to_string()))?;
-                writeln!(out, "{content}").map_err(Error::Output)?;
+        if version == RECORDING_VERSION_V1 {
+            let frame = timeline
+                .frame_at(at)
+                .ok_or_else(|| Error::Input("no telemetry frame at this position".into()))?;
+            match format {
+                Export::Json => {
+                    let content =
+                        export_json(&frame).map_err(|e| Error::Protocol(e.to_string()))?;
+                    writeln!(out, "{content}").map_err(Error::Output)?;
+                }
+                Export::Prometheus => {
+                    let content = export_prometheus(&frame);
+                    if as_json {
+                        output::json_line(out, &json!({"format":"prometheus","metrics":content}))
+                            .map_err(Error::Output)?;
+                    } else {
+                        out.write_all(content.as_bytes()).map_err(Error::Output)?;
+                    }
+                }
             }
-            Export::Prometheus => {
-                let content = export_prometheus(&frame);
-                if as_json {
-                    output::json_line(out, &json!({"format":"prometheus","metrics":content}))
-                        .map_err(Error::Output)?;
-                } else {
-                    out.write_all(content.as_bytes()).map_err(Error::Output)?;
+        } else {
+            let frame = timeline.frame_at(at);
+            let observations = timeline.observations_at(at);
+            let stress_runs = timeline.stress_runs_at(at);
+            if frame.is_none() && observations.is_none() && stress_runs.is_empty() {
+                return Err(Error::Input(
+                    "no telemetry frame, GPU observations, or stress runs at this position".into(),
+                ));
+            }
+            let cursor_mono_ns = timeline.cursor_mono_ns(at);
+            match format {
+                Export::Json => {
+                    let content = export_v2_json(
+                        frame.as_ref(),
+                        observations.as_ref(),
+                        &stress_runs,
+                        cursor_mono_ns,
+                    )
+                    .map_err(|e| Error::Protocol(e.to_string()))?;
+                    writeln!(out, "{content}").map_err(Error::Output)?;
+                }
+                Export::Prometheus => {
+                    let content = export_v2_prometheus(
+                        frame.as_ref(),
+                        observations.as_ref(),
+                        &stress_runs,
+                        cursor_mono_ns,
+                    );
+                    if as_json {
+                        output::json_line(out, &json!({"format":"prometheus","metrics":content}))
+                            .map_err(Error::Output)?;
+                    } else {
+                        out.write_all(content.as_bytes()).map_err(Error::Output)?;
+                    }
                 }
             }
         }
@@ -793,5 +833,194 @@ mod tests {
             json!({"recording_id": 9, "bytes": payload.len(), "version": 2})
         );
         assert_eq!(fs::read(&dl_target).unwrap(), payload);
+    }
+
+    #[test]
+    fn v2_replay_export_supports_amd_only_and_mixed_captures_while_preserving_v1() {
+        let dir = TempDir::new("v2-export");
+        let v2_path = dir.path.join("amd-only-v2.jsonl");
+        let amd_binding = GpuBinding {
+            bdf: bdf("0000:7e:00.0"),
+            uuid: Some("SIM-AMD-7E00".into()),
+            generation: 2,
+            vendor: GpuVendor::Amd,
+        };
+        let obs = RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 1_000_000,
+            event: RecordingEvent::GpuObservations {
+                observations: Box::new(GpuObservations {
+                    simulated: true,
+                    devices: vec![GpuObservation {
+                        binding: amd_binding.clone(),
+                        provider: "sim-amdgpu".into(),
+                        readings: vec![
+                            Reading {
+                                key: StreamKey {
+                                    provider: "sim-amdgpu".into(),
+                                    device_id: "0000:7e:00.0".into(),
+                                    channel_id: "idle".into(),
+                                    metric: "gpu_utilization".into(),
+                                    unit: "%".into(),
+                                },
+                                bus_epoch: 1,
+                                provider_epoch: "amd1".into(),
+                                sample_seq: Some(1),
+                                value: Some(0.0),
+                                collected_at_mono_ns: Some(1_000_000),
+                                time_basis: TimeBasis::DirectRead,
+                                status: SampleStatus::Ok,
+                                ttl_ns: 1_000_000_000,
+                            },
+                            Reading {
+                                key: StreamKey {
+                                    provider: "sim-amdgpu".into(),
+                                    device_id: "0000:7e:00.0".into(),
+                                    channel_id: "fan0".into(),
+                                    metric: "fan_speed".into(),
+                                    unit: "rpm".into(),
+                                },
+                                bus_epoch: 1,
+                                provider_epoch: "amd1".into(),
+                                sample_seq: None,
+                                value: None,
+                                collected_at_mono_ns: None,
+                                time_basis: TimeBasis::Unknown,
+                                status: SampleStatus::Unsupported,
+                                ttl_ns: 1_000_000_000,
+                            },
+                        ],
+                    }],
+                }),
+            },
+        };
+        let stress = RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 2_500_000_000,
+            event: RecordingEvent::StressStatus {
+                status: Box::new(StressStatus {
+                    run_id: 77,
+                    binding: amd_binding,
+                    simulated: true,
+                    workload: StressWorkload::Interconnect,
+                    expected_min_work: 4096,
+                    completed_work: 4096,
+                    data_errors: 0,
+                    termination_reason: Some(TerminationReason::Completed),
+                    vram_gib_s: None,
+                    interconnect_gb_s: None,
+                    backend: Some(ComputeBackend::Simulator),
+                    measurement: None,
+                }),
+            },
+        };
+        let mut bytes = Vec::new();
+        for line in [&obs, &stress] {
+            serde_json::to_writer(&mut bytes, line).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(&v2_path, &bytes).unwrap();
+
+        // At position 0 (fresh cursor, 0 Frame events):
+        let mut out = Vec::new();
+        assert!(replay(
+            ReplayOptions {
+                path: v2_path.clone(),
+                position: Some(0),
+                export: Some(Export::Json),
+            },
+            false,
+            &mut out,
+        )
+        .is_ok());
+        let exported: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(exported["version"], 2);
+        assert!(exported["frame"].is_null());
+        assert_eq!(exported["cursor_mono_ns"], 1_000_000);
+        let readings = exported["gpu_observations"]["devices"][0]["readings"]
+            .as_array()
+            .unwrap();
+        assert_eq!(readings[0]["value"], 0.0);
+        assert_eq!(readings[0]["fresh"], true);
+        assert!(readings[1]["value"].is_null());
+        assert_eq!(readings[1]["fresh"], false);
+
+        // Prometheus at position 0 (fresh):
+        let mut prom = Vec::new();
+        assert!(replay(
+            ReplayOptions {
+                path: v2_path.clone(),
+                position: Some(0),
+                export: Some(Export::Prometheus),
+            },
+            false,
+            &mut prom,
+        )
+        .is_ok());
+        let prom_text = String::from_utf8(prom).unwrap();
+        assert!(!prom_text.contains("isg_telemetry_fresh"));
+        assert!(prom_text.lines().any(|line| {
+            line.starts_with("isg_gpu_observation_fresh{")
+                && line.contains("metric=\"gpu_utilization\"")
+                && line.ends_with("} 1")
+        }));
+        assert!(prom_text.lines().any(|line| {
+            line.starts_with("isg_gpu_observation_value{")
+                && line.contains("metric=\"gpu_utilization\"")
+                && line.ends_with("} 0")
+        }));
+        assert!(prom_text.lines().any(|line| {
+            line.starts_with("isg_gpu_observation_fresh{")
+                && line.contains("metric=\"fan_speed\"")
+                && line.contains("status=\"unsupported\"")
+                && line.ends_with("} 0")
+        }));
+        assert!(!prom_text.lines().any(|line| {
+            line.starts_with("isg_gpu_observation_value{") && line.contains("metric=\"fan_speed\"")
+        }));
+
+        // At end (cursor past 1s TTL): reading is stale, stress run is present.
+        let mut end_prom = Vec::new();
+        assert!(replay(
+            ReplayOptions {
+                path: v2_path,
+                position: None,
+                export: Some(Export::Prometheus),
+            },
+            true,
+            &mut end_prom,
+        )
+        .is_ok());
+        let wrapped: Value = serde_json::from_slice(&end_prom).unwrap();
+        assert_eq!(wrapped["format"], "prometheus");
+        let metrics = wrapped["metrics"].as_str().unwrap();
+        assert!(metrics.lines().any(|line| {
+            line.starts_with("isg_gpu_observation_fresh{")
+                && line.contains("metric=\"gpu_utilization\"")
+                && line.ends_with("} 0")
+        }));
+        assert!(!metrics.contains("isg_gpu_observation_value{"));
+        assert!(metrics.contains("isg_stress_passed{"));
+        assert!(metrics.contains("run_id=\"77\""));
+
+        // Gap-only v2 recording fails export cleanly with Error::Input.
+        let gap_only = dir.path.join("gap-only-v2.jsonl");
+        fs::write(
+            &gap_only,
+            b"{\"version\":2,\"at_mono_ns\":100,\"kind\":\"gap\",\"dropped\":2}\n",
+        )
+        .unwrap();
+        let mut err_out = Vec::new();
+        let err = replay(
+            ReplayOptions {
+                path: gap_only,
+                position: None,
+                export: Some(Export::Json),
+            },
+            false,
+            &mut err_out,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Input(_)));
     }
 }

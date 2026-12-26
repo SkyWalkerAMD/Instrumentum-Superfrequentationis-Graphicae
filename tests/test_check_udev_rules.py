@@ -111,6 +111,7 @@ class CheckUdevRulesTest(unittest.TestCase):
             'OWNER="isg-compute"',
             'GROUP="render"',
             'TAG+="uaccess"',
+            'RUN+="/usr/bin/true"',
         )
         for clause in bad_clauses:
             with tempfile.TemporaryDirectory() as tmp:
@@ -127,6 +128,30 @@ class CheckUdevRulesTest(unittest.TestCase):
                 self.assertTrue(patched)
                 dst.write_text("\n".join(mutated) + "\n", encoding="utf-8")
                 self.assert_rejects(dst, "forbidden PCI assignment")
+
+    def test_forbidden_hidraw_run_and_group_fail(self):
+        bad_clauses = (
+            'RUN+="/bin/sh -c id"',
+            'RUN{program}+="/usr/bin/true"',
+            'RUN="/usr/bin/true"',
+            'GROUP="video"',
+            'GROUP:="isg-compute"',
+        )
+        for clause in bad_clauses:
+            with tempfile.TemporaryDirectory() as tmp:
+                dst = copy_rules(tmp)
+                lines = dst.read_text(encoding="utf-8").splitlines()
+                mutated = []
+                patched = False
+                for ln in lines:
+                    if not patched and 'SUBSYSTEM=="hidraw"' in ln:
+                        mutated.append(ln + ", " + clause)
+                        patched = True
+                    else:
+                        mutated.append(ln)
+                self.assertTrue(patched)
+                dst.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+                self.assert_rejects(dst, "forbidden hidraw assignment")
 
     def test_missing_or_weakened_hid_rules_fail(self):
         with tempfile.TemporaryDirectory() as tmp:

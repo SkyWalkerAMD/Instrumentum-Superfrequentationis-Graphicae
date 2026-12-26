@@ -640,6 +640,26 @@ fn legacy_commands_still_reject_sim_flag_with_exit_code_2_before_file_io() {
             "t1",
             "--json",
         ],
+        vec![
+            "--sim",
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-scenario",
+            "reset",
+            "--json",
+        ],
+        vec![
+            "--sim",
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-tuning-caps",
+            "no-such-file",
+            "--json",
+        ],
+        vec!["--sim", "watchdog-status", "--device", NV_BDF, "--json"],
+        vec!["--sim", "profile", "status", "--device", NV_BDF, "--json"],
     ] {
         let body = assert_exit_2_input(&args);
         assert!(
@@ -662,6 +682,7 @@ fn completions_match_json_and_include_v04_subcommands_and_values() {
         let json_script: String = serde_json::from_slice(&json_out.stdout).unwrap();
         assert_eq!(json_script, script, "{shell} text vs json mismatch");
 
+        let flag_prefix = if shell == "fish" { "-l " } else { "--" };
         for word in [
             "amd-tuning",
             "inventory",
@@ -675,8 +696,186 @@ fn completions_match_json_and_include_v04_subcommands_and_values() {
             "video",
             "current",
             "base",
+            "watchdog-status",
+            "overdrive_clamp",
+            "read_unsupported",
+            "write_unsupported",
+            "device_loss",
+            "generation_change",
+            "reset",
+            "unsupported",
+            "permission",
+            "device_lost",
+            "none",
+            "v1",
+            "v2",
         ] {
             assert!(script.contains(word), "{shell} completion missing {word}");
         }
+        for flag in [
+            "amd-scenario",
+            "amd-read-fault",
+            "amd-write-fault",
+            "amd-tuning-caps",
+            "clear-faults",
+            "stress-timeout-ms",
+            "format",
+        ] {
+            let needle = format!("{flag_prefix}{flag}");
+            assert!(
+                script.contains(&needle),
+                "{shell} completion missing {needle}"
+            );
+        }
+    }
+}
+
+#[test]
+fn offline_sim_inject_typed_flags_and_status_commands_validate_inputs() {
+    let dup_caps = TempFile::new(r#"{"core_min_mhz":null,"core_min_mhz":null}"#);
+    let dup_caps_at = dup_caps.at_arg();
+    let unknown_caps = TempFile::new(r#"{"unknown_field":null}"#);
+    let unknown_caps_at = unknown_caps.at_arg();
+    for args in [
+        vec!["sim-inject", "--device", AMD_BDF, "--json"],
+        vec![
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-scenario",
+            "invalid_scenario",
+            "--json",
+        ],
+        vec![
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-read-fault",
+            "not_an_error",
+            "--json",
+        ],
+        vec![
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-write-fault",
+            "not_an_error",
+            "--json",
+        ],
+        vec![
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--fault",
+            r#"{"kind":"clear_faults"}"#,
+            "--amd-scenario",
+            "reset",
+            "--json",
+        ],
+        vec![
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-scenario",
+            "reset",
+            "--clear-faults",
+            "--json",
+        ],
+        vec![
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-read-fault",
+            "unsupported",
+            "--amd-tuning-caps",
+            "{}",
+            "--json",
+        ],
+        vec![
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-write-fault",
+            "permission",
+            "--clear-faults",
+            "--json",
+        ],
+        vec![
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-tuning-caps",
+            &dup_caps_at,
+            "--json",
+        ],
+        vec![
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-tuning-caps",
+            &unknown_caps_at,
+            "--json",
+        ],
+        vec!["watchdog-status", "--device", "not-a-bdf", "--json"],
+        vec!["profile", "status", "--device", "not-a-bdf", "--json"],
+    ] {
+        assert_exit_2_input(&args);
+    }
+
+    // Valid typed sim-inject & status commands pass input parsing and reach transport error (exit 1).
+    for args in [
+        vec![
+            "--socket",
+            "missing-cli-parity.sock",
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-scenario",
+            "overdrive_clamp",
+            "--json",
+        ],
+        vec![
+            "--socket",
+            "missing-cli-parity.sock",
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--amd-read-fault",
+            "unsupported",
+            "--amd-write-fault",
+            "none",
+            "--json",
+        ],
+        vec![
+            "--socket",
+            "missing-cli-parity.sock",
+            "sim-inject",
+            "--device",
+            AMD_BDF,
+            "--clear-faults",
+            "--json",
+        ],
+        vec![
+            "--socket",
+            "missing-cli-parity.sock",
+            "watchdog-status",
+            "--device",
+            NV_BDF,
+            "--json",
+        ],
+        vec![
+            "--socket",
+            "missing-cli-parity.sock",
+            "profile",
+            "status",
+            "--device",
+            NV_BDF,
+            "--json",
+        ],
+    ] {
+        let out = cli(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} -> {out:?}");
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["source"], "transport", "{args:?}: {body}");
     }
 }

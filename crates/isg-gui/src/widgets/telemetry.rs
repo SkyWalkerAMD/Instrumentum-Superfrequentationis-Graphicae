@@ -4,7 +4,7 @@ use egui_plot::{Line, Plot, Points};
 use isg_protocol::{Sample, SampleStatus, StreamKey, TimeBasis};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Group {
     #[default]
     Frequency,
@@ -60,6 +60,7 @@ fn classify(key: &StreamKey) -> Option<(Group, Sensor)> {
         .any(|name| named.contains(name));
 
     if metric.contains("throttl")
+        || metric.starts_with("clock_reason_")
         || (metric.contains("clock") && metric.contains("event_reason"))
         || metric.contains("limit_active")
     {
@@ -629,6 +630,42 @@ mod tests {
         assert_eq!(
             sensor("fan0", "mechanical_rpm", "RPM"),
             Sensor::MechanicalRpm
+        );
+    }
+
+    #[test]
+    fn all_nine_clock_reason_metrics_classify_into_throttling() {
+        let reasons = [
+            "clock_reason_gpu_idle",
+            "clock_reason_applications_clocks_setting",
+            "clock_reason_software_power_cap",
+            "clock_reason_sync_boost",
+            "clock_reason_hardware_slowdown",
+            "clock_reason_software_thermal_slowdown",
+            "clock_reason_hardware_thermal_slowdown",
+            "clock_reason_hardware_power_brake",
+            "clock_reason_display_clock_setting",
+        ];
+        assert_eq!(reasons.len(), 9);
+        for metric in reasons {
+            let classified = classify(&key("gpu", metric, "bool"));
+            assert_eq!(
+                classified,
+                Some((Group::Throttling, Sensor::ClockReasons)),
+                "{metric} must classify into Group::Throttling"
+            );
+        }
+        assert_eq!(
+            classify(&key("gpu", "CLOCK_REASON_SOFTWARE_POWER_CAP", "bool")),
+            Some((Group::Throttling, Sensor::ClockReasons))
+        );
+        assert_eq!(
+            classify(&key("gpu", "power_usage", "mW")),
+            Some((Group::Power, Sensor::PowerDraw))
+        );
+        assert_eq!(
+            classify(&key("graphics", "clock", "MHz")),
+            Some((Group::Frequency, Sensor::CoreClock))
         );
     }
 

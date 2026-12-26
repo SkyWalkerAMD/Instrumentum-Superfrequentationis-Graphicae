@@ -1,9 +1,9 @@
 use crate::args::{Call, View};
 use crate::output;
 use isg_protocol::{
-    parse_json, read_frame, write_frame, ApplyOutcome, ApplyReport, GuardDetail, Notification,
-    PciBdf, ProbeResult, Request, Response, RpcError, ScenarioResult, StatusResult, TelemetryFrame,
-    VfCurve, VfPlan, VfPreview, WhoAmI,
+    parse_json, read_frame, write_frame, ApplyOutcome, ApplyReport, BootGuardStatus, GuardDetail,
+    Notification, PciBdf, ProbeResult, Request, Response, RpcError, ScenarioResult, StatusResult,
+    TelemetryFrame, VfCurve, VfPlan, VfPreview, WatchdogStatus, WhoAmI,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -192,6 +192,30 @@ fn check_result(call: &Call, result: &Value) -> Result<bool, Error> {
         }
         View::Whoami => {
             decoded::<WhoAmI>(result, "connection identity")?;
+        }
+        View::WatchdogStatus => {
+            let status: WatchdogStatus = decoded(result, "watchdog status")?;
+            if !matches_device(call, &status.device) {
+                return Err(Error::Protocol(
+                    "watchdog status identifies a different GPU".into(),
+                ));
+            }
+            if status.transaction.is_some() != status.phase.is_some()
+                || status.deadline_mono_ns.is_some() != status.remaining_ms.is_some()
+                || (status.transaction.is_none() && status.deadline_mono_ns.is_some())
+            {
+                return Err(Error::Protocol(
+                    "watchdog status has inconsistent trial deadline fields".into(),
+                ));
+            }
+        }
+        View::BootGuardStatus => {
+            let status: BootGuardStatus = decoded(result, "profile boot-guard status")?;
+            if !matches_device(call, &status.device) {
+                return Err(Error::Protocol(
+                    "profile status identifies a different GPU".into(),
+                ));
+            }
         }
         View::GuardDetail => {
             let detail: GuardDetail = decoded(result, "safeguard detail")?;

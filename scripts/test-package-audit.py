@@ -166,7 +166,7 @@ def marker(event):
 
 def utc(event):
     sec, fraction = event.timestamp.split(".")
-    return datetime.datetime.utcfromtimestamp(int(sec)).strftime("%Y-%m-%dT%H:%M:%S.") + fraction + "Z"
+    return datetime.datetime.fromtimestamp(int(sec), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + fraction + "Z"
 
 
 def fields(body):

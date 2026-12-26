@@ -175,20 +175,38 @@ class RehearseReleaseTest(unittest.TestCase):
             cargo = Path(tmp) / "Cargo.toml"
             cargo.write_text(
                 '[package]\nversion = "9.9.9"\n\n'
-                '[workspace.package]\nversion = "0.5.0" # inline comment\nedition = "2021"\n',
+                '[workspace.package] # header comment\n'
+                '# version = "0.1.0"\n'
+                'version = "0.5.0" # inline comment\nedition = "2021"\n',
                 encoding="utf-8",
             )
             self.assertEqual(self.release_mod.workspace_version(tmp), "0.5.0")
+
+            cargo.write_text("[workspace.package]\nversion = '0.4.0'\n", encoding="utf-8")
+            self.assertEqual(self.release_mod.workspace_version(tmp), "0.4.0")
+
+            cargo.write_text(
+                '[workspace.package]\nversion = "0.4.0"\nversion = "0.5.0"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                self.release_mod.workspace_version(tmp)
 
             cargo.write_text('[workspace]\nresolver = "2"\n', encoding="utf-8")
             with self.assertRaises(ValueError):
                 self.release_mod.workspace_version(tmp)
 
-        for good in ("0.3.0", "0.4.0", "0.5.0", "1.2.3~rc1", "0.5.0+build1"):
+        for good in ("0.3.0", "0.4.0", "0.5.0", "1.2.3~rc1", "0.5.0+build1", "0.5.0.1"):
             self.assertEqual(self.release_mod.validate_version(good), good)
-        for bad in ("", "0", "v0.5.0", "0.5.0.*", "../0.5.0", "0.5.0-rc1", "0.5.0\n", "0.5.0 "):
+        for bad in ("", "0", "v0.5.0", "0.5.0.*", "../0.5.0", "0.5.0-rc1", "0.5.0\n", "0.5.0 ",
+                    "0.5.0.", "0.5.0..", "0.5.0+1.", "0.5.0.a..b", "0.5.0~rc1..2"):
             with self.assertRaises(ValueError):
                 self.release_mod.validate_version(bad)
+
+        self.assertEqual(self.release_mod.version_major_minor("0.4.0"), (0, 4))
+        self.assertEqual(self.release_mod.version_major_minor("0.5.0"), (0, 5))
+        self.assertEqual(self.release_mod.version_major_minor("0.5.0~rc1"), (0, 5))
+        self.assertEqual(self.release_mod.version_major_minor("1.2"), (1, 2))
 
         self.assertEqual(self.release_mod.validate_sha256("0" * 64), "0" * 64)
         for bad_hex in ("", "0" * 63, "0" * 65, "A" * 64, "g" * 64, ("0" * 64) + "\n"):
@@ -801,6 +819,245 @@ class RehearseReleaseTest(unittest.TestCase):
                 pkg_cmd, pkg_env, _ = recorded[1]
                 self.assertIn("scripts/test-package.sh", pkg_cmd)
                 self.assertEqual(pkg_env["ISG_PACKAGE_OFFLINE"], "1")
+
+    def test_candidate_sha256_flag_in_plan_and_preflight(self):
+        res_plan = run_cli(
+            REHEARSE_RELEASE, "--plan",
+            "--candidate-version", "0.5.0",
+            "--baseline-version", "0.4.0",
+            "--candidate-sha256", "/staging/v0.5.0/SHA256SUMS",
+        )
+        self.assertEqual(res_plan.returncode, 0, res_plan.stderr + res_plan.stdout)
+        self.assertIn("--candidate-sha256 /staging/v0.5.0/SHA256SUMS", res_plan.stdout)
+
+        def write_candidate_manifest(fx, path, extra_lines=()):
+            entries = []
+            for name in pair_names("rpm", "0.5.0"):
+                entries.append("{}  {}\n".format(sha256_bytes((fx["rpm_dir"] / name).read_bytes()), name))
+            for name in pair_names("deb", "0.5.0", labelled=True):
+                entries.append("{}  {}\n".format(sha256_bytes((fx["deb_dir"] / name).read_bytes()), name))
+            entries.extend(extra_lines)
+            entries.sort(key=lambda ln: ln.split("  ", 1)[1])
+            path.write_bytes("".join(entries).encode("ascii"))
+
+        # Positive: full multi-distro release SHA256SUMS verifies staged RPM & DEB pairs.
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = build_synthetic_fixture(tmp, "0.5.0", "0.4.0")
+            manifest = Path(tmp) / "SHA256SUMS"
+            write_candidate_manifest(
+                fx, manifest,
+                extra_lines=(
+                    "{}  isg-0.5.0-src.tar.gz\n".format("1" * 64),
+                    "{}  isg_0.5.0-1_ubuntu22.04_amd64.deb\n".format("2" * 64),
+                    "{}  isg_0.5.0-1_ubuntu26.04_amd64.deb\n".format("3" * 64),
+                ),
+            )
+            res = run_cli(
+                REHEARSE_RELEASE, "--preflight",
+                "--candidate-version", "0.5.0",
+                "--baseline-version", "0.4.0",
+                "--baseline-sha256", fx["baseline_sha256"],
+                "--candidate-sha256", manifest,
+                "--release-dir", fx["bundle_dir"],
+                "--rpm-dir", fx["rpm_dir"],
+                "--deb-dir", fx["deb_dir"],
+                "--baseline-dir", fx["baseline_dir"],
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("Candidate v0.5.0 SHA256SUMS verified:", res.stdout)
+            self.assertIn("v0.5.0 manifest", res.stdout)
+
+            # Mutate candidate RPM byte -> fails manifest verification.
+            flip_last_byte(fx["rpm_dir"] / "isg-0.5.0-1.el8.x86_64.rpm")
+            res_bad_rpm = run_cli(
+                REHEARSE_RELEASE, "--preflight",
+                "--candidate-version", "0.5.0",
+                "--baseline-version", "0.4.0",
+                "--baseline-sha256", fx["baseline_sha256"],
+                "--candidate-sha256", manifest,
+                "--release-dir", fx["bundle_dir"],
+                "--rpm-dir", fx["rpm_dir"],
+                "--deb-dir", fx["deb_dir"],
+                "--baseline-dir", fx["baseline_dir"],
+            )
+            self.assert_fails(res_bad_rpm, "differs from manifest")
+
+        # Mutate candidate DEB byte, missing entry, CRLF, duplicate entry, empty manifest.
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = build_synthetic_fixture(tmp, "0.5.0", "0.4.0")
+            manifest = Path(tmp) / "SHA256SUMS"
+            write_candidate_manifest(fx, manifest)
+            flip_last_byte(fx["deb_dir"] / "isg_0.5.0-1_ubuntu24.04_amd64.deb")
+            res = run_cli(
+                REHEARSE_RELEASE, "--preflight",
+                "--target", "ubuntu24.04",
+                "--candidate-version", "0.5.0",
+                "--baseline-version", "0.4.0",
+                "--baseline-sha256", fx["baseline_sha256"],
+                "--candidate-sha256", manifest,
+                "--release-dir", fx["bundle_dir"],
+                "--rpm-dir", fx["rpm_dir"],
+                "--deb-dir", fx["deb_dir"],
+                "--baseline-dir", fx["baseline_dir"],
+            )
+            self.assert_fails(res, "differs from manifest")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = build_synthetic_fixture(tmp, "0.5.0", "0.4.0")
+            manifest = Path(tmp) / "SHA256SUMS"
+            write_candidate_manifest(fx, manifest)
+            raw_lines = manifest.read_bytes().splitlines(keepends=True)
+
+            # Missing DEB entry.
+            manifest.write_bytes(b"".join(ln for ln in raw_lines if b"isg_0.5.0-1_" not in ln))
+            res_missing = run_cli(
+                REHEARSE_RELEASE, "--preflight",
+                "--candidate-version", "0.5.0",
+                "--baseline-version", "0.4.0",
+                "--baseline-sha256", fx["baseline_sha256"],
+                "--candidate-sha256", manifest,
+                "--release-dir", fx["bundle_dir"],
+                "--rpm-dir", fx["rpm_dir"],
+                "--deb-dir", fx["deb_dir"],
+                "--baseline-dir", fx["baseline_dir"],
+            )
+            self.assert_fails(res_missing, "missing from manifest")
+
+            # CRLF rejected.
+            manifest.write_bytes(b"".join(raw_lines).replace(b"\n", b"\r\n"))
+            res_crlf = run_cli(
+                REHEARSE_RELEASE, "--preflight",
+                "--candidate-version", "0.5.0",
+                "--baseline-version", "0.4.0",
+                "--baseline-sha256", fx["baseline_sha256"],
+                "--candidate-sha256", manifest,
+                "--release-dir", fx["bundle_dir"],
+                "--rpm-dir", fx["rpm_dir"],
+                "--deb-dir", fx["deb_dir"],
+                "--baseline-dir", fx["baseline_dir"],
+            )
+            self.assert_fails(res_crlf, "malformed candidate SHA256SUMS")
+
+            # Duplicate entry rejected.
+            manifest.write_bytes(b"".join(raw_lines + [raw_lines[0]]))
+            res_dup = run_cli(
+                REHEARSE_RELEASE, "--preflight",
+                "--candidate-version", "0.5.0",
+                "--baseline-version", "0.4.0",
+                "--baseline-sha256", fx["baseline_sha256"],
+                "--candidate-sha256", manifest,
+                "--release-dir", fx["bundle_dir"],
+                "--rpm-dir", fx["rpm_dir"],
+                "--deb-dir", fx["deb_dir"],
+                "--baseline-dir", fx["baseline_dir"],
+            )
+            self.assert_fails(res_dup, "duplicate candidate SHA256SUMS")
+
+            # Empty manifest rejected.
+            manifest.write_bytes(b"")
+            res_empty = run_cli(
+                REHEARSE_RELEASE, "--preflight",
+                "--candidate-version", "0.5.0",
+                "--baseline-version", "0.4.0",
+                "--baseline-sha256", fx["baseline_sha256"],
+                "--candidate-sha256", manifest,
+                "--release-dir", fx["bundle_dir"],
+                "--rpm-dir", fx["rpm_dir"],
+                "--deb-dir", fx["deb_dir"],
+                "--baseline-dir", fx["baseline_dir"],
+            )
+            self.assert_fails(res_empty, "empty candidate SHA256SUMS")
+
+    def test_run_guest_deb_payload_checks_050_and_040_and_candidate_manifest(self):
+        packaging_map = {
+            "usr/lib/systemd/system/isg-compute.socket": REPO_ROOT / "packaging/systemd/isg-compute.socket",
+            "usr/lib/systemd/system/isg-compute@.service": REPO_ROOT / "packaging/systemd/isg-compute@.service",
+            "usr/lib/udev/rules.d/70-isg.rules": REPO_ROOT / "packaging/udev/70-isg.rules",
+            "usr/share/isg/compute-video-group.conf": REPO_ROOT / "packaging/systemd/compute-video-group.conf",
+        }
+
+        def run_deb_guest(cand_ver, base_ver, tamper_member=None, with_cand_manifest=False, tamper_manifest=False):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                fx = build_synthetic_fixture(tmp_path / "fx", cand_ver, base_ver, include_rpm=False, include_deb=True)
+                work_dir = tmp_path / "work"
+                trusted_parent = tmp_path / "trusted"
+                work_dir.mkdir()
+                trusted_parent.mkdir()
+                real_tmpdir = tempfile.TemporaryDirectory
+
+                def fake_tmpdir(prefix="", dir=None):
+                    return real_tmpdir(prefix=prefix, dir=str(trusted_parent))
+
+                checked_members = []
+
+                def fake_member(kind, path, member, destination=None):
+                    checked_members.append(member)
+                    if destination is not None:
+                        destination.write_bytes(ELF_X86_64_DYN + b"fake-old-ctl")
+                        return self.release_mod.file_digest(destination)
+                    if member == tamper_member:
+                        return "0" * 64
+                    if member in packaging_map:
+                        return self.release_mod.file_digest(packaging_map[member])
+                    name = member.rsplit("/", 1)[1]
+                    return self.release_mod.file_digest(fx["bundle_dir"] / name)
+
+                cand_manifest = None
+                if with_cand_manifest:
+                    cand_manifest = tmp_path / "CANDIDATE-SHA256SUMS"
+                    lines = []
+                    for name in pair_names("deb", cand_ver, labelled=True):
+                        dig = "f" * 64 if tamper_manifest else sha256_bytes((fx["deb_dir"] / name).read_bytes())
+                        lines.append("{}  {}\n".format(dig, name))
+                    cand_manifest.write_bytes("".join(lines).encode("ascii"))
+
+                ctl_digest = sha256_bytes(ELF_X86_64_DYN + b"fake-old-ctl")
+                args = argparse.Namespace(
+                    target="ubuntu24.04",
+                    work_dir=str(work_dir),
+                    baseline_dir=str(fx["baseline_dir"]),
+                    baseline_version=base_ver,
+                    baseline_sha256=fx["baseline_sha256"],
+                    candidate_version=cand_ver,
+                    candidate_sha256=str(cand_manifest) if cand_manifest else None,
+                    old_ctl_sha256=ctl_digest,
+                    ctl_env="ISG_V04_CTL" if base_ver == "0.4.0" else "ISG_V03_CTL",
+                    installed_scope_test_bin=None,
+                )
+                old_pair = [fx["baseline_dir"] / n for n in pair_names("deb", base_ver)]
+                cand_pair = [fx["deb_dir"] / n for n in pair_names("deb", cand_ver)]
+                with mock.patch.object(sys, "stdout", io.StringIO()), \
+                     mock.patch.object(self.release_mod.tempfile, "TemporaryDirectory", side_effect=fake_tmpdir), \
+                     mock.patch.object(self.release_mod.subprocess, "check_call"), \
+                     mock.patch.object(self.release_mod, "native_pair"), \
+                     mock.patch.object(self.release_mod, "package_member", side_effect=fake_member), \
+                     mock.patch.object(self.release_mod, "logged"):
+                    self.release_mod.run_guest(args, fx["bundle_dir"], old_pair, cand_pair)
+                return checked_members
+
+        # v0.5.0 DEB checks socket, compute@.service, udev rules, AND compute-video-group.conf.
+        seen_050 = run_deb_guest("0.5.0", "0.4.0", with_cand_manifest=True)
+        for required in packaging_map:
+            self.assertIn(required, seen_050)
+
+        # Tampering with isg-compute@.service or compute-video-group.conf fails pre-install.
+        for critical in ("usr/lib/systemd/system/isg-compute@.service", "usr/share/isg/compute-video-group.conf"):
+            with self.assertRaises(ValueError) as ctx:
+                run_deb_guest("0.5.0", "0.4.0", tamper_member=critical)
+            self.assertIn(critical, str(ctx.exception))
+
+        # Tampered candidate manifest fails inside run_guest too.
+        with self.assertRaises(ValueError) as ctx:
+            run_deb_guest("0.5.0", "0.4.0", with_cand_manifest=True, tamper_manifest=True)
+        self.assertIn("differs from manifest", str(ctx.exception))
+
+        # v0.4.0 DEB checks socket, compute@.service, udev rules, and does NOT require compute-video-group.conf.
+        seen_040 = run_deb_guest("0.4.0", "0.3.0")
+        self.assertIn("usr/lib/systemd/system/isg-compute@.service", seen_040)
+        self.assertIn("usr/lib/systemd/system/isg-compute.socket", seen_040)
+        self.assertIn("usr/lib/udev/rules.d/70-isg.rules", seen_040)
+        self.assertNotIn("usr/share/isg/compute-video-group.conf", seen_040)
 
 
 if __name__ == "__main__":

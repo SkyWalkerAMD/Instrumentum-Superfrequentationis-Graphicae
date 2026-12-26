@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const TTL: u64 = 200_000_000;
 pub const PSU_ID: &str = "SIM-PSU-A";
 
+fn default_time_basis() -> TimeBasis {
+    TimeBasis::SourceSample
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub channel: String,
@@ -19,9 +23,31 @@ pub struct Source {
     pub at: Option<u64>,
     pub status: SampleStatus,
     pub value: Option<f64>,
+    #[serde(default = "default_time_basis")]
+    pub time_basis: TimeBasis,
 }
 impl Source {
     fn new(channel: &str, metric: &str, unit: &str, symbol: &str, value: Option<f64>) -> Self {
+        Self::with_basis(
+            channel,
+            metric,
+            unit,
+            symbol,
+            value,
+            TimeBasis::SourceSample,
+        )
+    }
+    fn direct(channel: &str, metric: &str, unit: &str, symbol: &str, value: Option<f64>) -> Self {
+        Self::with_basis(channel, metric, unit, symbol, value, TimeBasis::DirectRead)
+    }
+    fn with_basis(
+        channel: &str,
+        metric: &str,
+        unit: &str,
+        symbol: &str,
+        value: Option<f64>,
+        time_basis: TimeBasis,
+    ) -> Self {
         Self {
             channel: channel.into(),
             metric: metric.into(),
@@ -33,6 +59,7 @@ impl Source {
             at: None,
             status: SampleStatus::Pending,
             value: None,
+            time_basis,
         }
     }
     pub fn capture(&mut self, value: Option<f64>, at: u64) {
@@ -71,11 +98,11 @@ impl Source {
                 unit: self.unit.clone(),
             },
             bus_epoch,
-            provider_epoch: format!("{device}/{epoch}"),
+            provider_epoch: epoch.to_string(),
             sample_seq: if supported { self.seq } else { None },
             value: if supported { self.value } else { None },
             collected_at_mono_ns: if supported { self.at } else { None },
-            time_basis: TimeBasis::SourceSample,
+            time_basis: self.time_basis,
             status: if supported {
                 self.status
             } else {
@@ -101,137 +128,346 @@ impl Source {
     }
 }
 
+const CLOCK_REASON_METRICS: [&str; 9] = [
+    "clock_reason_gpu_idle",
+    "clock_reason_applications_clocks_setting",
+    "clock_reason_software_power_cap",
+    "clock_reason_sync_boost",
+    "clock_reason_hardware_slowdown",
+    "clock_reason_software_thermal_slowdown",
+    "clock_reason_hardware_thermal_slowdown",
+    "clock_reason_hardware_power_brake",
+    "clock_reason_display_clock_setting",
+];
+
+fn has_current_clock_reasons(names: &BTreeSet<String>) -> bool {
+    names.contains("nvmlDeviceGetCurrentClocksEventReasons")
+        || names.contains("nvmlDeviceGetCurrentClocksThrottleReasons")
+}
+
+fn has_supported_clock_reasons(names: &BTreeSet<String>) -> bool {
+    names.contains("nvmlDeviceGetSupportedClocksEventReasons")
+        || names.contains("nvmlDeviceGetSupportedClocksThrottleReasons")
+}
+
+fn is_extended_only(s: &Source) -> bool {
+    s.channel == "pcie"
+        || s.channel == "ecc"
+        || s.metric.starts_with("clock_reason_")
+        || matches!(
+            (s.channel.as_str(), s.metric.as_str()),
+            (
+                "gpu",
+                "power_limit_min" | "power_limit_max" | "power_limit_default"
+            )
+        )
+}
+
+fn source_supported(s: &Source, d: &Gpu, names: &BTreeSet<String>) -> bool {
+    let symbol_ok = if s.metric.starts_with("clock_reason_") {
+        has_current_clock_reasons(names) && has_supported_clock_reasons(names)
+    } else if s.symbol == "nvmlDeviceGetCurrentClocksEventReasons" {
+        has_current_clock_reasons(names)
+    } else if s.symbol == "nvmlDeviceGetMemoryInfo" {
+        names.contains("nvmlDeviceGetMemoryInfo_v2") || names.contains("nvmlDeviceGetMemoryInfo")
+    } else {
+        s.symbol.is_empty() || names.contains(&s.symbol)
+    };
+    symbol_ok && (s.metric != "expected_rpm" || d.expected_rpm)
+}
+
 pub fn gpu_sources(d: &Gpu) -> Vec<Source> {
     let b = d.b();
     let mut v = vec![];
-    let mut push =
-        |c: &str, m: &str, u: &str, s: &str, x: f64| v.push(Source::new(c, m, u, s, Some(x)));
-    push(
+    let direct = |c: &str, m: &str, u: &str, s: &str, x: f64| Source::direct(c, m, u, s, Some(x));
+    let field = |c: &str, m: &str, u: &str, s: &str, x: f64| Source::new(c, m, u, s, Some(x));
+    v.push(direct(
         "gpu",
         "gpu_temperature",
         "C",
         "nvmlDeviceGetTemperature",
         if b { 48.0 } else { 45.0 },
-    );
-    push("gpu", "voltage", "mV", "", 750.0);
+    ));
+    // Preserve the published stream name while explicitly reporting no verified maximum-die source.
+    let mut max_temp = Source::direct("gpu", "gpu_max_temperature", "C", "", None);
+    max_temp.status = SampleStatus::Unavailable;
+    v.push(max_temp);
+    v.push(field("gpu", "voltage", "mV", "", 750.0));
     if !b {
-        push(
+        v.push(field(
             "memory",
             "memory_temperature",
             "C",
             "nvmlDeviceGetFieldValues",
             54.0,
-        )
+        ));
     }
-    push(
+    v.push(direct(
         "gpu",
         "slowdown_temperature",
         "C",
         "nvmlDeviceGetTemperatureThreshold",
         95.0,
-    );
-    push(
+    ));
+    v.push(direct(
         "gpu",
         "shutdown_temperature",
         "C",
         "nvmlDeviceGetTemperatureThreshold",
         105.0,
-    );
-    push(
+    ));
+    v.push(direct(
         "gpu",
         "thermal_limit_active",
         "bool",
-        "nvmlDeviceGetFieldValues",
+        "nvmlDeviceGetCurrentClocksEventReasons",
         0.0,
-    );
-    push(
+    ));
+    for metric in CLOCK_REASON_METRICS {
+        v.push(direct(
+            "gpu",
+            metric,
+            "bool",
+            "nvmlDeviceGetCurrentClocksEventReasons",
+            0.0,
+        ));
+    }
+    let ecc_streams = [
+        ("enabled_current", "bool", "nvmlDeviceGetEccMode", 1.0),
+        ("enabled_pending", "bool", "nvmlDeviceGetEccMode", 0.0),
+        (
+            "corrected_volatile",
+            "count",
+            "nvmlDeviceGetTotalEccErrors",
+            0.0,
+        ),
+        (
+            "uncorrected_volatile",
+            "count",
+            "nvmlDeviceGetTotalEccErrors",
+            0.0,
+        ),
+        (
+            "corrected_aggregate",
+            "count",
+            "nvmlDeviceGetTotalEccErrors",
+            0.0,
+        ),
+        (
+            "uncorrected_aggregate",
+            "count",
+            "nvmlDeviceGetTotalEccErrors",
+            0.0,
+        ),
+    ];
+    for (metric, unit, symbol, initial) in ecc_streams {
+        if b {
+            let mut s = Source::direct("ecc", metric, unit, symbol, None);
+            s.status = SampleStatus::Unsupported;
+            v.push(s);
+        } else {
+            v.push(direct("ecc", metric, unit, symbol, initial));
+        }
+    }
+    v.push(direct(
         "gpu",
         "power_limit",
         "mW",
         "nvmlDeviceGetPowerManagementLimit",
         f64::from(d.power_mw()),
-    );
-    push(
+    ));
+    v.push(direct(
         "gpu",
         "enforced_power_limit",
         "mW",
         "nvmlDeviceGetEnforcedPowerLimit",
         f64::from(d.power_mw()),
-    );
-    push(
+    ));
+    v.push(direct(
         "gpu",
         "power_usage",
         "mW",
         "nvmlDeviceGetPowerUsage",
         if b { 150000.0 } else { 120000.0 },
-    );
-    push(
+    ));
+    v.push(field(
+        "gpu",
+        "power_average_1s",
+        "mW",
+        "nvmlDeviceGetFieldValues",
+        if b { 150000.0 } else { 120000.0 },
+    ));
+    v.push(field(
+        "gpu",
+        "power_instant",
+        "mW",
+        "nvmlDeviceGetFieldValues",
+        if b { 151500.0 } else { 121500.0 },
+    ));
+    v.push(direct(
+        "gpu",
+        "power_limit_min",
+        "mW",
+        "nvmlDeviceGetPowerManagementLimitConstraints",
+        f64::from(d.power.min_mw),
+    ));
+    v.push(direct(
+        "gpu",
+        "power_limit_max",
+        "mW",
+        "nvmlDeviceGetPowerManagementLimitConstraints",
+        f64::from(d.power.max_mw),
+    ));
+    v.push(direct(
+        "gpu",
+        "power_limit_default",
+        "mW",
+        "nvmlDeviceGetPowerManagementDefaultLimit",
+        f64::from(d.power.default_mw),
+    ));
+    v.push(direct(
         "graphics",
         "clock",
         "MHz",
         "nvmlDeviceGetClockInfo",
         if b { 1950.0 } else { 1800.0 },
-    );
-    push(
+    ));
+    v.push(direct(
         "memory",
         "clock",
         "MHz",
         "nvmlDeviceGetClockInfo",
         if b { 9000.0 } else { 8000.0 },
-    );
-    push(
+    ));
+    v.push(direct(
         "gpu",
         "pstate",
         "index",
         "nvmlDeviceGetPerformanceState",
         0.0,
-    );
-    push(
+    ));
+    v.push(direct(
         "memory",
         "total",
         "bytes",
         "nvmlDeviceGetMemoryInfo",
         if b { 24.0 } else { 12.0 } * 1073741824.0,
-    );
-    push(
+    ));
+    v.push(direct(
         "memory",
         "used",
         "bytes",
         "nvmlDeviceGetMemoryInfo",
         if b { 4.0 } else { 3.0 } * 1073741824.0,
-    );
-    push(
+    ));
+    v.push(direct(
+        "memory",
+        "reserved",
+        "bytes",
+        "nvmlDeviceGetMemoryInfo_v2",
+        if b { 1073741824.0 } else { 536870912.0 },
+    ));
+    v.push(direct(
         "gpu",
         "utilization",
         "%",
         "nvmlDeviceGetUtilizationRates",
         if b { 30.0 } else { 20.0 },
-    );
-    push(
+    ));
+    v.push(direct(
         "memory",
         "utilization",
         "%",
         "nvmlDeviceGetUtilizationRates",
         if b { 12.0 } else { 10.0 },
-    );
+    ));
+    v.push(direct(
+        "encoder",
+        "utilization",
+        "%",
+        "nvmlDeviceGetEncoderUtilization",
+        if b { 6.0 } else { 4.0 },
+    ));
+    v.push(direct(
+        "encoder",
+        "sampling_period",
+        "us",
+        "nvmlDeviceGetEncoderUtilization",
+        16667.0,
+    ));
+    v.push(direct(
+        "decoder",
+        "utilization",
+        "%",
+        "nvmlDeviceGetDecoderUtilization",
+        if b { 2.0 } else { 0.0 },
+    ));
+    v.push(direct(
+        "decoder",
+        "sampling_period",
+        "us",
+        "nvmlDeviceGetDecoderUtilization",
+        16667.0,
+    ));
+    v.push(direct(
+        "pcie",
+        "current_link_generation",
+        "gen",
+        "nvmlDeviceGetCurrPcieLinkGeneration",
+        if b { 5.0 } else { 4.0 },
+    ));
+    v.push(direct(
+        "pcie",
+        "max_link_generation",
+        "gen",
+        "nvmlDeviceGetMaxPcieLinkGeneration",
+        if b { 5.0 } else { 4.0 },
+    ));
+    v.push(direct(
+        "pcie",
+        "current_link_width",
+        "lanes",
+        "nvmlDeviceGetCurrPcieLinkWidth",
+        16.0,
+    ));
+    v.push(direct(
+        "pcie",
+        "max_link_width",
+        "lanes",
+        "nvmlDeviceGetMaxPcieLinkWidth",
+        16.0,
+    ));
     for i in 0..if b { 1 } else { 2 } {
         let c = format!("fan{i}");
         let pct = f64::from(d.fan_target(i).unwrap());
-        push(&c, "target", "%", "nvmlDeviceGetTargetFanSpeed", pct);
-        push(
+        v.push(direct(
+            &c,
+            "target",
+            "%",
+            "nvmlDeviceGetTargetFanSpeed",
+            pct,
+        ));
+        v.push(direct(
             &c,
             "manual",
             "bool",
             "nvmlDeviceGetFanControlPolicy_v2",
             0.0,
-        );
-        push(
+        ));
+        v.push(direct(
+            &c,
+            "driver_speed",
+            "%",
+            "nvmlDeviceGetFanSpeed_v2",
+            pct,
+        ));
+        v.push(direct(
             &c,
             "expected_rpm",
             "RPM",
             "nvmlDeviceGetFanSpeedRPM",
             pct * 40.0,
-        );
+        ));
     }
     if b {
         let mut s = Source::new(
@@ -252,18 +488,17 @@ pub fn gpu_readings(
     names: &BTreeSet<String>,
     bus: u64,
     now: u64,
-    include_pcie: bool,
+    extended: bool,
 ) -> Vec<Reading> {
     sources
         .iter_mut()
-        .filter(|s| include_pcie || s.channel != "pcie")
+        .filter(|s| extended || !is_extended_only(s))
         .map(|s| {
-            let supported = (s.symbol.is_empty() || names.contains(&s.symbol))
-                && (s.metric != "expected_rpm" || d.expected_rpm);
+            let supported = source_supported(s, d, names);
             if supported {
                 s.first_read(now)
             }
-            let provider = if s.channel == "pcie" {
+            let provider = if s.channel == "pcie" && s.symbol.is_empty() {
                 "sim.pcie"
             } else if s.metric == "voltage" {
                 "sim.scanner"
@@ -289,7 +524,7 @@ pub fn ensure_pcie_sources(sources: &mut Vec<Source>) {
             .iter()
             .any(|s| s.channel == "pcie" && s.metric == metric)
         {
-            sources.push(Source::new("pcie", metric, "B/s", "", None));
+            sources.push(Source::direct("pcie", metric, "B/s", "", None));
         }
     }
 }
@@ -403,15 +638,26 @@ pub fn capture_gpu(sources: &mut Vec<Source>, key: &str, value: f64, now: u64) -
         ensure_pcie_sources(sources);
     }
     if let Some(s) = sources.iter_mut().find(|s| s.matches(key)) {
+        if s.channel == "gpu" && s.metric == "gpu_max_temperature" {
+            return Err(IsgError::new(
+                ErrorKind::Unavailable,
+                "no verified maximum-die temperature source",
+            ));
+        }
         if s.channel == "pcie" && value < 0.0 {
-            return Err(IsgError::invalid("PCIe byte rate cannot be negative"));
+            let msg = if matches!(s.metric.as_str(), "transmit" | "receive") {
+                "PCIe byte rate cannot be negative"
+            } else {
+                "PCIe metric cannot be negative"
+            };
+            return Err(IsgError::invalid(msg));
         }
         s.scripted = true;
         s.capture(Some(value), now);
         return Ok(());
     }
-    let (c, m, u) = if key == "xid" {
-        ("gpu", "xid", "code")
+    let (c, m, u, basis) = if key == "xid" {
+        ("gpu", "xid", "code", TimeBasis::DirectRead)
     } else if let Some(c) = key.strip_suffix(".mechanical_rpm") {
         if !sources
             .iter()
@@ -420,11 +666,11 @@ pub fn capture_gpu(sources: &mut Vec<Source>, key: &str, value: f64, now: u64) -
         {
             return Err(IsgError::invalid("invalid tachometer channel or RPM"));
         }
-        (c, "mechanical_rpm", "RPM")
+        (c, "mechanical_rpm", "RPM", TimeBasis::SourceSample)
     } else {
         return Err(IsgError::invalid(format!("unknown GPU stream {key}")));
     };
-    let mut s = Source::new(c, m, u, "", None);
+    let mut s = Source::with_basis(c, m, u, "", None, basis);
     s.scripted = true;
     s.capture(Some(value), now);
     sources.push(s);
@@ -433,8 +679,28 @@ pub fn capture_gpu(sources: &mut Vec<Source>, key: &str, value: f64, now: u64) -
 pub fn reset_gpu(sources: &mut Vec<Source>) {
     sources.retain(|s| s.metric != "xid");
     for s in sources {
-        if s.status != SampleStatus::Unsupported {
+        if s.status != SampleStatus::Unsupported
+            && !(s.channel == "gpu" && s.metric == "gpu_max_temperature" && !s.scripted)
+        {
             s.reset()
+        }
+    }
+}
+pub fn refresh_power_bounds(sources: &mut [Source], d: &Gpu, now: u64) {
+    for (metric, value) in [
+        ("power_limit_min", f64::from(d.power.min_mw)),
+        ("power_limit_max", f64::from(d.power.max_mw)),
+        ("power_limit_default", f64::from(d.power.default_mw)),
+    ] {
+        let Some(source) = sources
+            .iter_mut()
+            .find(|s| s.channel == "gpu" && s.metric == metric)
+        else {
+            continue;
+        };
+        source.raw = Some(value);
+        if source.status == SampleStatus::Ok {
+            source.capture(Some(value), now);
         }
     }
 }
@@ -465,6 +731,10 @@ pub fn refresh_settings(
                 f64::from(target),
                 now,
             )?;
+            let driver_speed = format!("fan{index}.driver_speed");
+            if sources.iter().any(|s| s.matches(&driver_speed)) {
+                capture_gpu(sources, &driver_speed, f64::from(target), now)?;
+            }
             let manual = matches!(
                 d.stored(field)?,
                 Setting::Fan {

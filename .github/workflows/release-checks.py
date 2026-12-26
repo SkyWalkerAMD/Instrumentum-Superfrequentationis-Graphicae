@@ -23,21 +23,56 @@ def api(path, paginate=False, *, method="GET", body=None):
     return json.loads(subprocess.check_output(args, input=data))
 
 
+def paginated_items(pages, item_key, run_url):
+    if not isinstance(pages, list) or not pages:
+        raise SystemExit("GitHub did not return the expected check suite for " + run_url)
+    totals = []
+    items = []
+    for page in pages:
+        if not isinstance(page, dict):
+            raise SystemExit("GitHub did not return the expected check suite for " + run_url)
+        total = page.get("total_count")
+        page_items = page.get(item_key)
+        if type(total) is not int or total < 0 or not isinstance(page_items, list):
+            raise SystemExit("GitHub did not return the expected check suite for " + run_url)
+        totals.append(total)
+        items.extend(page_items)
+    if len(set(totals)) != 1 or len(items) != totals[0]:
+        raise SystemExit("GitHub did not return the expected check suite for " + run_url)
+    return items
+
+
 def check_suite(run, active_check=None):
+    run_url = run["html_url"]
     pages = api(f"check-suites/{run['check_suite_id']}/check-runs?filter=all&per_page=100", paginate=True)
-    checks = [check for page in pages for check in page["check_runs"]]
+    checks = paginated_items(pages, "check_runs", run_url)
     ids = {check["id"] for check in checks}
     job_pages = api(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100", paginate=True)
-    job_checks = {int(job["check_run_url"].rsplit("/", 1)[1]) for page in job_pages for job in page["jobs"]}
-    if (not job_checks or not job_checks <= ids or len(ids) != pages[0]["total_count"]
-            or (active_check is not None and (active_check not in ids or len(ids) < 2))):
-        raise SystemExit("GitHub did not return the expected check suite for " + run["html_url"])
+    jobs = paginated_items(job_pages, "jobs", run_url)
+    job_checks = {int(job["check_run_url"].rsplit("/", 1)[1]) for job in jobs}
+    all_job_pages = api(f"actions/runs/{run['id']}/jobs?filter=all&per_page=100", paginate=True)
+    all_jobs = paginated_items(all_job_pages, "jobs", run_url)
+    all_run_job_checks = {int(job["check_run_url"].rsplit("/", 1)[1]) for job in all_jobs}
+    if (not job_checks or len(job_checks) != len(jobs) or len(all_run_job_checks) != len(all_jobs)
+            or not job_checks <= all_run_job_checks
+            or not all_run_job_checks <= ids
+            or len(ids) != len(checks)
+            or (active_check is not None and (active_check not in job_checks or len(job_checks) < 2))):
+        raise SystemExit("GitHub did not return the expected check suite for " + run_url)
+    # Only skip check-runs strictly belonging to superseded prior attempts of
+    # THIS exact workflow run. Every latest job, any sibling Actions workflow
+    # in the same check suite, and any non-Actions check-run remain enforced.
+    superseded_run_checks = all_run_job_checks - job_checks
     for check in checks:
+        if check["id"] in superseded_run_checks:
+            state = (check["status"], check["conclusion"])
+            print(f"Skipping superseded prior-attempt check {check['name']} (id={check['id']}): {state}")
+            continue
         state = (check["status"], check["conclusion"])
         expected = ("in_progress", None) if check["id"] == active_check else ("completed", "success")
         annotations = check["output"]["annotations_count"]
         print(f"{check['name']}: {state}, annotations={annotations}")
-        if state != expected or annotations != 0:
+        if state != expected or type(annotations) is not int or annotations != 0:
             raise SystemExit("Check did not pass the release gate: " + check["html_url"])
 
 

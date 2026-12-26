@@ -108,6 +108,11 @@ fn public_structure_layout() {
         ),
         (12, 12, 12)
     );
+    assert_eq!((size_of::<Memory>(), offset_of!(Memory, used)), (24, 16));
+    assert_eq!(
+        (size_of::<Bar1Memory>(), offset_of!(Bar1Memory, used)),
+        (24, 16)
+    );
     assert_eq!(
         (size_of::<MemoryV2>(), offset_of!(MemoryV2, total)),
         (40, 8)
@@ -181,6 +186,13 @@ struct Memory {
     total: u64,
     free: u64,
     used: u64,
+}
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Bar1Memory {
+    pub total: u64,
+    pub free: u64,
+    pub used: u64,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -306,13 +318,22 @@ impl Api<'_> {
     }
     pub fn locate(&self, uuid: &str, bdf: &PciBdf) -> IsgResult<Device> {
         if self.has("nvmlDeviceGetHandleByUUID") {
-            return self.by_uuid(uuid);
+            match self.by_uuid(uuid) {
+                Ok(d) => return Ok(d),
+                Err(e) if e.kind == ErrorKind::Unsupported => {}
+                Err(e) => return Err(e),
+            }
         }
         if self.has("nvmlDeviceGetHandleByPciBusId_v2") {
             let id = CString::new(bdf.as_str()).map_err(|_| bad("invalid PCI binding"))?;
             let mut d = std::ptr::null_mut();
-            call!(self, "nvmlDeviceGetHandleByPciBusId_v2", *const c_char => id.as_ptr(), *mut Device => &mut d)?;
-            return handle(d);
+            match call!(self, "nvmlDeviceGetHandleByPciBusId_v2", *const c_char => id.as_ptr(), *mut Device => &mut d)
+                .and_then(|()| handle(d))
+            {
+                Ok(d) => return Ok(d),
+                Err(e) if e.kind == ErrorKind::Unsupported => {}
+                Err(e) => return Err(e),
+            }
         }
         let count = self.count()?;
         if count > 256 {
@@ -531,6 +552,23 @@ impl Api<'_> {
         }
         Ok(count as f64)
     }
+    pub fn total_energy_mj(&self, d: Device) -> IsgResult<f64> {
+        let energy = self.wide(d, "nvmlDeviceGetTotalEnergyConsumption")?;
+        if energy > (1_u64 << 53) {
+            return Err(bad(
+                "energy consumption exceeds the exact integer range of a telemetry reading",
+            ));
+        }
+        Ok(energy as f64)
+    }
+    pub fn bar1_memory(&self, d: Device) -> IsgResult<Bar1Memory> {
+        let mut v = Bar1Memory::default();
+        call!(self, "nvmlDeviceGetBAR1MemoryInfo", Device => d, *mut Bar1Memory => &mut v)?;
+        if v.used > v.total || v.free > v.total {
+            return Err(bad("invalid NVML BAR1 memory readback"));
+        }
+        Ok(v)
+    }
     pub fn memory(&self, d: Device) -> IsgResult<(u64, u64, Option<u64>)> {
         if self.has("nvmlDeviceGetMemoryInfo_v2") {
             let mut v = MemoryV2 {
@@ -560,5 +598,96 @@ impl Api<'_> {
         let mut values: Vec<_> = ids.iter().map(|id| FieldValue::new(*id)).collect();
         call!(self, "nvmlDeviceGetFieldValues", Device => d, i32 => values.len() as i32, *mut FieldValue => values.as_mut_ptr())?;
         Ok(values)
+    }
+}
+
+#[cfg(test)]
+mod field_value_tests {
+    use super::*;
+
+    fn mk(id: u32, scope: u32, kind: u32, status: NvmlReturn, data: FieldData) -> FieldValue {
+        FieldValue {
+            id,
+            scope,
+            timestamp_us: 1_000,
+            latency_us: 0,
+            kind,
+            status,
+            data,
+        }
+    }
+
+    #[test]
+    fn field_value_decodes_all_public_union_types_and_rejects_invalid_variants() {
+        assert_eq!(
+            mk(186, 0, 0, 0, FieldData { fp: 12.5 }).value(186).unwrap(),
+            12.5
+        );
+        assert_eq!(
+            mk(186, 0, 1, 0, FieldData { ui: 42 }).value(186).unwrap(),
+            42.0
+        );
+        assert_eq!(
+            mk(186, 0, 2, 0, FieldData { ul: 99 as c_ulong })
+                .value(186)
+                .unwrap(),
+            99.0
+        );
+        assert_eq!(
+            mk(186, 0, 3, 0, FieldData { ull: 123_456 })
+                .value(186)
+                .unwrap(),
+            123_456.0
+        );
+        assert_eq!(
+            mk(186, 0, 4, 0, FieldData { ll: -77 }).value(186).unwrap(),
+            -77.0
+        );
+        assert_eq!(
+            mk(186, 0, 5, 0, FieldData { si: -19 }).value(186).unwrap(),
+            -19.0
+        );
+        assert_eq!(
+            mk(186, 0, 6, 0, FieldData { us: 512 }).value(186).unwrap(),
+            512.0
+        );
+
+        for bad_fp in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                mk(186, 0, 0, 0, FieldData { fp: bad_fp })
+                    .value(186)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Readback
+            );
+        }
+        assert_eq!(
+            mk(186, 0, 7, 0, FieldData { ui: 0 })
+                .value(186)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Readback
+        );
+        assert_eq!(
+            mk(185, 0, 1, 0, FieldData { ui: 0 })
+                .value(186)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Readback
+        );
+        assert_eq!(
+            mk(186, 1, 1, 0, FieldData { ui: 0 })
+                .value(186)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Readback
+        );
+        assert_eq!(
+            mk(186, 0, 1, 3, FieldData { ui: 0 })
+                .value(186)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        );
     }
 }

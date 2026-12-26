@@ -379,6 +379,31 @@ impl Vulkan {
     }
 
     #[cfg(test)]
+    pub(crate) fn from_device(
+        device: Device,
+        plan: &StressPlan,
+        target: Target<'_>,
+    ) -> Result<Self, TerminationReason> {
+        plan.validate()
+            .map_err(|_| TerminationReason::ProtocolError)?;
+        if plan.require_sim
+            || matches!(target, Target::Physical(binding) if binding != &plan.binding)
+        {
+            return Err(TerminationReason::Unsupported);
+        }
+        Ok(Self {
+            state: Some(Resources::new(device, plan, max_batch_words(target))?),
+            plan: plan.clone(),
+            fault_index: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn batch_capacity(&self) -> u32 {
+        self.state.as_ref().unwrap().capacity
+    }
+
+    #[cfg(test)]
     pub(crate) fn inject_readback_bit_error(&mut self, index: u64) {
         self.fault_index = Some(index);
     }
@@ -387,12 +412,30 @@ impl Vulkan {
         &self.state.as_ref().unwrap().device.name
     }
 
+    pub(crate) fn supports_timestamps(&self) -> bool {
+        let device = &self.state.as_ref().unwrap().device;
+        (1..=64).contains(&device.timestamp_bits)
+            && device.timestamp_period.is_finite()
+            && device.timestamp_period > 0.0
+    }
+
     pub(crate) fn execute(
+        self,
+        plan: &StressPlan,
+        deadline: Instant,
+        control: impl FnMut() -> Option<TerminationReason>,
+        progress: impl FnMut(u64, u64) -> bool,
+    ) -> Outcome {
+        self.execute_with_clock(plan, deadline, control, progress, Instant::now)
+    }
+
+    fn execute_with_clock(
         mut self,
         plan: &StressPlan,
         deadline: Instant,
         mut control: impl FnMut() -> Option<TerminationReason>,
         mut progress: impl FnMut(u64, u64) -> bool,
+        mut now: impl FnMut() -> Instant,
     ) -> Outcome {
         if plan != &self.plan {
             return Outcome::empty(TerminationReason::ProtocolError);
@@ -403,14 +446,14 @@ impl Vulkan {
         let mut measured_host_ns = Some(0u64);
         let run = (|| {
             while result.completed_work < plan.expected_min_work {
-                check_control(deadline, &mut control)?;
+                check_control(deadline, &mut control, &mut now)?;
                 let first = result.completed_work as u32;
                 let count = (plan.expected_min_work - result.completed_work)
                     .min(u64::from(state.capacity)) as u32;
                 fill_input(plan.seed, first, state.buffers.upload_words(count));
                 state.buffers.flush()?;
                 state.record(count, plan.workload)?;
-                check_control(deadline, &mut control)?;
+                check_control(deadline, &mut control, &mut now)?;
                 let commands = [state.command];
                 let submits = [vk::SubmitInfo::default().command_buffers(&commands)];
                 let device = &state.device.handle;
@@ -482,7 +525,7 @@ impl Vulkan {
                     }
                 }
             }
-            check_control(deadline, &mut control)
+            check_control(deadline, &mut control, &mut now)
         })();
         result.reason = run.err().unwrap_or(TerminationReason::Completed);
         result.abandon_driver = state.pending;
@@ -523,8 +566,9 @@ impl Drop for Vulkan {
 fn check_control(
     deadline: Instant,
     control: &mut impl FnMut() -> Option<TerminationReason>,
+    now: &mut impl FnMut() -> Instant,
 ) -> Result<(), TerminationReason> {
-    if Instant::now() >= deadline {
+    if now() >= deadline {
         Err(TerminationReason::TimedOut)
     } else {
         control().map_or(Ok(()), Err)
@@ -613,5 +657,429 @@ mod tests {
     #[test]
     fn software_target_preserves_65536_batch_cap() {
         assert_eq!(max_batch_words(Target::Software), 65_536);
+    }
+
+    fn software_plan(workload: StressWorkload, words: u64) -> StressPlan {
+        use isg_protocol::v04::{GpuBinding, GpuVendor};
+        StressPlan {
+            binding: GpuBinding {
+                bdf: "ffff:ff:1f.7".parse().expect("valid placeholder BDF"),
+                uuid: None,
+                generation: 1,
+                vendor: GpuVendor::Amd,
+            },
+            workload,
+            expected_min_work: words,
+            timeout_ms: 120_000,
+            seed: 0x6a09_e667,
+            require_sim: false,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a software Vulkan ICD"]
+    fn software_lavapipe_mid_run_cancel() {
+        use std::cell::Cell;
+
+        for workload in [StressWorkload::Vram, StressWorkload::Interconnect] {
+            let plan = software_plan(workload, 65_539);
+            let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
+            let device = Vulkan::open(&plan, Target::Software).expect("open software Vulkan");
+            let cancel = Cell::new(false);
+            let mut progress = Vec::new();
+            let outcome = device.execute(
+                &plan,
+                deadline,
+                || cancel.get().then_some(TerminationReason::Cancelled),
+                |completed, errors| {
+                    progress.push((completed, errors));
+                    if completed >= 65_536 {
+                        cancel.set(true);
+                    }
+                    true
+                },
+            );
+            assert_eq!(outcome.reason, TerminationReason::Cancelled);
+            assert_eq!(outcome.completed_work, 65_536);
+            assert_eq!(outcome.data_errors, 0);
+            assert_eq!(outcome.submitted_batches, 1);
+            assert_eq!(outcome.retired_batches, 1);
+            assert_eq!(outcome.measurement, None);
+            assert!(!outcome.abandon_driver);
+            assert_eq!(progress, [(65_536, 0)]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a software Vulkan ICD"]
+    fn software_lavapipe_timeout_pre_start_and_mid_run() {
+        use std::cell::Cell;
+
+        let plan = software_plan(StressWorkload::Vram, 65_539);
+
+        // Pre-start expired deadline aborts before submitting any batch.
+        let device = Vulkan::open(&plan, Target::Software).expect("open software Vulkan");
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        let mut pre_progress = Vec::new();
+        let pre = device.execute(
+            &plan,
+            expired,
+            || None,
+            |completed, errors| {
+                pre_progress.push((completed, errors));
+                true
+            },
+        );
+        assert_eq!(pre.reason, TerminationReason::TimedOut);
+        assert_eq!(pre.completed_work, 0);
+        assert_eq!(pre.data_errors, 0);
+        assert_eq!(pre.submitted_batches, 0);
+        assert_eq!(pre.retired_batches, 0);
+        assert_eq!(pre.measurement, None);
+        assert!(!pre.abandon_driver);
+        assert!(pre_progress.is_empty());
+
+        // Mid-run timeout signaled through control (matching transport::run_job) preserves batch 1.
+        let device = Vulkan::open(&plan, Target::Software).expect("open software Vulkan");
+        let timed_out = Cell::new(false);
+        let mut ctrl_progress = Vec::new();
+        let mid_ctrl = device.execute(
+            &plan,
+            Instant::now() + Duration::from_millis(plan.timeout_ms),
+            || timed_out.get().then_some(TerminationReason::TimedOut),
+            |completed, errors| {
+                ctrl_progress.push((completed, errors));
+                if completed >= 65_536 {
+                    timed_out.set(true);
+                }
+                true
+            },
+        );
+        assert_eq!(mid_ctrl.reason, TerminationReason::TimedOut);
+        assert_eq!(mid_ctrl.completed_work, 65_536);
+        assert_eq!(mid_ctrl.data_errors, 0);
+        assert_eq!(mid_ctrl.submitted_batches, 1);
+        assert_eq!(mid_ctrl.retired_batches, 1);
+        assert_eq!(mid_ctrl.measurement, None);
+        assert!(!mid_ctrl.abandon_driver);
+        assert_eq!(ctrl_progress, [(65_536, 0)]);
+
+        // Mid-run deadline expiration via clock boundary between batch 1 and batch 2.
+        let device = Vulkan::open(&plan, Target::Software).expect("open software Vulkan");
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(plan.timeout_ms);
+        let expired_after_batch1 = Cell::new(false);
+        let mut clock_progress = Vec::new();
+        let mid_clock = device.execute_with_clock(
+            &plan,
+            deadline,
+            || None,
+            |completed, errors| {
+                clock_progress.push((completed, errors));
+                if completed >= 65_536 {
+                    expired_after_batch1.set(true);
+                }
+                true
+            },
+            || {
+                if expired_after_batch1.get() {
+                    deadline + Duration::from_millis(1)
+                } else {
+                    start
+                }
+            },
+        );
+        assert_eq!(mid_clock.reason, TerminationReason::TimedOut);
+        assert_eq!(mid_clock.completed_work, 65_536);
+        assert_eq!(mid_clock.data_errors, 0);
+        assert_eq!(mid_clock.submitted_batches, 1);
+        assert_eq!(mid_clock.retired_batches, 1);
+        assert_eq!(mid_clock.measurement, None);
+        assert!(!mid_clock.abandon_driver);
+        assert_eq!(clock_progress, [(65_536, 0)]);
+    }
+
+    #[test]
+    #[ignore = "requires a software Vulkan ICD"]
+    fn software_lavapipe_interconnect_bit_error_batch1_and_tail() {
+        let plan = software_plan(StressWorkload::Interconnect, 65_539);
+        let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
+
+        // Batch 1 wraparound edge (index 65_535) must abort early without submitting batch 2.
+        let mut batch1_device =
+            Vulkan::open(&plan, Target::Software).expect("open software Vulkan");
+        batch1_device.inject_readback_bit_error(65_535);
+        let mut batch1_progress = Vec::new();
+        let batch1 = batch1_device.execute(
+            &plan,
+            deadline,
+            || None,
+            |completed, errors| {
+                batch1_progress.push((completed, errors));
+                true
+            },
+        );
+        assert_eq!(batch1.reason, TerminationReason::DataMismatch);
+        assert_eq!(batch1.completed_work, 65_536);
+        assert_eq!(batch1.data_errors, 1);
+        assert_eq!(batch1.submitted_batches, 1);
+        assert_eq!(batch1.retired_batches, 1);
+        assert_eq!(batch1.measurement, None);
+        assert!(!batch1.abandon_driver);
+        assert_eq!(batch1_progress, [(65_536, 1)]);
+
+        // Batch 2 3-word wraparound tail (index 65_537) detects 1-bit corruption after clean batch 1.
+        let mut tail_device = Vulkan::open(&plan, Target::Software).expect("open software Vulkan");
+        tail_device.inject_readback_bit_error(65_537);
+        let mut tail_progress = Vec::new();
+        let tail = tail_device.execute(
+            &plan,
+            deadline,
+            || None,
+            |completed, errors| {
+                tail_progress.push((completed, errors));
+                true
+            },
+        );
+        assert_eq!(tail.reason, TerminationReason::DataMismatch);
+        assert_eq!(tail.completed_work, 65_539);
+        assert_eq!(tail.data_errors, 1);
+        assert_eq!(tail.submitted_batches, 2);
+        assert_eq!(tail.retired_batches, 2);
+        assert_eq!(tail.measurement, None);
+        assert!(!tail.abandon_driver);
+        assert_eq!(tail_progress, [(65_536, 0), (65_539, 1)]);
+    }
+
+    #[test]
+    #[ignore = "requires a software Vulkan ICD"]
+    fn software_lavapipe_progress_disconnect_worker_exit() {
+        let plan = software_plan(StressWorkload::Vram, 65_539);
+        let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
+
+        // Broken progress callback aborts after batch 1 with WorkerExit.
+        let device = Vulkan::open(&plan, Target::Software).expect("open software Vulkan");
+        let mut progress = Vec::new();
+        let outcome = device.execute(
+            &plan,
+            deadline,
+            || None,
+            |completed, errors| {
+                progress.push((completed, errors));
+                false
+            },
+        );
+        assert_eq!(outcome.reason, TerminationReason::WorkerExit);
+        assert_eq!(outcome.completed_work, 65_536);
+        assert_eq!(outcome.data_errors, 0);
+        assert_eq!(outcome.submitted_batches, 1);
+        assert_eq!(outcome.retired_batches, 1);
+        assert_eq!(outcome.measurement, None);
+        assert!(!outcome.abandon_driver);
+        assert_eq!(progress, [(65_536, 0)]);
+
+        // DataMismatch takes precedence if both a bit error and progress disconnect occur.
+        let mut mismatch_device =
+            Vulkan::open(&plan, Target::Software).expect("open software Vulkan");
+        mismatch_device.inject_readback_bit_error(0);
+        let mismatch = mismatch_device.execute(&plan, deadline, || None, |_, _| false);
+        assert_eq!(mismatch.reason, TerminationReason::DataMismatch);
+        assert_eq!(mismatch.completed_work, 65_536);
+        assert_eq!(mismatch.data_errors, 1);
+        assert_eq!(mismatch.submitted_batches, 1);
+        assert_eq!(mismatch.retired_batches, 1);
+        assert_eq!(mismatch.measurement, None);
+        assert!(!mismatch.abandon_driver);
+    }
+
+    #[test]
+    #[ignore = "requires a software Vulkan ICD"]
+    fn software_lavapipe_target_guards() {
+        use isg_protocol::v04::GpuVendor;
+
+        // require_sim == true is rejected before touching Vulkan for both Software and Physical.
+        let mut sim_plan = software_plan(StressWorkload::Vram, 64);
+        sim_plan.require_sim = true;
+        assert_eq!(
+            Vulkan::open(&sim_plan, Target::Software).err(),
+            Some(TerminationReason::Unsupported)
+        );
+        assert_eq!(
+            Vulkan::open(&sim_plan, Target::Physical(&sim_plan.binding)).err(),
+            Some(TerminationReason::Unsupported)
+        );
+
+        // Physical target on a Lavapipe-only host returns Unsupported for both AMD and NVIDIA.
+        for vendor in [GpuVendor::Amd, GpuVendor::Nvidia] {
+            let mut phys_plan = software_plan(StressWorkload::Vram, 64);
+            phys_plan.binding.vendor = vendor;
+            assert_eq!(
+                Vulkan::open(&phys_plan, Target::Physical(&phys_plan.binding)).err(),
+                Some(TerminationReason::Unsupported)
+            );
+        }
+
+        // Mismatched physical binding against plan.binding returns Unsupported immediately.
+        let phys_plan = software_plan(StressWorkload::Vram, 64);
+        let mut other_binding = phys_plan.binding.clone();
+        other_binding.bdf = "0000:01:00.0".parse().unwrap();
+        assert_eq!(
+            Vulkan::open(&phys_plan, Target::Physical(&other_binding)).err(),
+            Some(TerminationReason::Unsupported)
+        );
+
+        // Invalid plan rejected with ProtocolError; mismatched execute plan returns ProtocolError.
+        let mut invalid_plan = software_plan(StressWorkload::Vram, 0);
+        assert_eq!(
+            Vulkan::open(&invalid_plan, Target::Software).err(),
+            Some(TerminationReason::ProtocolError)
+        );
+        invalid_plan.expected_min_work = 64;
+        let device = Vulkan::open(&invalid_plan, Target::Software).expect("open software Vulkan");
+        let other_plan = software_plan(StressWorkload::Interconnect, 64);
+        let wrong = device.execute(
+            &other_plan,
+            Instant::now() + Duration::from_secs(10),
+            || None,
+            |_, _| panic!("progress must not run on plan mismatch"),
+        );
+        assert_eq!(wrong.reason, TerminationReason::ProtocolError);
+        assert_eq!(wrong.completed_work, 0);
+        assert_eq!(wrong.submitted_batches, 0);
+        assert!(!wrong.abandon_driver);
+    }
+
+    #[test]
+    #[ignore = "requires a software Vulkan ICD"]
+    fn software_lavapipe_dispatch_boundaries_and_adaptive_shrink() {
+        // Part 1: Verify stress.spv shader workgroup boundaries on live Lavapipe.
+        for workload in [StressWorkload::Vram, StressWorkload::Interconnect] {
+            let expected_basis = match workload {
+                StressWorkload::Vram => BandwidthTimeBasis::DeviceTimestamp,
+                StressWorkload::Interconnect => BandwidthTimeBasis::HostRoundTrip,
+            };
+            for words in [1u64, 63, 64, 65, 65_536] {
+                let plan = software_plan(workload, words);
+                let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
+                let device = Vulkan::open(&plan, Target::Software).expect("open software Vulkan");
+                assert!(!device.device_name().trim().is_empty());
+                if workload == StressWorkload::Vram {
+                    assert!(device.supports_timestamps());
+                }
+                let mut progress = Vec::new();
+                let outcome = device.execute(
+                    &plan,
+                    deadline,
+                    || None,
+                    |completed, errors| {
+                        progress.push((completed, errors));
+                        true
+                    },
+                );
+                assert_eq!(
+                    outcome.reason,
+                    TerminationReason::Completed,
+                    "{workload:?} words={words}"
+                );
+                assert_eq!(outcome.completed_work, words);
+                assert_eq!(outcome.data_errors, 0);
+                assert_eq!(outcome.submitted_batches, 1);
+                assert_eq!(outcome.retired_batches, 1);
+                assert!(!outcome.abandon_driver);
+                assert_eq!(progress, [(words, 0)]);
+                if words == 65_536 {
+                    let measurement = outcome
+                        .measurement
+                        .expect("full batch must produce bandwidth measurement");
+                    assert_eq!(measurement.bytes, 8 * words);
+                    assert_eq!(measurement.time_basis, expected_basis);
+                    assert!(measurement
+                        .rate(workload)
+                        .is_some_and(|rate| rate.is_finite() && rate > 0.0));
+                } else if let Some(measurement) = outcome.measurement {
+                    assert_eq!(measurement.bytes, 8 * words);
+                    assert_eq!(measurement.time_basis, expected_basis);
+                    assert!(measurement
+                        .rate(workload)
+                        .is_some_and(|rate| rate.is_finite() && rate > 0.0));
+                }
+            }
+        }
+
+        // Part 2: Live Lavapipe Buffers::new adaptive capacity shrink across multiple batches.
+        for workload in [StressWorkload::Vram, StressWorkload::Interconnect] {
+            let expected_basis = match workload {
+                StressWorkload::Vram => BandwidthTimeBasis::DeviceTimestamp,
+                StressWorkload::Interconnect => BandwidthTimeBasis::HostRoundTrip,
+            };
+            let mut device = Device::open(Target::Software).expect("open software Vulkan device");
+            let budget_4096 =
+                Buffers::probe_heap_budget(&device, 4_096).expect("probe 4096-word heap budget");
+            let budget_8193 =
+                Buffers::probe_heap_budget(&device, 8_193).expect("probe 8193-word heap budget");
+            assert!(
+                budget_8193
+                    .iter()
+                    .zip(budget_4096.iter())
+                    .any(|(hi, lo)| hi > lo),
+                "8193-word allocation must require strictly more heap budget than 4096 words"
+            );
+
+            // Exhausted budget fails with InsufficientWork without leaking buffers.
+            device.available = [0; vk::MAX_MEMORY_HEAPS];
+            assert_eq!(
+                Buffers::new(&device, 16_387).err(),
+                Some(TerminationReason::InsufficientWork)
+            );
+
+            // Tightened budget forces 16_387 -> 8_193 -> 4_096 shrink on live Lavapipe.
+            device.available = budget_4096;
+            let shrunk = Buffers::new(&device, 16_387).expect("adaptive shrink to 4096 words");
+            assert_eq!(shrunk.capacity(), 4_096);
+            drop(shrunk);
+
+            // Execute 16_387 words (4 * 4_096 + 3 tail = 5 batches) end-to-end on shrunk buffers.
+            let plan = software_plan(workload, 16_387);
+            let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
+            let vulkan = Vulkan::from_device(device, &plan, Target::Software)
+                .expect("open shrunk software Vulkan");
+            assert_eq!(vulkan.batch_capacity(), 4_096);
+            let mut progress = Vec::new();
+            let outcome = vulkan.execute(
+                &plan,
+                deadline,
+                || None,
+                |completed, errors| {
+                    progress.push((completed, errors));
+                    true
+                },
+            );
+            assert_eq!(outcome.reason, TerminationReason::Completed);
+            assert_eq!(outcome.completed_work, 16_387);
+            assert_eq!(outcome.data_errors, 0);
+            assert_eq!(outcome.submitted_batches, 5);
+            assert_eq!(outcome.retired_batches, 5);
+            assert!(!outcome.abandon_driver);
+            assert_eq!(
+                progress,
+                [
+                    (4_096, 0),
+                    (8_192, 0),
+                    (12_288, 0),
+                    (16_384, 0),
+                    (16_387, 0)
+                ]
+            );
+            let measurement = outcome
+                .measurement
+                .expect("multi-batch shrunk run must produce bandwidth measurement");
+            assert_eq!(measurement.bytes, 8 * 16_387);
+            assert_eq!(measurement.time_basis, expected_basis);
+            assert!(measurement
+                .rate(workload)
+                .is_some_and(|rate| rate.is_finite() && rate > 0.0));
+        }
     }
 }

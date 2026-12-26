@@ -73,6 +73,7 @@ pub struct AmdTuningPanel {
     pending_write: Option<PendingWrite>,
     write_outcome: Option<WriteOutcome>,
     refusal_probe: RefusalProbe,
+    copy_notice: Option<String>,
     displayed: Option<(u64, GpuBinding)>,
 }
 
@@ -93,6 +94,7 @@ impl Default for AmdTuningPanel {
             pending_write: None,
             write_outcome: None,
             refusal_probe: RefusalProbe::Idle,
+            copy_notice: None,
             displayed: None,
         }
     }
@@ -290,7 +292,36 @@ fn show_fan_plot(ui: &mut Ui, applied: &AmdTuning, draft: Option<&AmdTuning>) {
 }
 
 impl AmdTuningPanel {
+    fn has_unsaved_draft(&self, sim_mode: bool) -> bool {
+        sim_mode
+            && self
+                .state
+                .as_ref()
+                .zip(self.draft.as_ref())
+                .is_some_and(|(applied, draft)| applied.tuning != *draft)
+    }
+
+    fn sync_dirty(&self, store: &mut Store) {
+        let dirty = self.has_unsaved_draft(store.sim_mode());
+        if store.dirty("amd_tuning") != dirty {
+            store.set_dirty("amd_tuning", dirty);
+        }
+    }
+
+    fn reconcile_connection(&mut self, store: &Store) {
+        let connection = store
+            .identity
+            .as_ref()
+            .filter(|_| store.connected && store.connection_epoch() > 0)
+            .map(|id| (store.connection_epoch(), id.sim_mode));
+        if self.connection != connection {
+            self.lose_connection();
+            self.connection = connection;
+        }
+    }
+
     pub fn hidden(&mut self, store: &mut Store) {
+        self.reconcile_connection(store);
         if self.displayed.take().is_some() {
             self.inventory_due = None;
             self.devices.clear();
@@ -303,6 +334,7 @@ impl AmdTuningPanel {
                 store.reset_gpu_in(GpuScope::AmdTuning);
             }
         }
+        self.sync_dirty(store);
     }
 
     fn lose_connection(&mut self) {
@@ -319,6 +351,7 @@ impl AmdTuningPanel {
         self.pending_write = None;
         self.write_outcome = None;
         self.refusal_probe = RefusalProbe::Idle;
+        self.copy_notice = None;
         self.displayed = None;
     }
 
@@ -330,6 +363,7 @@ impl AmdTuningPanel {
             self.pending_write = None;
             self.write_outcome = None;
             self.refusal_probe = RefusalProbe::Idle;
+            self.copy_notice = None;
             self.displayed = None;
         }
         self.selected = next;
@@ -522,16 +556,8 @@ impl AmdTuningPanel {
     }
 
     fn sync(&mut self, store: &mut Store, now: Instant) {
-        let connection = store
-            .identity
-            .as_ref()
-            .filter(|_| store.connected && store.connection_epoch() > 0)
-            .map(|id| (store.connection_epoch(), id.sim_mode));
-        if self.connection != connection {
-            self.lose_connection();
-            self.connection = connection;
-        }
-        if connection.is_none() {
+        self.reconcile_connection(store);
+        if self.connection.is_none() {
             return;
         }
         if let Some(reply) = store.take_gpu_reply_in(GpuScope::AmdTuning, GpuMethod::Inventory) {
@@ -606,6 +632,7 @@ impl AmdTuningPanel {
         self.sync(store, now);
         ui.heading("AMD OverDrive tuning");
         if self.connection.is_none() {
+            self.sync_dirty(store);
             ui.label(if store.connected {
                 "Waiting for a verified daemon identity."
             } else {
@@ -648,10 +675,35 @@ impl AmdTuningPanel {
                 let busy = store.gpu_in_flight_in(GpuScope::AmdTuning);
                 if ui.add_enabled(!busy, Button::new("Refresh")).clicked() {
                     self.read_error = None;
+                    self.copy_notice = None;
                     self.queue_read(store, &binding);
+                }
+                let can_copy = self.state.is_some();
+                if ui
+                    .add_enabled(can_copy, Button::new("Copy JSON"))
+                    .on_hover_text("Copy current AmdTuningState as pretty JSON")
+                    .clicked()
+                {
+                    if let Some(serialized) = self.state.as_ref().map(serde_json::to_string_pretty)
+                    {
+                        match serialized {
+                            Ok(json) => {
+                                ui.ctx().copy_text(json);
+                                self.copy_notice =
+                                    Some("Copied AMD tuning JSON to clipboard.".into());
+                            }
+                            Err(err) => {
+                                self.copy_notice =
+                                    Some(format!("Could not serialize AMD tuning JSON: {err}"));
+                            }
+                        }
+                    }
                 }
             }
         });
+        if let Some(notice) = &self.copy_notice {
+            ui.colored_label(ui.visuals().hyperlink_color, notice);
+        }
         if let Some(binding) = choice.filter(|_| self.inventory_error.is_none()) {
             self.change_selection(store, Some(binding));
         }
@@ -659,6 +711,7 @@ impl AmdTuningPanel {
             ui.colored_label(ui.visuals().warn_fg_color, error);
         }
         let Some(binding) = self.selected.clone().filter(|_| self.verified) else {
+            self.sync_dirty(store);
             if self.inventory_error.is_none() {
                 ui.label(
                     if store.gpu_pending_in(GpuScope::AmdTuning, GpuMethod::Inventory) {
@@ -704,6 +757,7 @@ impl AmdTuningPanel {
                 );
             });
         self.displayed = Some(target);
+        self.sync_dirty(store);
     }
 
     fn show_physical(&mut self, ui: &mut Ui, store: &mut Store, binding: &GpuBinding, seen: bool) {
@@ -947,6 +1001,7 @@ impl AmdTuningPanel {
             {
                 self.draft = Some(state.tuning.clone());
                 self.write_outcome = None;
+                self.copy_notice = None;
             }
             if !store.can_write() {
                 ui.weak(if store.readonly {
@@ -1539,5 +1594,119 @@ mod tests {
             &verified,
             "Physical write refused (-32004: physical AMD tuning writes are unavailable) and readback confirmed unchanged."
         ));
+    }
+
+    #[test]
+    fn simulated_unsaved_draft_syncs_dirty_flag_and_copy_json_copies_state() {
+        let mut gui = Harness::new(true, EffectiveRole::Administrator, false);
+        let initial = gui.init_with_state();
+        assert!(!gui.panel.has_unsaved_draft(true));
+        assert!(!gui.store.dirty("amd_tuning"));
+
+        // Diverging simulated draft marks amd_tuning dirty even on an AMD-only host.
+        gui.panel.draft.as_mut().unwrap().core_max_mhz = 2450;
+        let _ = gui.snapshot();
+        assert!(gui.panel.has_unsaved_draft(true));
+        assert!(gui.store.dirty("amd_tuning"));
+
+        // Reset draft clears the dirty flag.
+        gui.click("Reset draft");
+        let _ = gui.snapshot();
+        assert!(!gui.panel.has_unsaved_draft(true));
+        assert!(!gui.store.dirty("amd_tuning"));
+
+        // Applying a modified draft also clears the dirty flag once accepted.
+        gui.panel.draft.as_mut().unwrap().core_max_mhz = 2425;
+        let _ = gui.snapshot();
+        assert!(gui.store.dirty("amd_tuning"));
+        gui.click("Apply (strict reject)");
+        let write = gui.take("amd.tuning.write");
+        let mut updated = initial.clone();
+        updated.tuning.core_max_mhz = 2425;
+        gui.reply(write, &updated);
+        let _ = gui.snapshot();
+        assert!(!gui.panel.has_unsaved_draft(true));
+        assert!(!gui.store.dirty("amd_tuning"));
+
+        // Copy JSON emits exact AmdTuningState JSON to clipboard.
+        let pos = find_label(&gui.snapshot(), "Copy JSON").center();
+        let _ = gui.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let copied_frame = gui.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let copied = copied_frame
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("expected CopyText command");
+        let parsed: AmdTuningState = serde_json::from_str(copied).unwrap();
+        assert_eq!(parsed, updated);
+        let after = gui.snapshot();
+        assert!(has_text(&after, "Copied AMD tuning JSON to clipboard."));
+    }
+
+    #[test]
+    fn hidden_reconciles_connection_and_clears_stale_epoch_draft_dirty_flag() {
+        let mut gui = Harness::new(true, EffectiveRole::Administrator, false);
+        let _ = gui.init_with_state();
+        gui.panel.draft.as_mut().unwrap().core_max_mhz = 2450;
+        let _ = gui.snapshot();
+        assert!(gui.panel.has_unsaved_draft(true));
+        assert!(gui.store.dirty("amd_tuning"));
+
+        // Switching tabs within the same sim epoch preserves the unsaved draft and dirty dot.
+        gui.panel.hidden(&mut gui.store);
+        assert!(gui.panel.has_unsaved_draft(true));
+        assert!(gui.store.dirty("amd_tuning"));
+
+        // Disconnecting and reconnecting to a new simulator epoch while still hidden must clear
+        // the stale epoch-1 draft and must not re-assert "amd_tuning" dirty.
+        gui.store.offline(1, "disconnected".into());
+        assert!(!gui.store.dirty("amd_tuning"));
+        gui.store.online(
+            2,
+            Ok(WhoAmI {
+                can_write: true,
+                effective_role: EffectiveRole::Administrator,
+                sim_mode: true,
+            }),
+        );
+        gui.panel.hidden(&mut gui.store);
+        assert!(gui.panel.state.is_none());
+        assert!(gui.panel.draft.is_none());
+        assert!(!gui.panel.has_unsaved_draft(true));
+        assert!(!gui.store.dirty("amd_tuning"));
+
+        // Disconnecting while hidden with no immediate reconnect also clears cleanly.
+        let mut offline_case = Harness::new(true, EffectiveRole::Administrator, false);
+        let _ = offline_case.init_with_state();
+        offline_case.panel.draft.as_mut().unwrap().core_max_mhz = 2475;
+        let _ = offline_case.snapshot();
+        assert!(offline_case.store.dirty("amd_tuning"));
+        offline_case.panel.hidden(&mut offline_case.store);
+        assert!(offline_case.store.dirty("amd_tuning"));
+        offline_case.store.offline(1, "disconnected".into());
+        offline_case.panel.hidden(&mut offline_case.store);
+        assert!(offline_case.panel.state.is_none());
+        assert!(offline_case.panel.draft.is_none());
+        assert!(!offline_case.store.dirty("amd_tuning"));
     }
 }

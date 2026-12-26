@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Mutation test suite for scripts/check-systemd-units.py."""
 
+import importlib.util
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECKER = REPO_ROOT / "scripts" / "check-systemd-units.py"
 SYSTEMD_DIR = REPO_ROOT / "packaging" / "systemd"
 VIDEO_DROPIN = SYSTEMD_DIR / "compute-video-group.conf"
+
+
+def load_checker_module():
+    spec = importlib.util.spec_from_file_location("test_isg_check_systemd_units", str(CHECKER))
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load " + str(CHECKER))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def run_checker(systemd_dir, video_dropin=None, extra_args=()):
@@ -207,6 +217,107 @@ class CheckSystemdUnitsTest(unittest.TestCase):
                 "CapabilityBoundingSet=CAP_SYS_ADMIN\n",
             )
             self.assert_rejects(dst, "CapabilityBoundingSet", video_dropin=dst / "compute-video-group.conf")
+
+    def test_remaining_hardening_scalars_and_readonly_sys_fail_when_mutated(self):
+        scalar_mutations = (
+            ("Restart=no", "Restart=on-failure", "Restart"),
+            ("LimitCORE=0", "LimitCORE=infinity", "LimitCORE"),
+            ("ProtectKernelModules=yes", "ProtectKernelModules=no", "ProtectKernelModules"),
+            ("ProtectKernelTunables=yes", "ProtectKernelTunables=no", "ProtectKernelTunables"),
+            ("ProtectControlGroups=yes", "ProtectControlGroups=no", "ProtectControlGroups"),
+            ("RestrictNamespaces=yes", "RestrictNamespaces=no", "RestrictNamespaces"),
+            ("RestrictRealtime=yes", "RestrictRealtime=no", "RestrictRealtime"),
+            ("RestrictSUIDSGID=yes", "RestrictSUIDSGID=no", "RestrictSUIDSGID"),
+            ("LockPersonality=yes", "LockPersonality=no", "LockPersonality"),
+            ("SystemCallArchitectures=native", "SystemCallArchitectures=x86-64", "SystemCallArchitectures"),
+            ("SystemCallErrorNumber=ENOSYS", "SystemCallErrorNumber=EPERM", "SystemCallErrorNumber"),
+        )
+        for old, new, fragment in scalar_mutations:
+            with tempfile.TemporaryDirectory() as tmp:
+                dst = copy_units(tmp)
+                replace_once(dst / "isg-compute@.service", old, new)
+                self.assert_rejects(dst, fragment, video_dropin=dst / "compute-video-group.conf")
+
+        # ReadOnlyPaths=/sys must remain present and not be narrowed or reset.
+        for replacement in ("", "ReadOnlyPaths=/sys/class", "ReadOnlyPaths=/sys\nReadOnlyPaths="):
+            with tempfile.TemporaryDirectory() as tmp:
+                dst = copy_units(tmp)
+                replace_once(dst / "isg-compute@.service", "ReadOnlyPaths=/sys", replacement)
+                self.assert_rejects(dst, "ReadOnlyPaths", video_dropin=dst / "compute-video-group.conf")
+
+    def test_quota_parsers_unit(self):
+        mod = load_checker_module()
+
+        self.assertEqual(mod.parse_memory_bytes("512", "MemoryHigh"), 512)
+        self.assertEqual(mod.parse_memory_bytes("512B", "MemoryHigh"), 512)
+        self.assertEqual(mod.parse_memory_bytes("64K", "MemoryHigh"), 64 * 1024)
+        self.assertEqual(mod.parse_memory_bytes("256M", "MemoryHigh"), 256 * (1024 ** 2))
+        self.assertEqual(mod.parse_memory_bytes("2 G", "MemoryMax"), 2 * (1024 ** 3))
+        self.assertEqual(mod.parse_memory_bytes("1T", "MemoryMax"), 1024 ** 4)
+        for bad_mem in ("", "-1M", "2.5G", "4Gi", "infinity", "512m", "G"):
+            with self.assertRaises(ValueError):
+                mod.parse_memory_bytes(bad_mem, "MemoryMax")
+
+        self.assertAlmostEqual(mod.parse_quota_percent("100%"), 100.0)
+        self.assertAlmostEqual(mod.parse_quota_percent("150%"), 150.0)
+        self.assertAlmostEqual(mod.parse_quota_percent("125.5%"), 125.5)
+        for bad_cpu in ("", "100", "%100", "-50%", "100.%", ".5%", "infinity"):
+            with self.assertRaises(ValueError):
+                mod.parse_quota_percent(bad_cpu)
+
+        self.assertEqual(mod.parse_limit_nofile("512"), (512, 512))
+        self.assertEqual(mod.parse_limit_nofile("1024:4096"), (1024, 4096))
+        self.assertEqual(mod.parse_limit_nofile("1024:1024"), (1024, 1024))
+        for bad_nf in ("", "infinity", "4096:512", "512:1024:2048", "-1", "512:", ":512"):
+            with self.assertRaises(ValueError):
+                mod.parse_limit_nofile(bad_nf)
+
+    def test_check_quotas_cli_positive_and_negative_mutations(self):
+        # Stock repo unit omits quota bounds, so --check-quotas fails closed.
+        self.assert_rejects(SYSTEMD_DIR, "MemoryHigh and MemoryMax", extra_args=("--check-quotas",))
+
+        valid_quotas = (
+            "\nMemoryHigh=1G\n"
+            "MemoryMax=2G\n"
+            "MemorySwapMax=0\n"
+            "TasksMax=64\n"
+            "CPUQuota=150%\n"
+            "LimitNOFILE=1024:4096\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = copy_units(tmp)
+            svc = dst / "isg-compute@.service"
+            svc.write_text(svc.read_text(encoding="utf-8") + valid_quotas, encoding="utf-8")
+            res = run_checker(dst, video_dropin=dst / "compute-video-group.conf", extra_args=("--check-quotas",))
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        quota_mutations = (
+            ("MemoryMax=2G", "MemoryMax=4G", "MemoryMax must be < 4G"),
+            ("MemoryHigh=1G", "MemoryHigh=3G", "MemoryHigh must not exceed MemoryMax"),
+            ("MemoryHigh=1G", "MemoryHigh=bad", "invalid MemoryHigh"),
+            ("MemorySwapMax=0", "MemorySwapMax=128M", "MemorySwapMax must be '0'"),
+            ("TasksMax=64", "TasksMax=0", "TasksMax must be in 1..=256"),
+            ("TasksMax=64", "TasksMax=257", "TasksMax must be in 1..=256"),
+            ("TasksMax=64", "TasksMax=infinity", "TasksMax must be in 1..=256"),
+            ("CPUQuota=150%", "CPUQuota=99.5%", "CPUQuota must be >= 100%"),
+            ("CPUQuota=150%", "CPUQuota=150", "invalid CPUQuota"),
+            ("LimitNOFILE=1024:4096", "LimitNOFILE=511", "LimitNOFILE must be >= 512"),
+            ("LimitNOFILE=1024:4096", "LimitNOFILE=2048:1024", "soft limit exceeds hard limit"),
+            ("LimitNOFILE=1024:4096", "LimitNOFILE=infinity", "invalid LimitNOFILE"),
+        )
+        for old, new, fragment in quota_mutations:
+            with tempfile.TemporaryDirectory() as tmp:
+                dst = copy_units(tmp)
+                svc = dst / "isg-compute@.service"
+                svc.write_text(
+                    (svc.read_text(encoding="utf-8") + valid_quotas).replace(old, new, 1),
+                    encoding="utf-8",
+                )
+                self.assert_rejects(
+                    dst, fragment,
+                    video_dropin=dst / "compute-video-group.conf",
+                    extra_args=("--check-quotas",),
+                )
 
 
 if __name__ == "__main__":

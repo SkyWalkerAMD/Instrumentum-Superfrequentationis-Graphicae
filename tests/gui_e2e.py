@@ -16,7 +16,7 @@ import sys
 import termios
 import time
 
-from support import A, card, command, equal, rig
+from support import A, card, command, equal, rig, stop, until
 
 
 def passed(case, **details):
@@ -131,7 +131,15 @@ def command_line(fixture, peer, device):
     for shell in ("bash", "zsh", "fish"):
         script = peer.text("completions", shell)
         equal(peer.json("completions", shell).strip(), script, shell + " completion JSON")
-        for item in ("isgctl", "sim-scenario", "pin-imbalance", "watchdog-timeout"):
+        tokens = [
+            "isgctl", "sim-scenario", "pin-imbalance", "watchdog-timeout",
+            "amd-tuning", "inventory", "watchdog-status", "overdrive_clamp",
+        ]
+        if shell == "fish":
+            tokens.extend(["-l amd-scenario", "-l format", "-l stress-timeout-ms"])
+        else:
+            tokens.extend(["--amd-scenario", "--format", "--stress-timeout-ms"])
+        for item in tokens:
             assert item in script, (shell, item)
         if shell == "bash":
             subprocess.run(["bash", "-n"], input=script.encode(), check=True)
@@ -329,6 +337,55 @@ def windows(fixture, admin_prefix, monitor_prefix, admin_id, monitor_id, device)
     equal(fixture.observe()["writes"], writes, "rendering left device settings unchanged")
 
 
+def offline_v2_replay(admin_prefix, monitor_prefix):
+    binary = str(Path(os.environ["ISG_BINDIR"]) / "isg-gui")
+    with rig() as fixture:
+        admin = Peer(fixture, admin_prefix)
+        rec = admin.json("record", "start", "--format", "v2",
+                         "--max-duration-secs", "120", "--max-bytes", "4194304")
+        equal((rec["active"], rec["version"]), (True, 2), "v2 recording started for GUI replay")
+        admin.json("sim-inject", "--device", A, "--fault", json.dumps(dict(kind="advance", ms=10)))
+        job = admin.json("--sim", "stress", "start", "--device", A, "--workload", "vram",
+                         "--expected-min-work", "4097", "--timeout-ms", "30000", "--seed", "17")
+
+        def finished():
+            current = admin.json("--sim", "stress", "status", "--device", A,
+                                 "--run-id", str(job["run_id"]))
+            return current if current["termination_reason"] is not None else None
+
+        done = until(finished, "simulated vram stress for v2 replay", timeout=45, live=fixture.daemon)
+        equal((done["termination_reason"], done["passed"], done["data_errors"]),
+              ("completed", True, 0), "recorded vram stress result")
+        capture = fixture.base / "gui-v2-replay.jsonl"
+        receipt = admin.json("record", "stop", "--output", str(capture))
+        equal((receipt["active"], receipt["version"]), (False, 2), "v2 recording stopped")
+        lines = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
+        assert lines and all(entry["version"] == 2 for entry in lines), "expected v2 JSONL lines"
+        kinds = {entry["kind"] for entry in lines}
+        assert "gpu_observations" in kinds and "stress_status" in kinds, kinds
+
+        stop(fixture.daemon)
+        stop(fixture.sim)
+        equal(fixture.daemon.returncode, 0, "daemon clean shutdown before offline GUI replay")
+
+        absent = str(fixture.base / "offline-absent.sock")
+        args = x11(fixture, monitor_prefix) + [
+            binary, "--replay", str(capture), "--socket", absent,
+            "--theme", "dark", "--smoke-frames", "24",
+        ]
+        report = json.loads(command(args, timeout=240))
+        equal((report["event"], report["frames"], report["backend"], report["connected"]),
+              ("isg-gui-smoke", 24, "Glow", False), "offline v2 replay smoke")
+        equal((report["readonly"], report["can_write"]), (True, False),
+              "offline v2 replay permissions")
+        equal((report["replay_version"], report["replay_error"]), (2, ""),
+              "offline v2 replay version and zero error")
+        equal(report["identity"], None, "offline v2 replay has no daemon identity")
+        assert "llvmpipe" in report["renderer"].lower(), report
+        equal(report["pixels"], [1200, 800], "offline v2 replay framebuffer dimensions")
+        passed("offline-v2-replay-x11-window", **report)
+
+
 def main():
     if not Path(os.environ["ISG_BINDIR"], "isg-gui").is_file():
         raise SystemExit("RELEASE_DIRECTORY must contain isg-gui, isgctl, isgd and isg-sim")
@@ -352,6 +409,7 @@ def main():
                 case(fixture, Peer(fixture, admin_prefix), Peer(fixture, monitor_prefix))
         with rig() as fixture:
             native_controls(fixture, Peer(fixture, admin_prefix), admin_prefix)
+        offline_v2_replay(admin_prefix, monitor_prefix)
 
 
 if __name__ == "__main__":

@@ -60,6 +60,13 @@ jobs:
           COMMIT: ${{ steps.main.outputs.commit }}
         run: |
           set -euo pipefail
+          if ! command -v readelf >/dev/null 2>&1 || ! command -v diff >/dev/null 2>&1 || ! command -v cmp >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get -y install binutils diffutils
+          fi
+          command -v readelf >/dev/null
+          command -v diff >/dev/null
+          command -v cmp >/dev/null
           for ref in main tag; do
             dir="$RUNNER_TEMP/$ref"
             tar -C "$dir" -xzf "$dir/isg-release.tar.gz" release release.reproducible.sha256

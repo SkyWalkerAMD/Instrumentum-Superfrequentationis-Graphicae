@@ -15,6 +15,7 @@ use tokio::time::{sleep, Instant};
 mod tests;
 
 pub(crate) const DEFAULT_STRESS_WORK: u64 = 65_539;
+pub(crate) const MIN_STRESS_TIMEOUT_MS: u64 = 1_000;
 pub(crate) const DEFAULT_STRESS_TIMEOUT_MS: u64 = 30_000;
 
 const SIM_PRIMARY_BDF: &str = "0000:21:00.0";

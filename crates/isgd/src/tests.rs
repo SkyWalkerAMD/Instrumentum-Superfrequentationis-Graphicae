@@ -10,6 +10,7 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod amd_physical;
 mod desktop;
 mod v03;
 mod v04;

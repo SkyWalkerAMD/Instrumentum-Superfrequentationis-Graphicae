@@ -30,7 +30,7 @@ KNOWN_BASELINES = {
         "ctl_env": "ISG_V04_CTL",
     },
 }
-VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)+(?:[+~.][a-zA-Z0-9.]+)?")
+VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)+(?:[+~.][a-zA-Z0-9.]+)?$")
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 # In the release manifest's order.
 MEMBERS = ("usr/sbin/isgd", "usr/bin/isgctl", "usr/bin/isg-sim", "usr/bin/isg-gui",
@@ -39,9 +39,17 @@ BINARIES = tuple(member.rsplit("/", 1)[1] for member in MEMBERS)
 
 
 def validate_version(value, label="version"):
-    if not isinstance(value, str) or not VERSION_RE.fullmatch(value):
+    if not isinstance(value, str) or not VERSION_RE.fullmatch(value) or ".." in value or value.endswith("."):
         raise ValueError("invalid {}: {!r}".format(label, value))
     return value
+
+
+def version_major_minor(value):
+    value = validate_version(value, "version")
+    match = re.match(r"^([0-9]+)\.([0-9]+)(?:\.|$|[+~])", value)
+    if not match:
+        raise ValueError("cannot parse major.minor from version: {!r}".format(value))
+    return int(match.group(1)), int(match.group(2))
 
 
 def validate_sha256(value, label="SHA-256"):
@@ -59,18 +67,22 @@ def regular(path):
 def workspace_version(repo_root=ROOT):
     cargo_toml = Path(repo_root) / "Cargo.toml"
     in_section = False
-    section_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
-    version_re = re.compile(r'^\s*version\s*=\s*"([^"]+)"\s*(?:#.*)?$')
+    found = []
     for raw_line in regular(cargo_toml).read_text(encoding="utf-8").splitlines():
-        sec = section_re.match(raw_line)
-        if sec:
-            in_section = sec.group(1).strip() == "workspace.package"
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            header = re.fullmatch(r"\[\s*([^\[\]]+?)\s*\](?:\s*#.*)?", line)
+            in_section = bool(header and header.group(1) == "workspace.package")
             continue
         if in_section:
-            match = version_re.match(raw_line)
+            match = re.fullmatch(r'version\s*=\s*(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\')(?:\s*#.*)?', line)
             if match:
-                return validate_version(match.group(1), "workspace version")
-    raise ValueError("could not find [workspace.package] version in " + str(cargo_toml))
+                found.append(match.group(1) if match.group(1) is not None else match.group(2))
+    if len(found) != 1:
+        raise ValueError("cannot determine unique [workspace.package].version from " + str(cargo_toml))
+    return validate_version(found[0], "workspace version")
 
 
 def resolve_baseline(baseline_version, baseline_sha256=None, old_ctl_sha256=None):
@@ -190,6 +202,44 @@ def candidate_pair(directory, kind, candidate_version=None):
     return named
 
 
+def parse_sha256sums(manifest_path, label="SHA256SUMS"):
+    raw = regular(manifest_path).read_bytes()
+    if not raw:
+        raise ValueError("empty {} manifest: {}".format(label, manifest_path))
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError("non-ASCII {} manifest: {}".format(label, manifest_path))
+    entries = {}
+    for line in text.splitlines(keepends=True):
+        match = re.fullmatch(r"([0-9a-f]{64})  ([^\s/\\]+)\n", line)
+        if not match:
+            raise ValueError("malformed {} entry in {}".format(label, manifest_path))
+        digest_hex, name = match.groups()
+        if name in entries:
+            raise ValueError("duplicate {} entry for {} in {}".format(label, name, manifest_path))
+        entries[name] = digest_hex
+    return hashlib.sha256(raw).hexdigest(), entries
+
+
+def verify_candidate_manifest(manifest_path, candidate_paths, candidate_version):
+    candidate_version = validate_version(candidate_version, "candidate version")
+    manifest_digest, entries = parse_sha256sums(Path(manifest_path), "candidate SHA256SUMS")
+    print("Candidate v{} SHA256SUMS verified: {} ({})".format(
+        candidate_version, manifest_digest, manifest_path), flush=True)
+    for path in candidate_paths:
+        expected = entries.get(path.name)
+        if expected is None:
+            raise ValueError("candidate v{} file missing from manifest {}: {}".format(
+                candidate_version, manifest_path, path.name))
+        actual = file_digest(path)
+        if actual != expected:
+            raise ValueError("candidate v{} file differs from manifest {}: {}".format(
+                candidate_version, manifest_path, path))
+        print("v{} manifest  {}  {}".format(candidate_version, actual, path.name), flush=True)
+    return manifest_digest
+
+
 def shell_line(args):
     return " ".join(shlex.quote(str(arg)) for arg in args)
 
@@ -223,6 +273,8 @@ def plan(args, targets, script_label="scripts/rehearse-release.py",
             "--baseline-dir", args.baseline_dir,
             "--" + kind + "-dir", getattr(args, kind + "_dir"),
         ]
+        if getattr(args, "candidate_sha256", None):
+            paths.extend(["--candidate-sha256", args.candidate_sha256])
         if args.installed_scope_test_bin:
             paths.extend(["--installed-scope-test-bin", args.installed_scope_test_bin])
         cmd = ["python3", "-B", script_label]
@@ -352,6 +404,11 @@ def run_guest(args, release, old, current, run_prefix=None):
             shutil.copyfile(str(regular(path)), str(packages / path.name))
         previous = verify_baseline(packages, [kind], args.baseline_version, args.baseline_sha256)[kind]
         candidate = [packages / p.name for p in current]
+        candidate_manifest = getattr(args, "candidate_sha256", None)
+        if candidate_manifest:
+            copied_manifest = packages / "CANDIDATE-SHA256SUMS"
+            shutil.copyfile(str(regular(Path(candidate_manifest))), str(copied_manifest))
+            verify_candidate_manifest(copied_manifest, candidate, args.candidate_version)
         subprocess.check_call(["bash", "scripts/check-elf.sh", str(bindir)], cwd=str(ROOT))
         native_pair(kind, candidate, args.candidate_version)
         for name, member in zip(BINARIES, MEMBERS):
@@ -360,10 +417,18 @@ def run_guest(args, release, old, current, run_prefix=None):
                 raise ValueError("candidate payload differs from verified release: " + member)
         if kind == "deb":
             # Noble uses /usr/lib; Jammy build outputs have the same unsuffixed filenames.
-            for vendor, source in (("systemd/system/isg-compute.socket", "systemd/isg-compute.socket"),
-                                   ("udev/rules.d/70-isg.rules", "udev/70-isg.rules")):
-                if package_member(kind, candidate[0], "usr/lib/" + vendor) != file_digest(ROOT / "packaging" / source):
-                    raise ValueError("candidate differs from the Ubuntu 24.04 vendor payload: " + vendor)
+            deb_payloads = [
+                ("usr/lib/systemd/system/isg-compute.socket", "systemd/isg-compute.socket"),
+                ("usr/lib/systemd/system/isg-compute@.service", "systemd/isg-compute@.service"),
+                ("usr/lib/udev/rules.d/70-isg.rules", "udev/70-isg.rules"),
+            ]
+            if version_major_minor(args.candidate_version) >= (0, 5):
+                deb_payloads.append(
+                    ("usr/share/isg/compute-video-group.conf", "systemd/compute-video-group.conf")
+                )
+            for member, source in deb_payloads:
+                if package_member(kind, candidate[0], member) != file_digest(ROOT / "packaging" / source):
+                    raise ValueError("candidate differs from the Ubuntu 24.04 vendor payload: " + member)
         cli = trusted / ("isgctl-v" + args.baseline_version)
         if package_member(kind, previous[0], "usr/bin/isgctl", cli) != args.old_ctl_sha256:
             raise ValueError("extracted official v{} isgctl digest mismatch".format(args.baseline_version))
@@ -416,6 +481,8 @@ def build_parser(default_candidate=None, default_baseline=DEFAULT_BASELINE_VERSI
                         help="published baseline SHA256SUMS and packages (default: /staging/v<baseline>)")
     parser.add_argument("--work-dir", "--out-dir", dest="work_dir", default="/var/tmp",
                         help="existing parent for guest evidence; each run creates a directory")
+    parser.add_argument("--candidate-sha256", default=None,
+                        help="optional SHA256SUMS manifest path to verify staged candidate RPM/DEB files")
     parser.add_argument("--installed-scope-test-bin",
                         help="optional compiled isgd test binary passed via ISG_INSTALLED_SCOPE_TEST_BIN")
     return parser
@@ -475,6 +542,9 @@ def main(argv=None, default_candidate=None, default_baseline=DEFAULT_BASELINE_VE
             verify_elf(scope_path, str(scope_path)), scope_path.name), flush=True)
     current = {kind: candidate_pair(Path(getattr(args, kind + "_dir")), kind, args.candidate_version)
                for kind in kinds}
+    if args.candidate_sha256:
+        staged_paths = [path for kind in kinds for path in current[kind]]
+        verify_candidate_manifest(Path(args.candidate_sha256), staged_paths, args.candidate_version)
     if args.run:
         kind = kind_of(args.target)
         # All invocations in a guest, across source trees and evidence directories,

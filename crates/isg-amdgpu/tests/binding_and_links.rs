@@ -263,3 +263,212 @@ fn hwmon_keeps_power_values_limits_and_fan_settings_on_separate_channels() {
         );
     }
 }
+
+#[test]
+fn sysfs_tree_and_pci_filters_reject_symlinks_escapes_wrong_vendor_class_and_driver() {
+    use isg_protocol::GpuVendor;
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Missing root returns empty inventory; symlinked core sysfs subtrees fail with Io.
+    let missing = tempdir().unwrap();
+    let mut observer = AmdObserver::with_root(missing.path().join("absent"));
+    assert!(observer.enumerate().unwrap().is_empty());
+
+    for symlinked in ["bus/pci/devices", "devices", "bus/pci/drivers/amdgpu"] {
+        let root = tempdir().unwrap();
+        let target = root.path().join("real-target");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(root.path().join("bus/pci/devices")).unwrap();
+        fs::create_dir_all(root.path().join("devices")).unwrap();
+        fs::create_dir_all(root.path().join("bus/pci/drivers/amdgpu")).unwrap();
+        let victim = root.path().join(symlinked);
+        fs::remove_dir(&victim).unwrap();
+        symlink(&target, &victim).unwrap();
+        let mut obs = AmdObserver::with_root(root.path());
+        assert_eq!(
+            obs.enumerate().unwrap_err().kind,
+            ErrorKind::Io,
+            "symlinked {symlinked}"
+        );
+    }
+
+    // 2. Unreadable sysfs root returns Permission when DAC is enforced.
+    let denied = tempdir().unwrap();
+    fs::create_dir_all(denied.path().join("bus/pci/devices")).unwrap();
+    fs::create_dir_all(denied.path().join("devices")).unwrap();
+    fs::create_dir_all(denied.path().join("bus/pci/drivers/amdgpu")).unwrap();
+    let locked = denied.path().join("bus/pci/devices");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let dac_enforced = fs::read_dir(&locked).is_err();
+    if dac_enforced {
+        let mut obs = AmdObserver::with_root(denied.path());
+        assert_eq!(obs.enumerate().unwrap_err().kind, ErrorKind::Permission);
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. Partial-failure isolation + vendor/class/driver/escape/hex/unique_id filters.
+    let fixture = Fixture::new();
+    let pci = fixture.root.path().join("bus/pci/devices");
+    let vfio = fixture.root.path().join("bus/pci/drivers/vfio-pci");
+    fs::create_dir_all(&vfio).unwrap();
+
+    // Escaping PCI symlink (outside <root>/devices).
+    let outside = fixture.root.path().join("escaped/0000:04:00.0");
+    install_card(&outside, &fixture.driver);
+    symlink(&outside, pci.join("0000:04:00.0")).unwrap();
+
+    // Mismatched basename symlink.
+    let mismatch = fixture.root.path().join("devices/pci0000:05/0000:05:00.1");
+    install_card(&mismatch, &fixture.driver);
+    symlink(&mismatch, pci.join("0000:05:00.0")).unwrap();
+
+    // Non-AMD vendor (NVIDIA 0x10de & Intel 0x8086).
+    for (bdf, vendor) in [("0000:06:00.0", "0x10de"), ("0000:07:00.0", "0x8086")] {
+        let dev = fixture.root.path().join("devices/pci0000:06").join(bdf);
+        install_card(&dev, &fixture.driver);
+        fs::write(dev.join("vendor"), vendor).unwrap();
+        symlink(&dev, pci.join(bdf)).unwrap();
+    }
+
+    // Non-GPU PCI class (AMD HD Audio 0x040300) vs valid CDNA accelerator class (0x120000).
+    let audio = fixture.root.path().join("devices/pci0000:08/0000:08:00.1");
+    install_card(&audio, &fixture.driver);
+    fs::write(audio.join("class"), "0x040300").unwrap();
+    symlink(&audio, pci.join("0000:08:00.1")).unwrap();
+
+    let cdna = fixture.root.path().join("devices/pci0000:09/0000:09:00.0");
+    install_card(&cdna, &fixture.driver);
+    fs::write(cdna.join("class"), "0x120000").unwrap();
+    symlink(&cdna, pci.join("0000:09:00.0")).unwrap();
+
+    // Non-amdgpu driver (vfio-pci).
+    let passthrough = fixture.root.path().join("devices/pci0000:0a/0000:0a:00.0");
+    install_card(&passthrough, &vfio);
+    symlink(&passthrough, pci.join("0000:0a:00.0")).unwrap();
+
+    // Malformed hex vendor/device/class siblings must not hide valid AMD cards.
+    let bad_hex = fixture.root.path().join("devices/pci0000:0b/0000:0b:00.0");
+    install_card(&bad_hex, &fixture.driver);
+    fs::write(bad_hex.join("device"), "0x10000").unwrap();
+    symlink(&bad_hex, pci.join("0000:0b:00.0")).unwrap();
+
+    let mut observer = fixture.observer();
+    let found = observer.enumerate().unwrap();
+    let bdfs: Vec<&str> = found.iter().map(|b| b.bdf.as_str()).collect();
+    assert_eq!(bdfs, vec![BDF, "0000:09:00.0"]);
+
+    // verify_binding rejects GpuVendor::Nvidia.
+    let nv = GpuBinding {
+        vendor: GpuVendor::Nvidia,
+        ..found[0].clone()
+    };
+    assert_eq!(
+        observer.verify_binding(&nv).unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+
+    // unique_id sentinel values (0 and u64::MAX) do not churn identity, while real mutation invalidates binding.
+    let card0 = found[0].clone();
+    for sentinel in ["0\n", "0x0\n", "0xffffffffffffffff\n"] {
+        fs::write(fixture.device.join("unique_id"), sentinel).unwrap();
+        observer.verify_binding(&card0).unwrap();
+    }
+    fs::write(fixture.device.join("unique_id"), "0x1122334455667788\n").unwrap();
+    assert_eq!(
+        observer.verify_binding(&card0).unwrap_err().kind,
+        ErrorKind::Stale
+    );
+    let refreshed = observer
+        .enumerate()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.bdf.as_str() == BDF)
+        .unwrap();
+    assert_ne!(refreshed.generation, card0.generation);
+    fs::write(fixture.device.join("unique_id"), "0x1122334455667789\n").unwrap();
+    assert_eq!(
+        observer.verify_binding(&refreshed).unwrap_err().kind,
+        ErrorKind::Stale
+    );
+}
+
+#[test]
+fn dir_bytes_enforces_no_follow_special_files_attribute_limit_and_utf8() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::new();
+    let mut observer = fixture.observer();
+    let card = binding(&mut observer);
+
+    // 1. Symlinked attribute is refused (O_NOFOLLOW).
+    let secret = fixture.root.path().join("outside-secret");
+    fs::write(&secret, "42\n").unwrap();
+    symlink(&secret, fixture.device.join("gpu_busy_percent")).unwrap();
+    let obs = observer.observe(&card, 1, NOW).unwrap();
+    assert_reading(
+        &obs,
+        "gpu_utilization",
+        "gpu_busy_percent",
+        "%",
+        Err(SampleStatus::Unavailable),
+    );
+    fs::remove_file(fixture.device.join("gpu_busy_percent")).unwrap();
+
+    // 2. FIFO special file is refused without blocking.
+    let fifo = fixture.device.join("gpu_busy_percent");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let obs = observer.observe(&card, 1, NOW).unwrap();
+    assert_reading(
+        &obs,
+        "gpu_utilization",
+        "gpu_busy_percent",
+        "%",
+        Err(SampleStatus::Unavailable),
+    );
+    fs::remove_file(&fifo).unwrap();
+
+    // 3. Directory masquerading as an attribute is refused.
+    fs::create_dir(fixture.device.join("gpu_busy_percent")).unwrap();
+    let obs = observer.observe(&card, 1, NOW).unwrap();
+    assert_reading(
+        &obs,
+        "gpu_utilization",
+        "gpu_busy_percent",
+        "%",
+        Err(SampleStatus::Unavailable),
+    );
+    fs::remove_dir(fixture.device.join("gpu_busy_percent")).unwrap();
+
+    // 4. Invalid UTF-8 bytes are refused.
+    fs::write(fixture.device.join("gpu_busy_percent"), [0xff, 0xfe, b'\n']).unwrap();
+    let obs = observer.observe(&card, 1, NOW).unwrap();
+    assert_reading(
+        &obs,
+        "gpu_utilization",
+        "gpu_busy_percent",
+        "%",
+        Err(SampleStatus::Unavailable),
+    );
+
+    // 5. Exact 4096-byte attribute passes; 4097-byte attribute is refused.
+    let mut exact = vec![b' '; 4094];
+    exact.extend_from_slice(b"77");
+    assert_eq!(exact.len(), 4096);
+    fs::write(fixture.device.join("gpu_busy_percent"), &exact).unwrap();
+    let obs = observer.observe(&card, 1, NOW).unwrap();
+    assert_reading(&obs, "gpu_utilization", "gpu_busy_percent", "%", Ok(77.0));
+
+    exact.insert(0, b' ');
+    assert_eq!(exact.len(), 4097);
+    fs::write(fixture.device.join("gpu_busy_percent"), &exact).unwrap();
+    let obs = observer.observe(&card, 1, NOW).unwrap();
+    assert_reading(
+        &obs,
+        "gpu_utilization",
+        "gpu_busy_percent",
+        "%",
+        Err(SampleStatus::Unavailable),
+    );
+}

@@ -114,3 +114,65 @@ async fn frames_round_trip_and_bounds_precede_allocation() {
     drop(a);
     assert!(read_frame(&mut b).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn frame_boundaries_reject_zero_oversize_and_accept_exact_max_frame() {
+    use std::io::ErrorKind as IoKind;
+
+    // 1. length == 0 is rejected with InvalidData before reading payload.
+    let (mut a, mut b) = duplex(64);
+    a.write_all(&0_u32.to_be_bytes()).await.unwrap();
+    let err = read_frame(&mut b).await.unwrap_err();
+    assert_eq!(err.kind(), IoKind::InvalidData);
+
+    // 2. Exact MAX_FRAME payload round-trips cleanly via write_frame + read_frame.
+    // A JSON string of (MAX_FRAME - 2) ASCII characters encodes to exact MAX_FRAME bytes.
+    let exact = "x".repeat(MAX_FRAME - 2);
+    assert_eq!(serde_json::to_vec(&exact).unwrap().len(), MAX_FRAME);
+    let (mut a, mut b) = duplex(MAX_FRAME + 64);
+    write_frame(&mut a, &exact).await.unwrap();
+    let raw = read_frame(&mut b).await.unwrap().unwrap();
+    assert_eq!(raw.len(), MAX_FRAME);
+    assert_eq!(
+        parse_json(&raw, 4).unwrap(),
+        serde_json::Value::String(exact)
+    );
+
+    // 3. write_frame refuses payloads exceeding MAX_FRAME (MAX_FRAME + 1) without writing bytes.
+    let oversize = "x".repeat(MAX_FRAME - 1);
+    assert_eq!(serde_json::to_vec(&oversize).unwrap().len(), MAX_FRAME + 1);
+    let (mut a, mut b) = duplex(MAX_FRAME + 64);
+    let err = write_frame(&mut a, &oversize).await.unwrap_err();
+    assert_eq!(err.kind(), IoKind::InvalidData);
+    drop(a);
+    assert!(read_frame(&mut b).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn truncated_header_and_payload_return_unexpected_eof() {
+    use std::io::ErrorKind as IoKind;
+
+    // Truncated 1-, 2-, and 3-byte length headers return UnexpectedEof.
+    for len in 1..=3 {
+        let (mut a, mut b) = duplex(64);
+        a.write_all(&[0_u8; 3][..len]).await.unwrap();
+        drop(a);
+        let err = read_frame(&mut b).await.unwrap_err();
+        assert_eq!(err.kind(), IoKind::UnexpectedEof, "header bytes={len}");
+    }
+
+    // Valid length header followed by 0 payload bytes returns UnexpectedEof.
+    let (mut a, mut b) = duplex(64);
+    a.write_all(&16_u32.to_be_bytes()).await.unwrap();
+    drop(a);
+    let err = read_frame(&mut b).await.unwrap_err();
+    assert_eq!(err.kind(), IoKind::UnexpectedEof);
+
+    // Valid length header followed by a partial payload (len - 1 bytes) returns UnexpectedEof.
+    let (mut a, mut b) = duplex(64);
+    a.write_all(&16_u32.to_be_bytes()).await.unwrap();
+    a.write_all(&[b'a'; 15]).await.unwrap();
+    drop(a);
+    let err = read_frame(&mut b).await.unwrap_err();
+    assert_eq!(err.kind(), IoKind::UnexpectedEof);
+}

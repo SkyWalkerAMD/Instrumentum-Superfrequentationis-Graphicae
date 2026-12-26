@@ -6,9 +6,9 @@ mod simulation;
 pub use controls::{clamp_tuning, validate_tuning};
 pub use simulation::{SimAmd, SimAmdFault};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod overdrive;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod sensors;
 #[cfg(target_os = "linux")]
 mod sysfs;

@@ -152,11 +152,14 @@ impl Batch<'_> {
         let supported = api.wide(d, supported_reason);
         for (metric, mask) in [
             ("clock_reason_gpu_idle", 0x01),
+            ("clock_reason_applications_clocks_setting", 0x02),
             ("clock_reason_software_power_cap", 0x04),
             ("clock_reason_hardware_slowdown", 0x08),
+            ("clock_reason_sync_boost", 0x10),
             ("clock_reason_software_thermal_slowdown", 0x20),
             ("clock_reason_hardware_thermal_slowdown", 0x40),
             ("clock_reason_hardware_power_brake", 0x80),
+            ("clock_reason_display_clock_setting", 0x100),
         ] {
             self.direct(
                 "gpu",
@@ -199,6 +202,123 @@ impl Batch<'_> {
                 "count",
                 api.total_ecc_errors(d, kind, lifetime),
             );
+        }
+    }
+
+    fn extended_thresholds(&mut self, api: &Api, d: Device) {
+        for (metric, threshold) in [
+            ("memory_max_temperature_threshold", 2),
+            ("gpu_max_temperature_threshold", 3),
+            ("acoustic_min_temperature_threshold", 4),
+            ("acoustic_current_temperature_threshold", 5),
+            ("acoustic_max_temperature_threshold", 6),
+        ] {
+            self.direct(
+                "gpu",
+                metric,
+                "C",
+                api.indexed(d, "nvmlDeviceGetTemperatureThreshold", threshold)
+                    .map(f64::from),
+            );
+        }
+    }
+
+    fn extended_power(&mut self, api: &Api, d: Device) {
+        let bounds = api
+            .pair(d, "nvmlDeviceGetPowerManagementLimitConstraints")
+            .and_then(|(min, max)| {
+                if min <= max {
+                    Ok((min, max))
+                } else {
+                    Err(bad("invalid NVML power limit constraints"))
+                }
+            });
+        self.direct(
+            "gpu",
+            "power_limit_min",
+            "mW",
+            bounds.clone().map(|(min, _)| f64::from(min)),
+        );
+        self.direct(
+            "gpu",
+            "power_limit_max",
+            "mW",
+            bounds.map(|(_, max)| f64::from(max)),
+        );
+        self.direct(
+            "gpu",
+            "power_limit_default",
+            "mW",
+            api.scalar(d, "nvmlDeviceGetPowerManagementDefaultLimit")
+                .map(f64::from),
+        );
+        self.direct(
+            "gpu",
+            "total_energy_consumption",
+            "mJ",
+            api.total_energy_mj(d),
+        );
+    }
+
+    fn extended_clocks(&mut self, api: &Api, d: Device) {
+        for (channel, domain) in [("sm", 1), ("video", 3)] {
+            self.direct(
+                channel,
+                "clock",
+                "MHz",
+                api.indexed(d, "nvmlDeviceGetClockInfo", domain)
+                    .map(f64::from),
+            );
+        }
+        for (channel, domain) in [("graphics", 0), ("sm", 1), ("memory", 2)] {
+            self.direct(
+                channel,
+                "max_clock",
+                "MHz",
+                api.indexed(d, "nvmlDeviceGetMaxClockInfo", domain)
+                    .map(f64::from),
+            );
+        }
+    }
+
+    fn bar1_memory(&mut self, api: &Api, d: Device) {
+        let bar1 = api.bar1_memory(d);
+        self.direct(
+            "memory",
+            "bar1_total",
+            "bytes",
+            bar1.clone().map(|v| v.total as f64),
+        );
+        self.direct(
+            "memory",
+            "bar1_used",
+            "bytes",
+            bar1.clone().map(|v| v.used as f64),
+        );
+        self.direct("memory", "bar1_free", "bytes", bar1.map(|v| v.free as f64));
+    }
+
+    fn pcie_link(&mut self, api: &Api, d: Device) {
+        for (metric, unit, symbol) in [
+            (
+                "current_link_generation",
+                "gen",
+                "nvmlDeviceGetCurrPcieLinkGeneration",
+            ),
+            (
+                "max_link_generation",
+                "gen",
+                "nvmlDeviceGetMaxPcieLinkGeneration",
+            ),
+            (
+                "current_link_width",
+                "lanes",
+                "nvmlDeviceGetCurrPcieLinkWidth",
+            ),
+            ("max_link_width", "lanes", "nvmlDeviceGetMaxPcieLinkWidth"),
+            ("replay_counter", "count", "nvmlDeviceGetPcieReplayCounter"),
+        ] {
+            self.direct("pcie", metric, unit, api.scalar(d, symbol).map(f64::from));
         }
     }
 }
@@ -266,6 +386,9 @@ impl SampleClock {
                     .map(f64::from),
             );
         }
+        if extended {
+            b.extended_thresholds(api, d);
+        }
         let reason = if api.has("nvmlDeviceGetCurrentClocksEventReasons") {
             "nvmlDeviceGetCurrentClocksEventReasons"
         } else {
@@ -289,6 +412,9 @@ impl SampleClock {
         ] {
             b.direct("gpu", metric, "mW", api.scalar(d, name).map(f64::from));
         }
+        if extended {
+            b.extended_power(api, d);
+        }
         b.direct(
             "gpu",
             "pstate",
@@ -311,6 +437,9 @@ impl SampleClock {
                     .map(f64::from),
             );
         }
+        if extended {
+            b.extended_clocks(api, d);
+        }
         let mem = api.memory(d);
         b.direct("memory", "total", "bytes", mem.clone().map(|v| v.0 as f64));
         b.direct("memory", "used", "bytes", mem.clone().map(|v| v.1 as f64));
@@ -323,6 +452,9 @@ impl SampleClock {
                     .ok_or_else(|| IsgError::unsupported("reserved memory requires NVML memory v2"))
             }),
         );
+        if extended {
+            b.bar1_memory(api, d);
+        }
         let util = api.utilization(d);
         b.direct(
             "gpu",
@@ -362,6 +494,9 @@ impl SampleClock {
                 api.indexed(d, "nvmlDeviceGetPcieThroughput", counter)
                     .map(f64::from),
             );
+        }
+        if extended {
+            b.pcie_link(api, d);
         }
         for f in &caps.fans {
             let c = format!("fan{}", f.index);
@@ -420,5 +555,114 @@ impl SampleClock {
             );
         }
         (b.samples, b.lost)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_time_rejects_nonpositive_future_and_preboot_timestamps() {
+        let valid = FieldTime {
+            sample_us: 1_000_000,
+            wall_us: Some(1_020_000),
+            boot_ns: Some(50_000_000),
+        };
+        assert_eq!(valid.collected(), Some(30_000_000));
+
+        let future = FieldTime {
+            sample_us: 1_020_001,
+            wall_us: Some(1_020_000),
+            boot_ns: Some(50_000_000),
+        };
+        assert_eq!(future.collected(), None);
+
+        let negative = FieldTime {
+            sample_us: -1,
+            wall_us: Some(1_020_000),
+            boot_ns: Some(50_000_000),
+        };
+        assert_eq!(negative.collected(), None);
+
+        let before_boot = FieldTime {
+            sample_us: 1_000,
+            wall_us: Some(1_020_000),
+            boot_ns: Some(50_000_000),
+        };
+        assert_eq!(before_boot.collected(), None);
+
+        let missing_clocks = FieldTime {
+            sample_us: 1_000_000,
+            wall_us: None,
+            boot_ns: Some(50_000_000),
+        };
+        assert_eq!(missing_clocks.collected(), None);
+    }
+
+    #[test]
+    fn batch_emit_handles_field_time_regressions_and_dedup() {
+        let mut clock = SampleClock::default();
+        let id = DeviceIdentity {
+            bdf: "0000:21:00.0".parse().unwrap(),
+            uuid: "GPU-sensor-time-test".into(),
+            name: "Synthetic GPU".into(),
+            generation: 1,
+        };
+        let mut batch = Batch {
+            clocks: &mut clock,
+            id: &id,
+            epoch: 3,
+            samples: Vec::new(),
+            lost: None,
+        };
+        let base = FieldTime {
+            sample_us: 1_000_000,
+            wall_us: Some(1_020_000),
+            boot_ns: Some(50_000_000),
+        };
+        batch.emit("gpu", "power_instant", "mW", Ok(120_000.0), Some(base));
+        // Equal timestamp reuses the previous reading and sequence.
+        batch.emit("gpu", "power_instant", "mW", Ok(999_000.0), Some(base));
+        // Zero, negative, backwards, and future timestamps report UnknownTime.
+        for bad_us in [0, -50, 999_999, 1_050_000] {
+            batch.emit(
+                "gpu",
+                "power_instant",
+                "mW",
+                Ok(130_000.0),
+                Some(FieldTime {
+                    sample_us: bad_us,
+                    ..base
+                }),
+            );
+        }
+        // Strictly advancing timestamp bumps sequence and updates value.
+        batch.emit(
+            "gpu",
+            "power_instant",
+            "mW",
+            Ok(140_000.0),
+            Some(FieldTime {
+                sample_us: 1_010_000,
+                ..base
+            }),
+        );
+
+        assert_eq!(batch.samples[0].status, SampleStatus::Ok);
+        assert_eq!(batch.samples[0].sample_seq, Some(1));
+        assert_eq!(batch.samples[0].value, Some(120_000.0));
+        assert_eq!(batch.samples[1].sample_seq, Some(1));
+        assert_eq!(batch.samples[1].value, Some(120_000.0));
+        for row in &batch.samples[2..6] {
+            assert_eq!(row.status, SampleStatus::UnknownTime);
+            assert_eq!(row.time_basis, TimeBasis::Unknown);
+            assert_eq!(row.value, None);
+            assert_eq!(row.collected_at_mono_ns, None);
+        }
+        assert_eq!(batch.samples[6].status, SampleStatus::Ok);
+        assert_eq!(batch.samples[6].sample_seq, Some(2));
+        assert_eq!(batch.samples[6].value, Some(140_000.0));
+        assert_eq!(batch.samples[6].collected_at_mono_ns, Some(40_000_000));
     }
 }

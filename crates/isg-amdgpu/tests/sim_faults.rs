@@ -974,3 +974,147 @@ fn physical_amd_observer_remains_strictly_read_only_and_isolated_from_sim_faults
         }
     }
 }
+
+#[test]
+fn sim_amd_observe_mirrors_physical_telemetry_and_supports_arbitrary_stale_metrics() {
+    let mut device = SimAmd::new(42);
+    let obs = device.observe(3, 1_000_000);
+    obs.validate().unwrap();
+    assert_eq!(obs.readings.len(), 43);
+
+    // Verify all newly mirrored physical amdgpu-sysfs + overdrive observation channels.
+    for (channel, metric, unit, expected) in [
+        ("idle", "gpu_utilization", "%", 0.0),
+        ("memory", "memory_utilization", "%", 0.0),
+        ("memory", "vram_used", "bytes", 536_870_912.0),
+        ("memory", "vram_total", "bytes", 17_179_869_184.0),
+        ("edge", "gpu_temperature", "C", 38.0),
+        ("junction", "hotspot_temperature", "C", 46.0),
+        ("mem", "memory_temperature", "C", 42.0),
+        ("power", "power_instant", "W", 28.5),
+        ("power", "power_average", "W", 28.0),
+        ("power", "power_limit", "W", 300.0),
+        ("power", "power_limit_min", "W", 220.0),
+        ("power", "power_limit_max", "W", 345.0),
+        ("power", "power_limit_default", "W", 300.0),
+        ("pcie", "pcie_current_link_speed", "GT/s", 16.0),
+        ("pcie", "pcie_current_link_width", "lanes", 16.0),
+        ("pcie", "pcie_max_link_speed", "GT/s", 16.0),
+        ("pcie", "pcie_max_link_width", "lanes", 16.0),
+        ("fan", "fan_pwm_setting", "PWM", 0.0),
+        ("voltage", "voltage_input", "mV", 785.0),
+        ("tuning", "core_clock_range_min", "MHz", 300.0),
+        ("tuning", "core_clock_range_max", "MHz", 3000.0),
+        ("tuning", "voltage_offset_range_min", "mV", -150.0),
+        ("tuning", "voltage_offset_range_max", "mV", 50.0),
+        ("tuning", "fan_temperature_range_min", "C", 20.0),
+        ("tuning", "fan_temperature_range_max", "C", 100.0),
+        ("tuning", "fan_duty_range_min", "%", 0.0),
+        ("tuning", "fan_duty_range_max", "%", 100.0),
+        ("fan_curve", "fan_curve_point_count", "points", 5.0),
+    ] {
+        let r = sample(&obs, channel, metric);
+        assert_eq!(r.key.unit, unit, "{channel}/{metric}");
+        assert_eq!(r.status, SampleStatus::Ok, "{channel}/{metric}");
+        assert_eq!(r.value, Some(expected), "{channel}/{metric}");
+    }
+    // Preserved Unsupported channels per docs/V04-AMD.md.
+    assert_eq!(
+        sample(&obs, "clock_sensor", "graphics_clock").status,
+        SampleStatus::Unsupported
+    );
+    assert_eq!(
+        sample(&obs, "tachometer", "fan_speed").status,
+        SampleStatus::Unsupported
+    );
+
+    // Temperature injection updates edge, hotspot, and memory temperatures coherently.
+    device
+        .inject(SimAmdFault::Temperature { c: 70 }, 0)
+        .unwrap();
+    let warm = device.observe(3, 1_100_000);
+    assert_eq!(sample(&warm, "edge", "gpu_temperature").value, Some(70.0));
+    assert_eq!(
+        sample(&warm, "junction", "hotspot_temperature").value,
+        Some(78.0)
+    );
+    assert_eq!(sample(&warm, "mem", "memory_temperature").value, Some(74.0));
+
+    // Individual stale injection works for ANY live emitted metric without affecting siblings.
+    for (channel, metric) in [
+        ("junction", "hotspot_temperature"),
+        ("memory", "vram_used"),
+        ("power", "power_average"),
+        ("pcie", "pcie_current_link_speed"),
+        ("voltage", "voltage_input"),
+        ("tuning", "core_clock_range_max"),
+        ("fan_curve", "fan_curve_point_count"),
+        ("fan_curve/2", "configured_fan_duty"),
+    ] {
+        device.inject(SimAmdFault::ClearFaults, 0).unwrap();
+        device
+            .inject(
+                SimAmdFault::Stale {
+                    metric: metric.into(),
+                },
+                0,
+            )
+            .unwrap();
+        let stale = device.observe(3, 1_200_000);
+        stale.validate().unwrap();
+        let target = sample(&stale, channel, metric);
+        assert_eq!(target.status, SampleStatus::Timeout, "{metric}");
+        assert_eq!(target.value, None, "{metric}");
+        assert_eq!(target.sample_seq, None, "{metric}");
+        assert_eq!(target.collected_at_mono_ns, None, "{metric}");
+        assert_eq!(
+            sample(&stale, "edge", "gpu_temperature").status,
+            SampleStatus::Ok
+        );
+    }
+
+    // "all" marks every live channel Timeout while keeping graphics_clock and fan_speed Unsupported.
+    device.inject(SimAmdFault::ClearFaults, 0).unwrap();
+    device
+        .inject(
+            SimAmdFault::Stale {
+                metric: "all".into(),
+            },
+            0,
+        )
+        .unwrap();
+    let all_stale = device.observe(3, 1_300_000);
+    all_stale.validate().unwrap();
+    for r in &all_stale.readings {
+        if matches!(r.key.metric.as_str(), "graphics_clock" | "fan_speed") {
+            assert_eq!(r.status, SampleStatus::Unsupported, "{}", r.key.metric);
+        } else {
+            assert_eq!(r.status, SampleStatus::Timeout, "{}", r.key.metric);
+            assert_eq!(r.value, None, "{}", r.key.metric);
+        }
+    }
+
+    // Missing and malformed capabilities propagate Unsupported / Unavailable onto *_range_* readings.
+    device.inject(SimAmdFault::ClearFaults, 0).unwrap();
+    let mut caps = device.read(&read_req(&device)).unwrap().capabilities;
+    caps.voltage_offset_mv = None;
+    caps.core_max_mhz = Some(AmdRange {
+        min: 2500,
+        max: 500,
+        step: Some(25),
+        step_origin: Some(500),
+    });
+    device
+        .inject(SimAmdFault::AmdTuningCaps { capabilities: caps }, 0)
+        .unwrap();
+    let cap_obs = device.observe(3, 1_400_000);
+    cap_obs.validate().unwrap();
+    assert_eq!(
+        sample(&cap_obs, "tuning", "voltage_offset_range_min").status,
+        SampleStatus::Unsupported
+    );
+    assert_eq!(
+        sample(&cap_obs, "tuning", "core_clock_range_max").status,
+        SampleStatus::Unavailable
+    );
+}

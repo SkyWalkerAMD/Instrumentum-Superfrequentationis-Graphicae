@@ -73,10 +73,13 @@ def decisions():
         (SIMULATOR, BROKER, "process", "sigchld", "ptrace signal sigkill"),
         (SIMULATOR, BROKER, "fd", "use", ""),
         (SIMULATOR, BROKER, "fifo_file", "getattr read write", "create"),
+        (HARDWARE, "device_t", "dir", "getattr open read search", "add_name remove_name write"),
+        (HARDWARE, "etc_t", "dir", "getattr open read search", "add_name remove_name write"),
         (HARDWARE, "etc_t", "lnk_file", "getattr read", ""),
         (HARDWARE, "etc_t", "file", "getattr open read", "append create setattr unlink write"),
         (HARDWARE, "sysfs_t", "lnk_file", "getattr read", ""),
         (HARDWARE, "sysfs_t", "file", "getattr open read", "append setattr write"),
+        (HARDWARE, "udev_var_run_t", "dir", "getattr open read search", "add_name remove_name write"),
         (HARDWARE, "udev_var_run_t", "file", "getattr open read", "append setattr write"),
         # EL8 assigns this type to primary and render nodes. PrivateDevices
         # and the literal bind/DeviceAllow lists in the service select minors.

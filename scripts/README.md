@@ -1,6 +1,6 @@
 # Linux 发布与验收
 
-以下命令从源码根目录运行，输出目录放在源码树外。五个发布程序 `isgd`、`isgctl`、`isg-sim`、`isg-gui`、`isg-compute-worker` 在原生 Rocky Linux 8 x86_64 中各构建两次。CI 使用官方 Rust 1.100.1 GNU 工具链，在 Ubuntu runner 上获取工具链和锁定的 crate，再由 Rocky 8 的 glibc 和 GCC 完成编译、链接与装载。
+以下命令从源码根目录运行，输出目录放在源码树外。五个发布程序 `isgd`、`isgctl`、`isg-sim`、`isg-gui`、`isg-compute-worker` 在原生 Rocky Linux 8 x86_64 中各构建两次。CI 使用官方 Rust 1.100.1 GNU 工具链，在 Ubuntu runner 上获取工具链和锁定的 crate，再由 Rocky 8 的 glibc 和 GCC 完成编译、链接与装载；并行 `msrv` 作业同时以 Rust `1.89.0` 执行 `cargo +1.89.0 check --locked --offline` 验证最低支持 Rust 版本兼容性。本目录同时提供构建前／打包态静态门禁与实卡回执门禁：`check-systemd-units.py`、`check-udev-rules.py`、`check-shader.py`、`check-package-split.py`、`check-physical-gpu-receipt.py`、`test-rpm-pre-hygiene.sh` 与 `test-deb-postinst-hygiene.sh`（配套离线单元／变异测试见[测试说明](../tests/README.md)）。
 
 ```sh
 # Rocky 8，配置 GNU Rust 工具链并启用 powertools，以获取桌面开发包。
@@ -65,7 +65,9 @@ bash packaging/deb/build.sh /tmp/isg-release /tmp/isg-deb
 bash packaging/rpm/build.sh /tmp/isg-release /tmp/isg-rpm
 ```
 
-两个入口均输出 `isg` 与 `isg-gui`，第三个参数可指定上游版本，默认读取 Cargo.toml。`isg` 安装 `/usr/sbin/isgd`、`/usr/bin/isgctl`、`/usr/bin/isg-sim` 和 `/usr/libexec/isg/isg-compute-worker`，并提供 systemd 单元、udev 规则与各发行版适用的策略。公共控制套接字是 `/run/isg/isgd.sock`。`isg-compute.socket` 在 `/run/isg-compute/worker.sock` 接受私有连接，每个连接激活一个 `isg-compute@.service`。初装创建 `isg-admin` 系统组和 `isg-compute` 专用系统账户，服务由管理员按需启用。`/usr/share/isg/sim.conf` 可配合 isg-sim.service 启动独立虚拟设备。保留文档的系统还可从 `/usr/share/doc/isg/sim.conf` 读取相同模板。`isg-gui` 精确依赖同版核心，包含普通用户桌面程序 `/usr/bin/isg-gui`、Desktop Entry、SVG 图标及 AppStream 元数据。各包附带对应的第三方授权说明。卸包保留持久状态和授权组。
+两个入口均输出 `isg` 与 `isg-gui`，第三个参数可指定上游版本，默认读取 Cargo.toml，且在构包阶段均执行 `check-systemd-units.py`、`check-udev-rules.py` 与 `packaging/desktop/check.py --installed-root` 静态门禁。`isg` 安装 `/usr/sbin/isgd`、`/usr/bin/isgctl`、`/usr/bin/isg-sim` 和 `/usr/libexec/isg/isg-compute-worker`，并提供 systemd 单元、udev 规则、默认不启用的 `/usr/share/isg/compute-video-group.conf`（`0.5.0` 起）与各发行版适用的策略。公共控制套接字是 `/run/isg/isgd.sock`。`isg-compute.socket` 在 `/run/isg-compute/worker.sock` 接受私有连接，每个连接激活一个 `isg-compute@.service`。初装创建 `isg-admin` 系统组和 `isg-compute` 专用系统账户，服务由管理员按需启用。`/usr/share/isg/sim.conf` 可配合 isg-sim.service 启动独立虚拟设备。保留文档的系统还可从 `/usr/share/doc/isg/sim.conf` 读取相同模板。`isg-gui` 精确依赖同版核心，包含普通用户桌面程序 `/usr/bin/isg-gui`、Desktop Entry、SVG 图标及 AppStream 元数据。各包附带对应的第三方授权说明。卸包保留持久状态和授权组。
+
+账户卫生负向变异测试分别由 `scripts/test-rpm-pre-hygiene.sh`（Rocky 8/9/10 RPM `%pre`）与 `scripts/test-deb-postinst-hygiene.sh`（Ubuntu 22/24/26 DEB `DEBIAN/postinst` `configure_identity()`，在 `EXIT` 时恢复 `/etc/{passwd,group,shadow,gshadow}`）执行。实卡硬件验收回执（`physical-gpu-receipt.v1`）在归档前通过 `python3 -B scripts/check-physical-gpu-receipt.py <receipt.json>` 校验模式与隐私门禁。[RPM 卫生测试](test-rpm-pre-hygiene.sh) · [DEB 卫生测试](test-deb-postinst-hygiene.sh) · [实卡回执校验](check-physical-gpu-receipt.py)
 
 `git ls-files -z | python3 scripts/source-archive.py /tmp/isg-src.tar.gz` 按固定顺序、权限和零时间戳生成源码包。所有 `.sh`、DEB 维护脚本及含有效解释器 shebang 的文件使用 0755，其余文件使用 0644。文件清单包含项目缓存、临时测试目录或虚拟机镜像时，脚本会中止。
 
@@ -99,18 +101,19 @@ sudo python3 -B scripts/rehearse-v04.py --run --target ubuntu24.04 --work-dir /v
 
 ### v0.5 参数化四目标离线演练（`rehearse-release.py`）
 
-`scripts/rehearse-v04.py` 保持为固定 `--candidate-version 0.4.0` 与 `--baseline-version 0.3.0` 的向后兼容封装，用于原版 `v0.4.0`（`d1ff6b9`）复验。面向 `v0.5.0` 预发布候选包及后续版本时，使用参数化入口 `scripts/rehearse-release.py`：默认从 `Cargo.toml` 读取 `--candidate-version`（当前 `0.5.0`），默认 `--baseline-version` 为 `0.4.0`（内置 `0.4.0` 清单摘要 `6d84ea3a4d296f01bf4dd14ed1dbb8601594dfae74f2dce75ae9d93e963cb3e9` 与 `isgctl` 摘要 `20ed51d5aad7a0800981a6fd75bb86d09ced5d90e8bd8192015cc9fd457a1742`，运行 `tests/v04_e2e.py` 时传入 `ISG_V04_CTL`），同时支持 `--baseline-version 0.3.0`（注入 `ISG_V03_CTL`）及自定义 `--baseline-sha256`／`--old-ctl-sha256` 与 `--installed-scope-test-bin`。主目录参数为 `--release-dir` 与 `--work-dir`（兼容 `--bundle-dir`／`--out-dir` 别名），默认暂存路径为 `/staging/v<candidate>/{bundle,rpm,deb}` 与 `/staging/v<baseline>`。[参数化预演脚本](rehearse-release.py) · [0.5 预发布说明](../docs/V05-PRERELEASE-NOTES.md)
+`scripts/rehearse-v04.py` 保持为固定 `--candidate-version 0.4.0` 与 `--baseline-version 0.3.0` 的向后兼容封装，用于原版 `v0.4.0`（`d1ff6b9`）复验。面向 `v0.5.0` 预发布候选包及后续版本时，使用参数化入口 `scripts/rehearse-release.py`：默认从 `Cargo.toml` 读取 `--candidate-version`（当前 `0.5.0`），默认 `--baseline-version` 为 `0.4.0`（内置 `0.4.0` 清单摘要 `6d84ea3a4d296f01bf4dd14ed1dbb8601594dfae74f2dce75ae9d93e963cb3e9` 与 `isgctl` 摘要 `20ed51d5aad7a0800981a6fd75bb86d09ced5d90e8bd8192015cc9fd457a1742`，运行 `tests/v04_e2e.py` 时传入 `ISG_V04_CTL`），同时支持 `--baseline-version 0.3.0`（注入 `ISG_V03_CTL`）、自定义 `--baseline-sha256`／`--old-ctl-sha256`、`--installed-scope-test-bin` 以及可选 `--candidate-sha256 <PATH>`（在 `--plan`、`--preflight` 与 `--run` 中校验暂存候选 RPM/DEB 清单摘要；`--run` 同时在安装前校验 DEB 载荷中的 `isg-compute@.service` 与 `>= 0.5.0` 时的 `usr/share/isg/compute-video-group.conf`）。主目录参数为 `--release-dir` 与 `--work-dir`（兼容 `--bundle-dir`／`--out-dir` 别名），默认暂存路径为 `/staging/v<candidate>/{bundle,rpm,deb}` 与 `/staging/v<baseline>`。CI 的 `assets` 作业会在最终构建产物上对 `0.4.0` 与 `0.3.0` 两个基线实际运行 `--preflight --candidate-sha256`。[参数化预演脚本](rehearse-release.py) · [0.5 预发布说明](../docs/V05-PRERELEASE-NOTES.md)
 
 ```sh
 # 查看默认 v0.4.0 -> 0.5.0 -> v0.4.0 或 v0.3.0 -> 0.5.0 -> v0.3.0 计划
 python3 -B scripts/rehearse-release.py --plan
 python3 -B scripts/rehearse-release.py --plan --candidate-version 0.5.0 --baseline-version 0.3.0
 
-# 暂存机只读预检（可加 --target <目标> 与 --installed-scope-test-bin <ELF>）
+# 暂存机只读预检（可加 --target <目标>、--candidate-sha256 <SHA256SUMS> 与 --installed-scope-test-bin <ELF>）
 python3 -B scripts/rehearse-release.py --preflight \
     --candidate-version 0.5.0 --baseline-version 0.4.0 \
     --release-dir /staging/v0.5.0/bundle --rpm-dir /staging/v0.5.0/rpm \
-    --deb-dir /staging/v0.5.0/deb --baseline-dir /staging/v0.4.0
+    --deb-dir /staging/v0.5.0/deb --baseline-dir /staging/v0.4.0 \
+    --candidate-sha256 /staging/v0.5.0/SHA256SUMS
 ```
 
 可另外以普通账户在装有 CPU Vulkan ICD 的原生 Linux 上验证实际提交和读回。设 `ISG_BINDIR` 为已校验的五个发布程序所在目录，按平台选择以下一条命令。Rocky 8.10 的两个 Mesa 变量只传给本次软件验证进程。结果记录为软件 Vulkan 验证。[计算工作进程](../docs/V04-COMPUTE-WORKER.md)
@@ -131,28 +134,28 @@ RH_SW_VULKAN=1 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
 ```sh
 # 完整 Ubuntu VM，PID 1 为 systemd，安装 dbus-daemon、python3-dbus、python3-gi、util-linux。
 sudo env ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh deb /tmp/isg-release /tmp/isg-deb/isg_0.5.0-1_amd64.deb /tmp/isg-deb/isg-gui_0.5.0-1_amd64.deb \
-    --upgrade-from /tmp/previous/isg_0.3.0-1_ubuntu24.04_amd64.deb \
-    --upgrade-from-gui /tmp/previous/isg-gui_0.3.0-1_ubuntu24.04_amd64.deb --systemd
+    --upgrade-from /tmp/previous/isg_0.4.0-1_ubuntu24.04_amd64.deb \
+    --upgrade-from-gui /tmp/previous/isg-gui_0.4.0-1_ubuntu24.04_amd64.deb --systemd
 
 # 已装齐依赖的 Rocky 容器用户态。
 ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.5.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.5.0-1.el8.x86_64.rpm \
-    --upgrade-from /tmp/previous/isg-0.3.0-1.el8.x86_64.rpm \
-    --upgrade-from-gui /tmp/previous/isg-gui-0.3.0-1.el8.x86_64.rpm
+    --upgrade-from /tmp/previous/isg-0.4.0-1.el8.x86_64.rpm \
+    --upgrade-from-gui /tmp/previous/isg-gui-0.4.0-1.el8.x86_64.rpm
 
 # UBI 8 / 9 / 10，从本版的公开仓获取依赖，再离线安装并验收 RPM。
 bash scripts/test-ubi.sh /tmp/isg-release /tmp/isg-rpm/isg-0.5.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.5.0-1.el8.x86_64.rpm \
-    --upgrade-from /tmp/previous/isg-0.3.0-1.el8.x86_64.rpm \
-    --upgrade-from-gui /tmp/previous/isg-gui-0.3.0-1.el8.x86_64.rpm
+    --upgrade-from /tmp/previous/isg-0.4.0-1.el8.x86_64.rpm \
+    --upgrade-from-gui /tmp/previous/isg-gui-0.4.0-1.el8.x86_64.rpm
 
 # 已注册、SELinux Enforcing 的完整 RHEL VM，PID 1 为 systemd。
 sudo env ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.5.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.5.0-1.el8.x86_64.rpm \
-    --upgrade-from /tmp/previous/isg-0.3.0-1.el8.x86_64.rpm \
-    --upgrade-from-gui /tmp/previous/isg-gui-0.3.0-1.el8.x86_64.rpm --enforcing
+    --upgrade-from /tmp/previous/isg-0.4.0-1.el8.x86_64.rpm \
+    --upgrade-from-gui /tmp/previous/isg-gui-0.4.0-1.el8.x86_64.rpm --enforcing
 ```
 
-升级输入取自已核验 `SHA256SUMS` 的 0.4.0 或 0.3.0（亦兼容历史 0.2.0）正式核心包与桌面包（将上例 `--upgrade-from`／`--upgrade-from-gui` 替换为对应 `0.4.0` 包即可执行 `v0.4.0 -> 0.5.0 -> v0.4.0`）。测试用旧程序在模拟设备上保存配置并选择启动槽位，以原生包管理器同时升级已装的核心和 GUI，再核对持久状态、管理员配置的内容和权限、授权组 GID 以及新程序的读回结果。启用 systemd 验收时，升级期间保持模拟后端的 drop-in 和两个活动服务，核验新进程正在运行已安装的 ELF。脚本随后独立安装和移除 GUI，降级到原来的正式包对并重开配置：降级回 0.3.0 时核对旧提供者入口字节以及工作进程、计算单元、`compute-video-group.conf` 与私有套接字的清理；降级回 0.4.0 时则核对原 0.4.0 提供者入口与计算工作进程恢复、`compute-video-group.conf` 已被移除且 `isg-compute.socket` 保持活动，最后验证卸载、核心重新安装和再次卸载。EL Enforcing 还核对已加载策略对被动 HID、提供者套接字和输入文件的访问决定。
+升级输入取自已核验 `SHA256SUMS` 的 0.4.0 或 0.3.0（亦兼容历史 0.2.0）正式核心包与桌面包（将上例 `--upgrade-from`／`--upgrade-from-gui` 替换为对应 `0.3.0` 包即可验证 `v0.3.0 -> 0.5.0 -> v0.3.0` 的 `< 0.4.0` 降级触发回归）。测试用旧程序在模拟设备上保存配置并选择启动槽位，以原生包管理器同时升级已装的核心和 GUI，再核对持久状态、管理员配置的内容和权限、授权组 GID 以及新程序的读回结果。启用 systemd 验收时，升级期间保持模拟后端的 drop-in 和两个活动服务，核验新进程正在运行已安装的 ELF。脚本随后独立安装和移除 GUI，降级到原来的正式包对并重开配置：降级回 0.3.0 时核对旧提供者入口字节以及工作进程、计算单元、`compute-video-group.conf` 与私有套接字的清理；降级回 0.4.0 时则核对原 0.4.0 提供者入口与计算工作进程恢复、`compute-video-group.conf` 已被移除且 `isg-compute.socket` 保持活动，最后验证卸载、核心重新安装和再次卸载。EL Enforcing 还核对已加载策略对被动 HID、提供者套接字和输入文件的访问决定。
 
-完整 systemd 主机通过私有套接字实际激活计算工作进程，核对内核对端凭据、沙箱属性和断开连接后的进程退出。随后启动手册中的回放提供者，检查包内受限入口的进程身份、握手、16 项已轮询的遥测源，以及合成数据的 `stale` 标记。每个整机测试独占本机的软件包数据库、测试账户和服务配置。[安装态计算检查](test-installed-compute.py) · [安装态提供者检查](test-installed-provider.sh)
+完整 systemd 主机通过私有套接字实际激活计算工作进程，核对内核对端凭据、沙箱属性和断开连接后的进程退出；在 Ubuntu 24.04 `--systemd` CI 作业中，还会实测将 `/usr/share/isg/compute-video-group.conf` 临时安装至 `/run/systemd/system/isg-compute@.service.d/video-group.conf` 后默认 `test-installed-compute.py` 闭环失败、`--allow-video-group` 通过，以及移除后恢复默认通过。随后启动手册中的回放提供者，检查包内受限入口的进程身份、握手、16 项已轮询的遥测源，以及合成数据的 `stale` 标记。每个整机测试独占本机的软件包数据库、测试账户和服务配置。[安装态计算检查](test-installed-compute.py) · [安装态提供者检查](test-installed-provider.sh)
 
 Enforcing 验收覆盖基线安装至最终卸载，要求内核审计启用、起止丢失计数均为零。默认要求原始 AVC 与 USER_AVC 均为零。Rocky 8 事务窗口仅接受发行版系统 D-Bus 进程发出的精确 policyload 通知。逐条记录将原文、UTC、序号与已成功的具名事务、内核策略加载和实际加载进程关联。另行记录当前候选版（如 0.5.0；兼容 0.4.0）控制器重启，再从已在线的模拟设备和插件读取至少 15 秒。历史 0.2.0 基线在此步骤前还会撤销临时 NSS 兼容模块。独立稳态窗口要求原始 AVC、USER_AVC、策略重载和丢失计数均为零。`test-package-audit.py` 支持 `--candidate-version`（默认读取 `Cargo.toml`）与 `--baseline-version`（支持 `0.2.0`、`0.3.0`、`0.4.0` 等），由 `test-package.sh` 按待测包版本自动传入。脚本打印证据目录，可用 `ISG_PACKAGE_AUDIT_DIR` 指定其上级目录。目录包含按时间抓取的完整原始事件、边界标记和实时策略状态。[生命周期审计](test-package-audit.py)
 

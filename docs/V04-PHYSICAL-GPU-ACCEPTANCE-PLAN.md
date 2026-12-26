@@ -1,10 +1,10 @@
 # ISG v0.4.0 实体 GPU（NVIDIA / AMD）分阶段验收方案
 
 > **制定日期**：`2026-12-25`（JST，Asia/Tokyo）
-> **验收基线**：正式发布标签 `v0.4.0`（提交 `d1ff6b9b783dd977ac7f215d55495eef3990ee88`，简称 `d1ff6b9`）
+> **验收基线**：正式发布标签 `v0.4.0`（提交 `d1ff6b9b783dd977ac7f215d55495eef3990ee88`，简称 `d1ff6b9`）；若在完成原版 `v0.4.0` 基线采证后使用本分支 `v0.5.0` 预发布候选包执行整改复测（回执 `baseline_policy: "post-v0.4.0-remediated"`），请结合 [0.5 预发布说明](V05-PRERELEASE-NOTES.md) 与 [硬件验收总则](HARDWARE-ACCEPTANCE.md) 中的 `0.5.0` 自动化路径与阻塞清单。
 > **执行原则（原版 v0.4.0 基线优先）**：先在**未修改原版 `v0.4.0` 正式包**上分阶段采集实体 NVIDIA 与 AMD GPU 的只读遥测、授权 `vulkan_hardware` 计算基线与真实阻断／审计回执，完成脱敏归档后再评估任何发布后整改；严禁为凑通过而临时关闭 SELinux、篡改系统单元、绕过包权限检查，或拿模拟器／软件 Vulkan 记录替代实卡签收。
 
-[NVIDIA 规格](V04-NVIDIA.md) · [AMD 规格](V04-AMD.md) · [GPU 与计算协议](V04-GPU-COMPUTE-SPEC.md) · [计算工作进程](V04-COMPUTE-WORKER.md) · [打包与安全基线](V04-PACKAGING.md) · [CLI 手册](V04-CLI.md) · [硬件验收总则](HARDWARE-ACCEPTANCE.md) · [发布后整改设计](V04-POST-RELEASE-REMEDIATION-DESIGN.md) · [0.4 交接与净室审计](audits/10-v04-handoff-and-cleanroom-audit.md)
+[NVIDIA 规格](V04-NVIDIA.md) · [AMD 规格](V04-AMD.md) · [GPU 与计算协议](V04-GPU-COMPUTE-SPEC.md) · [计算工作进程](V04-COMPUTE-WORKER.md) · [打包与安全基线](V04-PACKAGING.md) · [CLI 手册](V04-CLI.md) · [硬件验收总则](HARDWARE-ACCEPTANCE.md) · [发布后整改设计](V04-POST-RELEASE-REMEDIATION-DESIGN.md) · [0.5 预发布说明](V05-PRERELEASE-NOTES.md) · [0.4 交接与净室审计](audits/10-v04-handoff-and-cleanroom-audit.md)
 
 ## 目录
 
@@ -1459,7 +1459,10 @@ Phase A2 结束后立即保存 `sudo journalctl -u isgd.service -u isg-compute.s
 #!/usr/bin/env bash
 # 严格只读：采集脱敏 provenance 与 hardware_driver JSON 片段。
 # BDF 仅在内存中用于定位 sysfs 与 nvidia-smi，绝不输出到脱敏 JSON。
-# 可选：将 CORE_PKG_PATH / GUI_PKG_PATH 指向已安装 .rpm/.deb 文件以自动计算 SHA-256。
+# 可选：
+# - CORE_PKG_PATH / GUI_PKG_PATH：指向已安装 .rpm/.deb 文件以自动计算 SHA-256。
+# - ISG_COMMIT：40 位小写十六进制构建提交（测试非 0.4.0 包如 0.5.0 预发布包时必填；0.4.0 默认 d1ff6b9...）。
+# - OPERATOR_ROLE：显式覆盖操作者角色（read_only | isg_admin | root；默认按当前 EUID 与 isg-admin 组自动推断）。
 set -euo pipefail
 : "${BDF:?请将 BDF 设为目标卡完整 PCI 地址（如 0000:01:00.0；仅本地读取，不写入回执）}"
 
@@ -1491,6 +1494,27 @@ def read_text(path):
     except OSError:
         return None
 
+def normalize_deb_version(raw):
+    if not raw:
+        return None
+    # Strip optional Debian epoch (e.g. "1:") and trailing Debian revision (e.g. "-1")
+    ver = raw.split(":", 1)[-1]
+    return ver.rsplit("-", 1)[0] if "-" in ver else ver
+
+def detect_operator_role():
+    override = os.environ.get("OPERATOR_ROLE", "").strip()
+    if override:
+        return override
+    if os.geteuid() == 0:
+        return "root"
+    try:
+        admin_gid = grp.getgrnam("isg-admin").gr_gid
+    except KeyError:
+        admin_gid = None
+    if admin_gid is not None and (os.getegid() == admin_gid or admin_gid in os.getgroups()):
+        return "isg_admin"
+    return "read_only"
+
 os_rel = {}
 for line in (read_text("/etc/os-release") or "").splitlines():
     if "=" in line and not line.startswith("#"):
@@ -1500,7 +1524,16 @@ for line in (read_text("/etc/os-release") or "").splitlines():
 is_rpm = shutil.which("rpm") is not None and run(["rpm", "-q", "isg"]) is not None
 pkg_kind = "rpm" if is_rpm else ("deb" if shutil.which("dpkg-query") else None)
 isg_ver = (run(["rpm", "-q", "--qf", "%{VERSION}", "isg"]) if is_rpm
-           else run(["dpkg-query", "-W", "-f=${Version}", "isg"]))
+           else normalize_deb_version(run(["dpkg-query", "-W", "-f=${Version}", "isg"])))
+
+commit_env = os.environ.get("ISG_COMMIT", "").strip().lower()
+if commit_env:
+    commit_sha = commit_env
+elif isg_ver == "0.4.0":
+    # 对应已核验的正式版 v0.4.0 包；若使用自定义构建或非 0.4.0 包，请显式传入 ISG_COMMIT
+    commit_sha = "d1ff6b9b783dd977ac7f215d55495eef3990ee88"
+else:
+    commit_sha = None
 
 sysfs_dev = f"/sys/bus/pci/devices/{bdf}"
 ven = re.sub(r"^0x", "", (read_text(f"{sysfs_dev}/vendor") or "").lower())
@@ -1551,11 +1584,11 @@ selinux = run(["getenforce"]) or "Unavailable"
 out = {
     "provenance": {
         "isg_version": isg_ver,
-        # 对应已核验的正式版 v0.4.0 包；若复测发布后修复包请替换为实际构建提交
-        "commit": "d1ff6b9b783dd977ac7f215d55495eef3990ee88",
+        "commit": commit_sha,
         "core_pkg_sha256": sha256_file(core_pkg),
         "gui_pkg_sha256": sha256_file(gui_pkg),
         "package_kind": pkg_kind,
+        "operator_role": detect_operator_role(),
         "timestamp_jst": datetime.now(jst).isoformat(timespec="seconds"),
         "distro": os_rel.get("PRETTY_NAME"),
         "kernel": os.uname().release,

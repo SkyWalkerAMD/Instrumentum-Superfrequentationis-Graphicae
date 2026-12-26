@@ -652,18 +652,37 @@ fn completions_include_real_subcommands_and_shell_registration() {
         let output = offline(&f, &["completions", shell]);
         success(&output);
         let script = std::str::from_utf8(&output.stdout).unwrap();
+        let flag_prefix = if shell == "fish" { "-l " } else { "--" };
         for word in [
             register,
             "sim-scenario",
             "watchdog-timeout",
+            "watchdog-status",
             "preview",
             "safeguard",
             "amd-tuning",
             "inventory",
             "read",
             "write",
+            "overdrive_clamp",
+            "read_unsupported",
+            "write_unsupported",
+            "device_loss",
+            "generation_change",
+            "reset",
         ] {
             assert!(script.contains(word), "{shell} script lacks {word}");
+        }
+        for flag in [
+            "amd-scenario",
+            "amd-read-fault",
+            "amd-write-fault",
+            "amd-tuning-caps",
+            "clear-faults",
+            "stress-timeout-ms",
+        ] {
+            let needle = format!("{flag_prefix}{flag}");
+            assert!(script.contains(&needle), "{shell} script lacks {needle}");
         }
         if shell == "bash" {
             let path = f.dir.join("isgctl.bash");
@@ -681,6 +700,13 @@ fn completions_include_real_subcommands_and_shell_registration() {
                 ("telemetry", "i", "inventory"),
                 ("amd-tuning", "r", "read"),
                 ("amd-tuning", "w", "write"),
+                ("profile", "st", "status"),
+                ("sim-inject", "--amd-s", "--amd-scenario"),
+                ("sim-inject", "--amd-r", "--amd-read-fault"),
+                ("sim-inject", "--amd-w", "--amd-write-fault"),
+                ("sim-inject", "--amd-t", "--amd-tuning-caps"),
+                ("sim-inject", "--c", "--clear-faults"),
+                ("accept", "--stress-t", "--stress-timeout-ms"),
             ] {
                 let cmd = format!(
                     "source \"$1\"\nCOMP_WORDS=(isgctl {parent} {prefix})\nCOMP_CWORD=2\n_isgctl isgctl {prefix} {parent}\nprintf '%s\\n' \"${{COMPREPLY[@]}}\""
@@ -695,6 +721,44 @@ fn completions_include_real_subcommands_and_shell_registration() {
                     std::str::from_utf8(&run.stdout).unwrap().trim(),
                     expected,
                     "{parent} {prefix}"
+                );
+            }
+            for (words, cword, cur, prev, expected) in [
+                (
+                    "isgctl watchdog",
+                    1,
+                    "watchdog",
+                    "isgctl",
+                    "watchdog-status",
+                ),
+                (
+                    "isgctl sim-inject --amd-scenario ov",
+                    3,
+                    "ov",
+                    "--amd-scenario",
+                    "overdrive_clamp",
+                ),
+                (
+                    "isgctl sim-inject --amd-read-fault uns",
+                    3,
+                    "uns",
+                    "--amd-read-fault",
+                    "unsupported",
+                ),
+            ] {
+                let cmd = format!(
+                    "source \"$1\"\nCOMP_WORDS=({words})\nCOMP_CWORD={cword}\n_isgctl isgctl {cur} {prev}\nprintf '%s\\n' \"${{COMPREPLY[@]}}\""
+                );
+                let run = Command::new("bash")
+                    .args(["--noprofile", "--norc", "-c", &cmd, "completion-test"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                success(&run);
+                assert_eq!(
+                    std::str::from_utf8(&run.stdout).unwrap().trim(),
+                    expected,
+                    "{words}"
                 );
             }
         }
@@ -1551,4 +1615,414 @@ fn fan_and_profile_switches_require_the_named_device_and_preserve_false_and_null
         });
         success(&response);
     }
+}
+
+#[test]
+fn sim_inject_typed_amd_flags_round_trip_exact_wire_faults() {
+    let f = SocketFixture::new();
+    let amd = "0000:7e:00.0";
+    for scenario in [
+        "overdrive_clamp",
+        "read_unsupported",
+        "write_unsupported",
+        "device_loss",
+        "generation_change",
+        "reset",
+    ] {
+        let output = f.run(
+            &[
+                "sim-inject",
+                "--device",
+                amd,
+                "--amd-scenario",
+                scenario,
+                "--json",
+            ],
+            |req, s| {
+                assert_eq!(req["method"], "sim-inject");
+                assert_eq!(
+                    req["params"],
+                    json!({
+                        "device": amd,
+                        "fault": {"kind": "amd_scenario", "scenario": scenario}
+                    })
+                );
+                ok(s, json!({"injected": true}));
+            },
+        );
+        success(&output);
+        assert_eq!(single(&output), json!({"injected": true}));
+    }
+
+    for (args, expected_fault) in [
+        (
+            vec![
+                "sim-inject",
+                "--device",
+                amd,
+                "--amd-read-fault",
+                "unsupported",
+                "--json",
+            ],
+            json!({"kind": "amd_tuning_fault", "read": "unsupported", "write": null}),
+        ),
+        (
+            vec![
+                "sim-inject",
+                "--device",
+                amd,
+                "--amd-write-fault",
+                "permission",
+                "--json",
+            ],
+            json!({"kind": "amd_tuning_fault", "read": null, "write": "permission"}),
+        ),
+        (
+            vec![
+                "sim-inject",
+                "--device",
+                amd,
+                "--amd-read-fault",
+                "timeout",
+                "--amd-write-fault",
+                "none",
+                "--json",
+            ],
+            json!({"kind": "amd_tuning_fault", "read": "timeout", "write": null}),
+        ),
+        (
+            vec!["sim-inject", "--device", amd, "--clear-faults", "--json"],
+            json!({"kind": "clear_faults"}),
+        ),
+    ] {
+        let output = f.run(&args, |req, s| {
+            assert_eq!(req["method"], "sim-inject");
+            assert_eq!(
+                req["params"],
+                json!({"device": amd, "fault": expected_fault})
+            );
+            ok(s, json!({"injected": true}));
+        });
+        success(&output);
+        assert_eq!(single(&output), json!({"injected": true}));
+    }
+
+    let caps = json!({
+        "core_min_mhz": {"min": 300, "max": 2000, "step": 50, "step_origin": 300},
+        "core_max_mhz": {"min": 500, "max": 2200, "step": 50, "step_origin": 500},
+        "voltage_offset_mv": {"min": -100, "max": 0, "step": 10, "step_origin": 0},
+        "fan_temperature_c": null,
+        "fan_duty_percent": null
+    });
+    let caps_path = f.dir.join("amd-caps.json");
+    fs::write(&caps_path, caps.to_string()).unwrap();
+    let caps_at = format!("@{}", caps_path.display());
+    let caps_out = f.run(
+        &[
+            "sim-inject",
+            "--device",
+            amd,
+            "--amd-tuning-caps",
+            &caps_at,
+            "--json",
+        ],
+        |req, s| {
+            assert_eq!(req["method"], "sim-inject");
+            assert_eq!(
+                req["params"],
+                json!({
+                    "device": amd,
+                    "fault": {"kind": "amd_tuning_caps", "capabilities": caps}
+                })
+            );
+            ok(s, json!({"injected": true}));
+        },
+    );
+    success(&caps_out);
+}
+
+#[test]
+fn watchdog_status_and_profile_status_validate_device_and_render_tables() {
+    let f = SocketFixture::new();
+    let watchdog = json!({
+        "device": BDF,
+        "observed_mono_ns": 9_000_000,
+        "transaction": "tx-watch",
+        "phase": "pending",
+        "deadline_mono_ns": 24_000_000_000_u64,
+        "remaining_ms": 15_000
+    });
+    let wd_json = f.run(&["watchdog-status", "--device", BDF, "--json"], |req, s| {
+        assert_eq!(req["method"], "watchdog-status");
+        assert_eq!(req["params"], json!({"device": BDF}));
+        ok(s, watchdog.clone());
+    });
+    success(&wd_json);
+    assert_eq!(single(&wd_json), watchdog);
+
+    let wd_human = f.run(&["watchdog-status", "--device", BDF], |_, s| {
+        ok(s, watchdog.clone());
+    });
+    success(&wd_human);
+    let wd_text = std::str::from_utf8(&wd_human.stdout).unwrap();
+    for token in ["FIELD", "VALUE", "tx-watch", "pending", "15000", BDF] {
+        assert!(wd_text.contains(token), "missing {token} in {wd_text}");
+    }
+
+    for (label, bad_wd) in [
+        (
+            "wrong device",
+            json!({
+                "device": "0000:40:00.0",
+                "observed_mono_ns": 9_000_000,
+                "transaction": null,
+                "phase": null,
+                "deadline_mono_ns": null,
+                "remaining_ms": null
+            }),
+        ),
+        (
+            "orphan phase without transaction",
+            json!({
+                "device": BDF,
+                "observed_mono_ns": 9_000_000,
+                "transaction": null,
+                "phase": "pending",
+                "deadline_mono_ns": null,
+                "remaining_ms": null
+            }),
+        ),
+        (
+            "deadline without transaction",
+            json!({
+                "device": BDF,
+                "observed_mono_ns": 9_000_000,
+                "transaction": null,
+                "phase": null,
+                "deadline_mono_ns": 10_000_000,
+                "remaining_ms": 1
+            }),
+        ),
+    ] {
+        let bad = f.run(&["watchdog-status", "--device", BDF, "--json"], |_, s| {
+            ok(s, bad_wd.clone());
+        });
+        assert!(!bad.status.success(), "{label}");
+        assert_eq!(single(&bad)["source"], "protocol", "{label}");
+    }
+
+    let bootguard = json!({
+        "device": BDF,
+        "startup_profile": "quiet",
+        "maintenance": false,
+        "pending_transaction": null,
+        "inhibited": true
+    });
+    let ps_json = f.run(
+        &["profile", "status", "--device", BDF, "--json"],
+        |req, s| {
+            assert_eq!(req["method"], "bootguard-status");
+            assert_eq!(req["params"], json!({"device": BDF}));
+            ok(s, bootguard.clone());
+        },
+    );
+    success(&ps_json);
+    assert_eq!(single(&ps_json), bootguard);
+
+    let ps_human = f.run(&["profile", "status", "--device", BDF], |_, s| {
+        ok(s, bootguard.clone());
+    });
+    success(&ps_human);
+    let ps_text = std::str::from_utf8(&ps_human.stdout).unwrap();
+    for token in [
+        "FIELD",
+        "VALUE",
+        "startup_profile",
+        "quiet",
+        "inhibited",
+        "true",
+        BDF,
+    ] {
+        assert!(ps_text.contains(token), "missing {token} in {ps_text}");
+    }
+
+    let wrong_ps = f.run(&["profile", "status", "--device", BDF, "--json"], |_, s| {
+        let mut wrong = bootguard.clone();
+        wrong["device"] = json!("0000:40:00.0");
+        ok(s, wrong);
+    });
+    assert!(!wrong_ps.status.success());
+    assert_eq!(single(&wrong_ps)["source"], "protocol");
+}
+
+#[test]
+fn telemetry_gpu_human_table_renders_time_basis_and_seq_columns() {
+    let f = SocketFixture::new();
+    let reply = json!({
+        "simulated": true,
+        "devices": [{
+            "binding": {"bdf": BDF, "uuid": "GPU-a", "generation": 2, "vendor": "nvidia"},
+            "provider": "sim.nvml",
+            "readings": [
+                {
+                    "key": {"provider": "sim.nvml", "device_id": BDF, "channel_id": "gpu",
+                        "metric": "temperature", "unit": "C"},
+                    "bus_epoch": 1, "provider_epoch": "nv1", "sample_seq": 19,
+                    "value": 52.0, "collected_at_mono_ns": 5000, "time_basis": "source_sample",
+                    "status": "ok", "ttl_ns": 1000000000
+                },
+                {
+                    "key": {"provider": "sim.nvml", "device_id": BDF, "channel_id": "fan0",
+                        "metric": "speed", "unit": "rpm"},
+                    "bus_epoch": 1, "provider_epoch": "nv1", "sample_seq": null,
+                    "value": null, "collected_at_mono_ns": null, "time_basis": "unknown",
+                    "status": "unavailable", "ttl_ns": 1000000000
+                }
+            ]
+        }]
+    });
+    let human = f.run(&["--sim", "telemetry", "gpu"], |req, s| {
+        assert_eq!(req["method"], "gpu.observations");
+        ok(s, reply.clone());
+    });
+    success(&human);
+    let text = std::str::from_utf8(&human.stdout).unwrap();
+    for token in [
+        "TIME BASIS",
+        "SEQ",
+        "source_sample",
+        "19",
+        "unknown",
+        "Unavailable",
+    ] {
+        assert!(text.contains(token), "missing {token} in {text}");
+    }
+    let machine = f.run(&["--sim", "telemetry", "gpu", "--json"], |_, s| {
+        ok(s, reply.clone());
+    });
+    success(&machine);
+    assert_eq!(single(&machine), reply);
+}
+
+#[test]
+fn accept_stress_timeout_ms_plumbs_timeout_into_amd_stress_start() {
+    let f = SocketFixture::new();
+    let amd = "0000:7e:00.0";
+    let binding = json!({
+        "bdf": amd,
+        "uuid": "SIM-AMD-7E00",
+        "generation": 5,
+        "vendor": "amd"
+    });
+    let obs = json!({
+        "simulated": true,
+        "devices": [{
+            "binding": binding,
+            "provider": "sim-amdgpu",
+            "readings": [{
+                "key": {"provider": "sim-amdgpu", "device_id": amd, "channel_id": "edge",
+                    "metric": "gpu_temperature", "unit": "C"},
+                "bus_epoch": 1, "provider_epoch": "amd1", "sample_seq": 1,
+                "value": 38.0, "collected_at_mono_ns": 1000, "time_basis": "direct_read",
+                "status": "ok", "ttl_ns": 1000000000
+            }]
+        }]
+    });
+    let tuning = json!({
+        "binding": binding,
+        "simulated": true,
+        "capabilities": {
+            "core_min_mhz": {"min": 300, "max": 2500, "step": 25, "step_origin": 300},
+            "core_max_mhz": {"min": 500, "max": 3000, "step": 25, "step_origin": 500},
+            "voltage_offset_mv": {"min": -150, "max": 50, "step": 5, "step_origin": 0},
+            "fan_temperature_c": {"min": 20, "max": 100, "step": 1, "step_origin": 20},
+            "fan_duty_percent": {"min": 0, "max": 100, "step": 1, "step_origin": 0}
+        },
+        "tuning": {
+            "core_min_mhz": 500,
+            "core_max_mhz": 2400,
+            "voltage_offset_mv": 0,
+            "fan_curve": [
+                {"temperature_c": 35, "duty_percent": 0},
+                {"temperature_c": 50, "duty_percent": 25},
+                {"temperature_c": 65, "duty_percent": 50},
+                {"temperature_c": 80, "duty_percent": 75},
+                {"temperature_c": 95, "duty_percent": 100}
+            ]
+        }
+    });
+    let output = f.run(
+        &[
+            "accept",
+            "--sim",
+            "--device",
+            amd,
+            "--stress-work",
+            "16",
+            "--stress-timeout-ms",
+            "5432",
+            "--json",
+        ],
+        |first, s| {
+            assert_eq!(first["method"], "whoami");
+            ok(
+                s,
+                json!({"can_write": true, "effective_role": "administrator", "sim_mode": true}),
+            );
+            let mut next_run = 100_u64;
+            let mut started_timeouts = Vec::new();
+            loop {
+                let mut len = [0_u8; 4];
+                if s.read_exact(&mut len).is_err() {
+                    break;
+                }
+                let size = u32::from_be_bytes(len) as usize;
+                let mut raw = vec![0_u8; size];
+                s.read_exact(&mut raw).unwrap();
+                let req: Value = serde_json::from_slice(&raw).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "gpu.inventory" => json!({
+                        "simulated": true,
+                        "devices": [{"binding": binding, "provider": "sim-amdgpu", "readings": []}]
+                    }),
+                    "gpu.observations" => obs.clone(),
+                    "amd.tuning.read" => tuning.clone(),
+                    "stress.start" => {
+                        started_timeouts.push(req["params"]["timeout_ms"].as_u64().unwrap());
+                        assert_eq!(req["params"]["expected_min_work"], 16);
+                        let run_id = next_run;
+                        next_run += 1;
+                        json!({
+                            "run_id": run_id,
+                            "binding": binding,
+                            "simulated": true,
+                            "workload": req["params"]["workload"],
+                            "expected_min_work": 16,
+                            "completed_work": 16,
+                            "data_errors": 0,
+                            "termination_reason": "completed",
+                            "vram_gib_s": null,
+                            "interconnect_gb_s": null,
+                            "backend": "simulator",
+                            "measurement": null,
+                            "passed": true
+                        })
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                frame(s, &json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            }
+            assert_eq!(started_timeouts, vec![5432, 5432]);
+        },
+    );
+    // In sim mode with admin write enabled, step 4 (amd_write_rejection) is Unsupported,
+    // so overall report.passed is false (exit 1), while both stress steps ran and passed!
+    assert_eq!(output.status.code(), Some(1));
+    let report = single(&output);
+    assert_eq!(report["profile"], "amd_v04");
+    assert_eq!(report["steps"][5]["step"], "stress_vram");
+    assert_eq!(report["steps"][5]["outcome"], "passed");
+    assert_eq!(report["steps"][6]["step"], "stress_interconnect");
+    assert_eq!(report["steps"][6]["outcome"], "passed");
 }

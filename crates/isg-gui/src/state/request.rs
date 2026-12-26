@@ -48,7 +48,11 @@ pub(crate) struct Queued {
 pub(crate) struct Policy {
     pub write: bool,
     pub sim_only: bool,
+    pub global: bool,
+    pub amd_sim_inject: bool,
 }
+
+const SIM_AMD_BDF: &str = "0000:7e:00.0";
 
 /// Count the encoded frame without retaining another copy of a curve or profile.
 pub(crate) fn fits_frame(request: &Request) -> bool {
@@ -86,10 +90,11 @@ pub(crate) fn classify(call: &RpcCall, device: Option<&DraftKey>) -> Result<Poli
         .map(str::parse::<PciBdf>)
         .transpose()
         .map_err(|e| RpcError::new(-32602, e))?;
-    let mut global_write = false;
+    let mut global = false;
+    let mut amd_sim_inject = false;
     let (write, sim_only) = if let Some(cmd) = V03Command::decode(&request) {
         let cmd = cmd?;
-        global_write = matches!(
+        global = matches!(
             cmd,
             V03Command::PluginRegister(_) | V03Command::RecordStart(_) | V03Command::RecordStop(_)
         );
@@ -118,21 +123,30 @@ pub(crate) fn classify(call: &RpcCall, device: Option<&DraftKey>) -> Result<Poli
                 }
                 target = Some(profile.bdf.clone());
             }
+            Command::SimInject(inject) => {
+                amd_sim_inject = inject.device.as_str() == SIM_AMD_BDF;
+            }
             _ => {}
         }
         (cmd.requires_write(), matches!(cmd, Command::SimInject(_)))
     };
-    if (write && !global_write && target.is_none())
-        || target
-            .as_ref()
-            .is_some_and(|bdf| device.is_none_or(|d| &d.bdf != bdf))
+    if (write && !global && !amd_sim_inject && target.is_none())
+        || (!amd_sim_inject
+            && target
+                .as_ref()
+                .is_some_and(|bdf| device.is_none_or(|d| &d.bdf != bdf)))
     {
         return Err(RpcError::new(
             -32010,
             "Request does not identify the selected GPU.",
         ));
     }
-    Ok(Policy { write, sim_only })
+    Ok(Policy {
+        write,
+        sim_only,
+        global,
+        amd_sim_inject,
+    })
 }
 
 impl Queued {

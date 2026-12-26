@@ -62,16 +62,28 @@ jobs:
           python3 -B tests/test_check_physical_gpu_receipt.py
           python3 -B scripts/test-package-audit-rejections.py
           python3 -B tests/test_rehearse_release.py
+          python3 -B tests/test_installed_compute_unit.py
+          python3 -B tests/test_package_split_and_archive.py
+          python3 -B tests/test_release_checks.py
       - name: Test daemon, protocol, simulator and CLI
         run: cargo "+$RUST_VERSION" test --locked --offline --workspace --exclude isg-gui
-      - name: Verify software Vulkan readback bit-error detection
+      - name: Verify software Vulkan compute worker on Mesa Lavapipe
         run: |
           set -euo pipefail
           test "$(id -u)" -ne 0
-          cargo "+$RUST_VERSION" test --locked --offline -p isg-compute-worker -- --list --ignored \
-            | grep -Fx -- 'self_check::tests::software_readback_bit_error: test'
-          cargo "+$RUST_VERSION" test --locked --offline -p isg-compute-worker \
-            -- --ignored --exact self_check::tests::software_readback_bit_error --nocapture
+          ignored=$(cargo "+$RUST_VERSION" test --locked --offline -p isg-compute-worker -- --list --ignored)
+          for test_name in \
+            'self_check::tests::software_readback_bit_error: test' \
+            'vulkan::tests::software_lavapipe_mid_run_cancel: test' \
+            'vulkan::tests::software_lavapipe_timeout_pre_start_and_mid_run: test' \
+            'vulkan::tests::software_lavapipe_interconnect_bit_error_batch1_and_tail: test' \
+            'vulkan::tests::software_lavapipe_progress_disconnect_worker_exit: test' \
+            'vulkan::tests::software_lavapipe_target_guards: test' \
+            'vulkan::tests::software_lavapipe_dispatch_boundaries_and_adaptive_shrink: test'; do
+            grep -Fx -- "$test_name" <<< "$ignored"
+          done
+          cargo "+$RUST_VERSION" test --locked --offline -p isg-compute-worker software_ \
+            -- --ignored --test-threads=1 --nocapture
       - name: Exercise state directory ownership with a distinct UID
         run: |
           executable=$(cargo "+$RUST_VERSION" test --locked --offline -p isg-config \
@@ -340,9 +352,17 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
           GALLIUM_DRIVER: llvmpipe
         run: |
+          set -euo pipefail
           [[ $(id -u) -ne 0 ]]
           tar -C "$RUNNER_TEMP/gui" -xzf "$RUNNER_TEMP/gui/isg-release.tar.gz" release
-          bash tests/run-gui-e2e.sh "$RUNNER_TEMP/gui/release"
+          trusted=$(mktemp -d /tmp/isg-gui-release.XXXXXXXX)
+          trap 'rm -rf -- "$trusted"' EXIT
+          chmod 0755 "$trusted"
+          for binary in isgd isgctl isg-sim isg-gui isg-compute-worker; do
+            install -m 0755 -- "$RUNNER_TEMP/gui/release/$binary" "$trusted/$binary"
+          done
+          install -m 0644 -- "$RUNNER_TEMP/gui/release/BUILD-INFO" "$RUNNER_TEMP/gui/release/SHA256SUMS" "$trusted/"
+          bash tests/run-gui-e2e.sh "$trusted"
       - name: Submit a software Vulkan compute workload and verify its readback
         run: |
           test "$(id -u)" -ne 0
@@ -367,11 +387,19 @@ jobs:
           path: ${{ runner.temp }}/baseline
       - name: Exercise the release binaries and official historical clients against the new daemon
         run: |
+          set -euo pipefail
           bundle="$RUNNER_TEMP/bundle"
           tar -C "$bundle" -xzf "$bundle/isg-release.tar.gz" release
           baseline="$RUNNER_TEMP/baseline"
           trusted=$(sudo -n mktemp -d /var/tmp/isg-release-e2e.XXXXXXXX)
-          trap 'sudo -n rm -rf -- "$trusted"' EXIT
+          created_admin_group=0
+          cleanup() {
+            sudo -n rm -rf -- "$trusted"
+            if [[ $created_admin_group == 1 ]]; then
+              sudo -n groupdel isg-admin || true
+            fi
+          }
+          trap cleanup EXIT
           # The root broker verifies every ancestor of its simulator worker.
           # Public release files remain traversable by the unprivileged test clients.
           sudo -n chmod 0755 "$trusted"
@@ -380,6 +408,34 @@ jobs:
           done
           sudo -n install -o root -g root -m 0644 "$bundle/release/BUILD-INFO" "$bundle/release/SHA256SUMS" "$trusted/"
           bash scripts/check-elf.sh "$trusted"
+          # Exercise docs/examples/sim-v04.sh via ISG_BINDIR as root and as unprivileged isg-admin.
+          verify_sim_example() {
+            python3 -B -c '
+          import json, sys
+          doc = json.load(sys.stdin)
+          assert doc["simulated"] is True, doc
+          assert doc["completed"]["termination_reason"] == "completed" and doc["completed"]["passed"] is True, doc["completed"]
+          assert doc["cancelled"]["termination_reason"] == "cancelled" and doc["cancelled"]["passed"] is False, doc["cancelled"]
+          assert doc["fixture"]["writes_before"] == 0 and doc["fixture"]["writes_after"] == 0, doc["fixture"]
+          '
+          }
+          sudo -n env ISG_BINDIR="$trusted" TMPDIR=/tmp bash docs/examples/sim-v04.sh > "$RUNNER_TEMP/sim-v04-root.json"
+          verify_sim_example < "$RUNNER_TEMP/sim-v04-root.json"
+          if ! getent group isg-admin >/dev/null; then
+            sudo -n groupadd --system isg-admin
+            created_admin_group=1
+          fi
+          admin_gid=$(getent group isg-admin | cut -d: -f3)
+          runner_uid=$(id -u)
+          runner_gid=$(id -g)
+          test "$runner_uid" -ne 0
+          if [[ $runner_gid == "$admin_gid" ]]; then
+            runner_gid=$(id -g nobody)
+          fi
+          sudo -n setpriv --reuid "$runner_uid" --regid "$runner_gid" --groups "$admin_gid" \
+            --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- \
+            env ISG_BINDIR="$trusted" TMPDIR=/tmp bash docs/examples/sim-v04.sh > "$RUNNER_TEMP/sim-v04-admin.json"
+          verify_sim_example < "$RUNNER_TEMP/sim-v04-admin.json"
           for v in 0.1.0 0.2.0 0.3.0 0.4.0; do
             dpkg-deb -x "$baseline/v$v/isg_${v}-1_ubuntu24.04_amd64.deb" "$baseline/cli-$v"
             sudo -n install -D -o root -g root -m 0755 "$baseline/cli-$v/usr/bin/isgctl" "$trusted/cli-$v/isgctl"
@@ -441,6 +497,7 @@ jobs:
             "$out/isg_${PKG_VERSION}-1_amd64.deb" "$out/isg-gui_${PKG_VERSION}-1_amd64.deb" \
             --upgrade-from "$RUNNER_TEMP/baseline/v0.4.0/isg_0.4.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" \
             --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.4.0/isg-gui_0.4.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" --systemd
+          sudo bash scripts/test-deb-postinst-hygiene.sh "$out/isg_${PKG_VERSION}-1_amd64.deb"
       - name: Exercise legacy v0.3.0 DEB upgrade and < 0.4.0 downgrade trigger
         if: matrix.kind == 'deb' && matrix.version == '24.04'
         env:
@@ -460,6 +517,60 @@ jobs:
             "$out/isg_${PKG_VERSION}-1_amd64.deb" "$out/isg-gui_${PKG_VERSION}-1_amd64.deb" \
             --upgrade-from "$RUNNER_TEMP/baseline/v0.3.0/isg_0.3.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" \
             --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.3.0/isg-gui_0.3.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" --systemd
+      - name: Exercise opt-in compute-video-group.conf drop-in on Ubuntu 24.04
+        if: matrix.kind == 'deb' && matrix.version == '24.04'
+        run: |
+          set -euo pipefail
+          deb_core="$RUNNER_TEMP/isg-deb/isg_${PKG_VERSION}-1_amd64.deb"
+          video_dropin=/run/systemd/system/isg-compute@.service.d/video-group.conf
+          sim_dropin=/run/systemd/system/isgd.service.d/90-video-group-test.conf
+          cleanup() {
+            sudo rm -f -- "$video_dropin"
+            sudo rmdir -- "${video_dropin%/*}" 2>/dev/null || true
+            sudo systemctl daemon-reload || true
+            sudo systemctl stop isgd.service isg-sim.service isg-compute.socket 2>/dev/null || true
+            sudo rm -f -- "$sim_dropin"
+            sudo rmdir -- "${sim_dropin%/*}" 2>/dev/null || true
+            sudo systemctl daemon-reload || true
+            sudo apt-get -y purge isg 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sudo apt-get -y install "$deb_core"
+          test -f /usr/share/isg/compute-video-group.conf
+          sudo install -D -m 0644 -- /usr/share/isg/sim.conf "$sim_dropin"
+          sudo systemctl daemon-reload
+          sudo systemctl start isgd.service
+          ready=0
+          for _ in {1..150}; do
+            if [[ -S /run/isg/isgd.sock ]] && isgctl --socket /run/isg/isgd.sock --json whoami >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.1
+          done
+          [[ $ready == 1 ]]
+          # Baseline without opt-in video drop-in passes default render-only gate.
+          sudo python3 -B scripts/test-installed-compute.py
+          # Activate opt-in video-group drop-in: default gate MUST fail closed.
+          sudo install -D -m 0644 -- /usr/share/isg/compute-video-group.conf "$video_dropin"
+          sudo systemctl daemon-reload
+          if sudo python3 -B scripts/test-installed-compute.py; then
+            echo "Expected default test-installed-compute.py to fail closed with video-group.conf active" >&2
+            exit 1
+          fi
+          # Explicit --allow-video-group MUST pass while keeping NSS render-only and video devices hidden.
+          video_json=$(sudo python3 -B scripts/test-installed-compute.py --allow-video-group)
+          printf '%s\n' "$video_json"
+          python3 -B -c '
+          import json, sys
+          doc = json.loads(sys.stdin.read())
+          assert doc["allow_video_group"] is True, doc
+          ' <<< "$video_json"
+          # Cleanly remove drop-in, reload systemd, and confirm default gate passes again.
+          sudo rm -f -- "$video_dropin"
+          sudo rmdir -- "${video_dropin%/*}"
+          sudo systemctl daemon-reload
+          sudo python3 -B scripts/test-installed-compute.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
         if: matrix.kind == 'deb'
         with:
@@ -554,7 +665,7 @@ jobs:
 
   assets:
     name: Verify release assets and checksums
-    needs: [rust, msrv, rocky-build, distro, gui-smoke, simulator]
+    needs: [rust, msrv, rocky-build, upgrade-baseline, distro, gui-smoke, simulator]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -574,6 +685,14 @@ jobs:
         with:
           pattern: isg-deb-ubuntu-*
           path: ${{ runner.temp }}/debs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, node24
+        with:
+          name: published-upgrade-packages
+          path: ${{ runner.temp }}/baseline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, node24
+        with:
+          name: isgd-scope-test-bin
+          path: ${{ runner.temp }}/scope-test
       - name: Assemble and verify core and desktop assets for every target
         run: |
           set -euo pipefail
@@ -599,10 +718,38 @@ jobs:
               install -m 0644 "$deb" "$out/${package}_${version}-1_ubuntu${ubuntu}.04_amd64.deb"
             done
           done
-          cd "$out"
-          sha256sum -- *.tar.gz *.rpm *.deb | LC_ALL=C sort -k2 > SHA256SUMS
-          [[ $(wc -l < SHA256SUMS) == 9 ]]
-          sha256sum --strict --check SHA256SUMS
+          (
+            cd "$out"
+            sha256sum -- *.tar.gz *.rpm *.deb | LC_ALL=C sort -k2 > SHA256SUMS
+            [[ $(wc -l < SHA256SUMS) == 9 ]]
+            sha256sum --strict --check SHA256SUMS
+          )
+          tar -tzf "$out/isg-$version-src.tar.gz" > "$RUNNER_TEMP/src-members.txt"
+          grep -Fxq -- 'Cargo.toml' "$RUNNER_TEMP/src-members.txt"
+          grep -Fxq -- 'Cargo.lock' "$RUNNER_TEMP/src-members.txt"
+          grep -Fxq -- 'packaging/systemd/compute-video-group.conf' "$RUNNER_TEMP/src-members.txt"
+          python3 -B scripts/check-package-split.py rpm \
+            "$out/isg-$version-1.el8.x86_64.rpm" \
+            "$out/isg-gui-$version-1.el8.x86_64.rpm"
+          for ubuntu in 22 24 26; do
+            python3 -B scripts/check-package-split.py deb \
+              "$out/isg_${version}-1_ubuntu${ubuntu}.04_amd64.deb" \
+              "$out/isg-gui_${version}-1_ubuntu${ubuntu}.04_amd64.deb"
+          done
+          tar -C "$RUNNER_TEMP/rocky" -xzf "$RUNNER_TEMP/rocky/isg-release.tar.gz" release
+          scope_bin="$RUNNER_TEMP/scope-test/isgd-scope-test"
+          chmod 0755 "$scope_bin"
+          for baseline_ver in 0.4.0 0.3.0; do
+            python3 -B scripts/rehearse-release.py --preflight \
+              --candidate-version "$version" \
+              --baseline-version "$baseline_ver" \
+              --release-dir "$RUNNER_TEMP/rocky/release" \
+              --rpm-dir "$out" \
+              --deb-dir "$out" \
+              --baseline-dir "$RUNNER_TEMP/baseline/v$baseline_ver" \
+              --candidate-sha256 "$out/SHA256SUMS" \
+              --installed-scope-test-bin "$scope_bin"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
         with:
           name: release-assets

@@ -17,19 +17,22 @@ On Linux, `amdgpu-sysfs` reads display or processing-accelerator functions with 
 | --- | --- |
 | `gpu_busy_percent`, `mem_busy_percent` | `gpu_utilization`, `memory_utilization` in `%` |
 | `mem_info_vram_used`, `mem_info_vram_total` | `vram_used`, `vram_total` in bytes |
+| `mem_info_vis_vram_{used,total}`, `mem_info_gtt_{used,total}` | Visible VRAM and GTT usage/totals in bytes |
 | `current_link_speed`, `current_link_width` | `pcie_current_link_speed` in GT/s per lane and `pcie_current_link_width` in lanes, as negotiated by the PCIe link. |
-| `max_link_speed`, `max_link_width` | `pcie_max_link_speed` in GT/s per lane and `pcie_max_link_width` in lanes, as advertised by the device. |
+| `max_link_speed`, `max_link_width`, `pcie_replay_count` | `pcie_max_link_speed` in GT/s per lane, `pcie_max_link_width` in lanes, and `pcie_replay_count` (`count`). |
 | `freq1_input`, `freq2_input` | `graphics_clock`, `memory_clock` in MHz, dividing Hz by 1,000,000 |
+| `pp_dpm_{sclk,mclk,socclk,fclk}`, `power_dpm_force_performance_level` | Active `*`-marked DPM clock (`MHz`) and level (`index`), plus current DPM performance level mode. |
 | `power1_input`, `power1_average`, `power1_cap` | `power_instant`, `power_average`, `power_limit` in W, dividing microwatts by 1,000,000 |
 | `power1_cap_min`, `power1_cap_max`, `power1_cap_default` | `power_limit_min`, `power_limit_max` and `power_limit_default` in W give the driver's reported cap range and default. |
-| `tempN_input` with a unique `tempN_label` | `edge` gives `gpu_temperature`, `junction` gives `hotspot_temperature`, and `mem` gives `memory_temperature`. Divide millidegrees by 1,000 for °C (wire unit `C`). |
-| `fan1_input`, `pwm1` | `fan_speed` in `RPM` from the tachometer. `fan_pwm_setting` in raw `PWM` counts from 0 to 255. |
+| `tempN_input` and `tempN_{crit,crit_hyst,emergency}` with a unique `tempN_label` | `edge` gives `gpu_temperature`, `junction` gives `hotspot_temperature`, and `mem` gives `memory_temperature` (plus corresponding critical/hysteresis/emergency limits). Divide millidegrees by 1,000 for °C (wire unit `C`). |
+| `fan1_input`, `fan1_{min,max,enable}`, `pwm1`, `pwm1_{min,max}` | `fan_speed` in `RPM` from the tachometer, fan RPM limits/enable state, and `fan_pwm_setting` / PWM limits in raw `PWM` counts from 0 to 255. |
 | `fan1_target`, `pwm1_enable` | `fan_target` in `RPM` is the requested speed. `fan_pwm_mode` is the driver's numeric control-mode code. |
-| `in0_input` | `voltage_input` in mV |
+| `in0_input` (with `in0_label` / `in1_label`) | `voltage_input` in mV when labeled `vddgfx` (or legacy fallback when `in0_label` is absent); `vddnb_voltage` when labeled `vddnb` (never mislabels `vddnb` or unknown rails as core `voltage_input`). |
+| `ras/{umc,gfx,sdma}_err_count`, `ras/gpu_vram_bad_pages` | Read-only RAS error counts (`ce`/`ue` and optional `de`) and retired VRAM bad-page counts. |
 
-PCIe link speed describes signaling per lane. Application throughput is measured separately by the interconnect workload. A link-speed attribute containing an unknown value or an unrecognized unit yields a null reading for that source.
+PCIe link speed describes signaling per lane. Application throughput is measured separately by the interconnect workload. A link-speed attribute containing an unknown value or an unrecognized unit yields a null reading for that source. Non-compositor DRM display connector attributes (`connector_count`, `connector_connected`, `connector_enabled`, `connector_dpms`, `connector_modes_count`, `connector_edid_present`, with monotonic `sample_seq`) are appended separately by `drm-sysfs` (and mirrored deterministically in `--sim`).
 
-A missing, unrecognized or duplicate temperature label can still yield a generic `temperature` reading identified by its input channel. On an APU, the driver's power domain can include both CPU and graphics. Attribute the value to that reported domain. For `gpu_metrics`, a valid length-checked header supplies `gpu_metrics_format_revision` and `gpu_metrics_content_revision`. The versioned `gpu_metrics_payload` stays `unsupported` with a null value. A malformed header yields `unavailable`.
+A missing, unrecognized or duplicate temperature label can still yield a generic `temperature` reading identified by its input channel. On an APU, the driver's power domain can include both CPU and graphics. Attribute the value to that reported domain. For `gpu_metrics`, a valid length-checked header supplies `gpu_metrics_format_revision` and `gpu_metrics_content_revision`, and exact upstream Linux kernel `kgd_pp_interface.h` layouts (`v1.3` 120B, `v1.4` 288B, `v1.5` 352B, `v2.1` 120B, `v2.2` 128B, `v2.3` 152B, `v2.4` 168B, and `v3.0` 264B) are decoded read-only with strict `(format_revision, content_revision, structure_size)` validation, mapping `0xFFFF`/`0xFFFF_FFFF`/`0xFFFF_FFFF_FFFF_FFFF` sentinels to `unavailable`. Unknown or mismatched revisions remain `unsupported` with a null value, and a malformed header yields `unavailable`.
 
 Each reading identifies the provider, full device address, source channel, metric and unit in `key`. Successful direct reads include `sample_seq`, `collected_at_mono_ns`, `bus_epoch` and a `provider_epoch` matching the binding generation as a string. The monotonic timestamp records collection by the daemon. Both AMD providers report `time_basis: "direct_read"` and `ttl_ns: 1000000000` (one second). A failed source carries its own `unsupported`, `permission_denied`, `timeout` or `unavailable` status. Its value, sequence and collection time are null. An `ok` value of zero is a valid observation.
 
@@ -37,18 +40,19 @@ Each reading identifies the provider, full device address, source channel, metri
 
 Use `isgctl --json amd-tuning read --device "$BDF"` (or send `amd.tuning.read` with the AMD binding from `gpu.inventory` and `require_sim: false` on a hardware daemon). A complete reply has `simulated: false`. The daemon checks the PCI and driver incarnation before and after reading and compares two consecutive complete snapshots. A change during readback requires a fresh query.
 
-| Device attribute | Values recognized in v0.4 |
+| Device attribute | Values recognized (read-only) |
 | --- | --- |
-| `pp_od_clk_voltage` | In `OD_SCLK`, indexed MHz rows 0 and 1 supply the absolute core minimum and maximum. `OD_VDDGFX_OFFSET` supplies one signed mV offset. The corresponding `OD_RANGE` entries supply inclusive MHz and mV ranges when the driver labels both bounds. |
-| `gpu_od/fan_ctrl/fan_curve` | The complete tuning model uses exactly five indexed `OD_FAN_CURVE` rows in driver order, each with a temperature in °C and duty in percent. The two labeled `OD_RANGE` rows can supply the temperature and duty ranges. |
+| `pp_od_clk_voltage` | In `OD_SCLK`, indexed MHz rows 0 and 1 supply the absolute core minimum and maximum. `OD_VDDGFX_OFFSET` supplies one signed mV offset. `OD_MCLK` (with `OD_RANGE: MCLK`) and RDNA4 `OD_SCLK_OFFSET` (with `OD_RANGE: SCLK_OFFSET`) are also parsed as read-only observations. The corresponding `OD_RANGE` entries supply inclusive MHz and mV ranges when the driver labels both bounds. |
+| `gpu_od/fan_ctrl/fan_curve` | The complete tuning model uses exactly five indexed `OD_FAN_CURVE` rows in driver order, each with a temperature in °C and duty in percent (including stock unprogrammed all-zero RDNA3 curves). Both `FAN_CURVE(hotspot temp)` and `FAN_CURVE(temp)` `OD_RANGE` labels are recognized (duplicate or conflicting keys yield `unavailable`). |
+| `gpu_od/fan_ctrl/*` siblings | Read-only observations for `fan_zero_rpm_enable`, `fan_zero_rpm_stop_temperature`, `fan_minimum_pwm`, `fan_target_temperature`, `acoustic_limit_rpm_threshold`, and `acoustic_target_rpm_threshold` (with `OD_RANGE` bounds) and per-file `unsupported`/`unavailable`/`permission_denied` isolation. |
 
 A missing range stays null. A bounds-only range has null `step` and `step_origin`. Duplicate sections, inconsistent bounds and legacy voltage/frequency state tables cannot establish a complete tuning model. `gpu.observations` still publishes independently identifiable settings and range endpoints. For a valid curve of a different length, `fan_curve_point_count` and the individual `driver_fan_point_temperature` and `driver_fan_point_duty` readings describe that driver's actual table. The reader accepts at most 4,096 bytes per attribute and 32 points per observed fan curve. Physical files are opened read-only. [OverDrive readback](../crates/isg-amdgpu/src/overdrive.rs) · [Physical GPU acceptance plan](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md)
 
 ## Simulated controls
 
-The `sim-amdgpu` device at `0000:7e:00.0` exposes synthetic idle readings and in-memory settings. Its configured clocks, signed voltage offset and fan anchors have separate channels from the graphics clock and tachometer sensors. Those two sensors report `unsupported` in the simulator. Physical AMD devices expose read-only telemetry through `gpu.observations` and read-only tuning state via `amd.tuning.read` (returning `simulated: false` when the driver exposes complete OverDrive core clock, voltage-offset and five-point fan-curve attributes, or `unsupported` when those attributes are absent or incomplete, such as a legacy P-state table or a non-five-point fan curve). Physical `amd.tuning.write` is unconditionally `unsupported`.
+The `sim-amdgpu` device at `0000:7e:00.0` exposes 43 synthetic observation readings (mirroring physical `amdgpu-sysfs` and OverDrive range channels including `hotspot_temperature`, `memory_temperature`, `memory_utilization`, `vram_{used,total}`, `power_{instant,average,limit,limit_min,limit_max,limit_default}`, `pcie_{current,max}_link_{speed,width}`, `fan_pwm_setting`, `voltage_input`, capability range endpoints, and `fan_curve_point_count`) on the unified session monotonic clock domain alongside simulated `drm-sysfs` connector readings, plus in-memory settings. Its configured clocks, signed voltage offset and fan anchors have separate channels from the graphics clock and tachometer sensors; those two sensors (`graphics_clock` and `fan_speed`) permanently report `unsupported` in the simulator. Physical AMD devices expose read-only telemetry through `gpu.observations` and read-only tuning state via `amd.tuning.read` (returning `simulated: false` when the driver exposes complete OverDrive core clock, voltage-offset and five-point fan-curve attributes, or `unsupported` when those attributes are absent or incomplete, such as a legacy P-state table or a non-five-point fan curve). Physical `amd.tuning.write` is unconditionally `unsupported`.
 
-Use either the native `isgctl amd-tuning` subcommands (`isg-gui` also exposes an **AMD tuning** view) or the local daemon's framed JSON-RPC methods for tuning. `amd.tuning.read` returns the binding, mode, capabilities and current settings. `amd.tuning.write` accepts a complete `tuning` object and returns the validated state. The daemon checks the Unix socket peer's credentials for writes (root or `isg-admin`, including supplementary membership) and matches all four binding fields. `isgctl whoami` shows the connection's effective permission. Sleep preparation and read-only maintenance also block writes.
+Use either the native `isgctl amd-tuning` subcommands (`isg-gui` also exposes an **AMD tuning** view with **Copy JSON** and unsaved-draft indicator) or the local daemon's framed JSON-RPC methods for tuning. `amd.tuning.read` returns the binding, mode, capabilities and current settings. `amd.tuning.write` accepts a complete `tuning` object and returns the validated state (and immediately captures a v2 recording observation snapshot when v2 recording is active). The daemon checks the Unix socket peer's credentials for writes (root or `isg-admin`, including supplementary membership) and matches all four binding fields. `isgctl whoami` shows the connection's effective permission. Sleep preparation and read-only maintenance also block writes, and clearing maintenance mode works for verified (and offline/lost) AMD devices so an AMD GPU can never be permanently stranded in read-only maintenance.
 
 ```sh
 # Read current simulated AMD state and apply a signed voltage offset via CLI
@@ -122,7 +126,7 @@ with socket.socket(socket.AF_UNIX) as sock:
 
 ### Simulated AMD fault and scenario injection
 
-On `isgd --sim`, administrators can deterministically inject faults against `0000:7e:00.0` via `isgctl sim-inject --device 0000:7e:00.0 --fault <JSON>`. Fault injection is strictly simulator-only (`-32004` on hardware daemons, `-32003` for non-admin sessions) and leaves the physical `amdgpu-sysfs` observer completely untouched and read-only. AMD fault injection also works when the NVML `isg-sim` process is offline.
+On `isgd --sim`, administrators can deterministically inject faults against `0000:7e:00.0` via typed `isgctl sim-inject --device 0000:7e:00.0` flags (`--amd-scenario`, `--amd-read-fault`, `--amd-write-fault`, `--amd-tuning-caps`, `--clear-faults`), legacy raw JSON (`--fault <JSON>`), or the desktop **Simulator → AMD simulator (0000:7e:00.0)** panel. Fault injection is strictly simulator-only (`-32004` on hardware daemons, `-32003` for non-admin sessions) and leaves the physical `amdgpu-sysfs` observer completely untouched and read-only. AMD fault injection also works when the NVML `isg-sim` process is offline (and in `isg-gui` even when no NVML GPU is selected).
 
 | `amd_scenario` value | Deterministic `sim-amdgpu` effect |
 | --- | --- |
@@ -133,12 +137,17 @@ On `isgd --sim`, administrators can deterministically inject faults against `000
 | `generation_change` | Brings `0000:7e:00.0` online with a strictly newer broker generation, causing stale bindings to fail with `-32010` while preserving tuning for fresh bindings. |
 | `reset` | Restores default capabilities, tuning, UUID (`SIM-AMD-7E00`), temperature, and fault-free online state (advancing generation if previously offline). |
 
-Fine-grained `SimFault` payloads are also supported for `0000:7e:00.0`: `amd_tuning_fault` (`read`/`write` `ErrorKind`), `amd_tuning_caps` (custom `AmdTuningCaps`), `lose_device`, `reconnect`, `replace_device` (`uuid`), `temperature` (`c` in −100..=250), `stale` (`gpu_temperature`, `temperature`, `gpu_utilization`, or `all`), and `clear_faults`.
+Fine-grained `SimFault` payloads are also supported for `0000:7e:00.0`: `amd_tuning_fault` (`read`/`write` `ErrorKind`), `amd_tuning_caps` (custom `AmdTuningCaps`), `lose_device`, `reconnect`, `replace_device` (`uuid`), `temperature` (`c` in −100..=250), `stale` (any of the 33 live emitted metric names plus `temperature` or `all`), and `clear_faults`.
 
 ```sh
-isgctl --json sim-inject --device 0000:7e:00.0 --fault '{"kind":"amd_scenario","scenario":"overdrive_clamp"}'
+# Typed CLI flags (also enumerated in Bash/Zsh/Fish completions)
+isgctl --json sim-inject --device 0000:7e:00.0 --amd-scenario overdrive_clamp
+isgctl --json sim-inject --device 0000:7e:00.0 --amd-read-fault unsupported --amd-write-fault permission
+isgctl --json sim-inject --device 0000:7e:00.0 --clear-faults
+isgctl --json sim-inject --device 0000:7e:00.0 --amd-scenario reset
+
+# Equivalent raw JSON payload remains supported
 isgctl --json sim-inject --device 0000:7e:00.0 --fault '{"kind":"amd_scenario","scenario":"device_loss"}'
-isgctl --json sim-inject --device 0000:7e:00.0 --fault '{"kind":"amd_scenario","scenario":"reset"}'
 ```
 
 [Daemon operations](V04-DAEMON.md) · [v0.4 GPU protocol](V04-GPU-COMPUTE-SPEC.md) · [AMD sysfs observer](../crates/isg-amdgpu/src/sysfs.rs) · [Hardware acceptance](HARDWARE-ACCEPTANCE.md)

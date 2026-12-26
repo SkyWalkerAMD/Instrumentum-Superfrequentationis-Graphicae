@@ -46,6 +46,7 @@ pub struct GpuPanel {
     timeout_ms: u64,
     seed: u32,
     lookup_id: String,
+    copied_run_id: Option<u64>,
     displayed: Option<(u64, GpuBinding, Option<u64>)>,
 }
 
@@ -72,6 +73,7 @@ impl Default for GpuPanel {
             timeout_ms: 30_000,
             seed: 0,
             lookup_id: String::new(),
+            copied_run_id: None,
             displayed: None,
         }
     }
@@ -166,6 +168,7 @@ impl GpuPanel {
             self.status_due = None;
             self.displayed = None;
             self.lookup_id.clear();
+            self.copied_run_id = None;
         }
         self.selected = next;
         self.verified = self.selected.is_some();
@@ -207,6 +210,7 @@ impl GpuPanel {
         self.inventory_due = None;
         self.observation_due = None;
         self.status_due = None;
+        self.copied_run_id = None;
         self.displayed = None;
     }
 
@@ -612,39 +616,37 @@ impl GpuPanel {
         ui.add_enabled_ui(seen && self.run.can_lookup(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 let label = ui.label("Run ID");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.lookup_id)
-                        // Preserve an overflow character so a long paste cannot select its prefix.
-                        .char_limit(RUN_ID_DIGITS + 1)
-                        .desired_width(155.0),
-                )
-                .labelled_by(label.id);
+                let input = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.lookup_id)
+                            // Preserve an overflow character so a long paste cannot select its prefix.
+                            .char_limit(RUN_ID_DIGITS + 1)
+                            .desired_width(155.0),
+                    )
+                    .labelled_by(label.id);
+                let submit_enter =
+                    input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let run_id = self
                     .lookup_id
                     .parse::<u64>()
                     .ok()
                     .filter(|id| *id != 0 && self.lookup_id.len() <= RUN_ID_DIGITS);
-                if ui
+                let monitor_clicked = ui
                     .add_enabled(run_id.is_some(), Button::new("Monitor run"))
-                    .clicked()
+                    .clicked();
+                if let Some(id) = run_id
+                    .filter(|_| (monitor_clicked || submit_enter) && seen && self.run.can_lookup())
                 {
-                    if let Some(id) = run_id {
-                        if let Ok((ticket, lookup)) = self.run.begin_lookup(id) {
-                            self.submit(
-                                store,
-                                GpuMethod::Status,
-                                ticket,
-                                GpuRequest::Status(lookup),
-                            );
-                            self.status_due = None;
-                        }
+                    if let Ok((ticket, lookup)) = self.run.begin_lookup(id) {
+                        self.submit(store, GpuMethod::Status, ticket, GpuRequest::Status(lookup));
+                        self.status_due = None;
                     }
                 }
             });
         });
     }
 
-    fn show_result(&self, ui: &mut Ui) {
+    fn show_result(&mut self, ui: &mut Ui) {
         let phase = match self.run.phase() {
             StressPhase::Idle => "No run selected",
             StressPhase::Starting => "Start pending",
@@ -674,12 +676,28 @@ impl GpuPanel {
                 status.binding.uuid.as_deref().unwrap_or("unavailable")
             ));
         }
-        ui.label(format!(
-            "Run {} · {} · {}",
-            status.run_id,
-            status.binding.bdf,
-            workload_name(status.workload)
-        ));
+        let run_id = status.run_id;
+        let already_copied = self.copied_run_id == Some(run_id);
+        let mut just_copied = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "Run {} · {} · {}",
+                run_id,
+                status.binding.bdf,
+                workload_name(status.workload)
+            ));
+            if ui
+                .button("Copy Run ID")
+                .on_hover_text("Copy exact 64-bit decimal run ID to clipboard")
+                .clicked()
+            {
+                ui.ctx().copy_text(run_id.to_string());
+                just_copied = true;
+            }
+            if already_copied || just_copied {
+                ui.small("Copied");
+            }
+        });
         let compared = status.completed_work.min(status.expected_min_work);
         let fraction = compared as f64 / status.expected_min_work as f64;
         ui.add(egui::ProgressBar::new(fraction as f32).desired_width(260.0))
@@ -732,6 +750,9 @@ impl GpuPanel {
                 reason_name(reason),
                 if passed { "Passed" } else { "Did not pass" }
             ));
+        }
+        if just_copied {
+            self.copied_run_id = Some(run_id);
         }
     }
 }
@@ -1047,5 +1068,215 @@ mod unverified_poll_tests {
             assert_eq!(panel.run.phase(), StressPhase::Idle);
             assert!(painted_texts(&selected).contains(&"Generation 42 · UUID unavailable"));
         }
+    }
+
+    #[test]
+    fn copy_run_id_copies_exact_u64_and_enter_in_lookup_submits_status() {
+        let ctx = Context::default();
+        let mut store = Store::new(false);
+        store.online(
+            1,
+            Ok(WhoAmI {
+                can_write: false,
+                effective_role: EffectiveRole::Monitor,
+                sim_mode: true,
+            }),
+        );
+        let mut panel = GpuPanel::default();
+        let binding = card(41);
+
+        let _ = render(&ctx, &mut panel, &mut store, vec![]);
+        let inv = take_method(&mut store, "gpu.inventory");
+        store.complete(
+            inv,
+            Ok(serde_json::to_value(GpuObservations {
+                simulated: true,
+                devices: vec![GpuObservation {
+                    binding: binding.clone(),
+                    provider: "fixture-amd".into(),
+                    readings: vec![],
+                }],
+            })
+            .unwrap()),
+            Instant::now(),
+        );
+        panel.inventory_due = Some(Instant::now() + Duration::from_secs(3600));
+
+        let _ = render(&ctx, &mut panel, &mut store, vec![]);
+        let obs = take_method(&mut store, "gpu.observations");
+        store.complete(
+            obs,
+            Ok(serde_json::to_value(GpuObservations {
+                simulated: true,
+                devices: vec![GpuObservation {
+                    binding: binding.clone(),
+                    provider: "fixture-amd".into(),
+                    readings: vec![],
+                }],
+            })
+            .unwrap()),
+            Instant::now(),
+        );
+        panel.observation_due = Some(Instant::now() + Duration::from_secs(3600));
+
+        let _ = render(&ctx, &mut panel, &mut store, vec![]);
+        let form = render(&ctx, &mut panel, &mut store, vec![]);
+        let find_rect = |frame: &FullOutput, needle: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if shape.clip_rect.intersects(text.visual_bounding_rect())
+                            && text.galley.text() == needle =>
+                    {
+                        Some(text.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing label {needle:?}"))
+        };
+
+        let left = find_rect(&form, "Run ID");
+        let right = find_rect(&form, "Monitor run");
+        let input_pos = egui::pos2((left.right() + right.left()) / 2.0, left.center().y);
+
+        // Invalid input + Enter does not submit.
+        for pressed in [true, false] {
+            let _ = render(
+                &ctx,
+                &mut panel,
+                &mut store,
+                vec![
+                    Event::PointerMoved(input_pos),
+                    Event::PointerButton {
+                        pos: input_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let _ = render(&ctx, &mut panel, &mut store, vec![Event::Text("0".into())]);
+        let _ = render(
+            &ctx,
+            &mut panel,
+            &mut store,
+            vec![Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!store.gpu_pending(GpuMethod::Status));
+
+        // Valid full-width u64::MAX + Enter submits stress.status without clicking Monitor run.
+        panel.lookup_id.clear();
+        for pressed in [true, false] {
+            let _ = render(
+                &ctx,
+                &mut panel,
+                &mut store,
+                vec![
+                    Event::PointerMoved(input_pos),
+                    Event::PointerButton {
+                        pos: input_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let _ = render(
+            &ctx,
+            &mut panel,
+            &mut store,
+            vec![Event::Text(u64::MAX.to_string())],
+        );
+        assert_eq!(panel.lookup_id, "18446744073709551615");
+        let _ = render(
+            &ctx,
+            &mut panel,
+            &mut store,
+            vec![Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let lookup = take_method(&mut store, "stress.status");
+        assert_eq!(
+            serde_json::from_value::<StressLookup>(lookup.call.params.clone()).unwrap(),
+            StressLookup {
+                binding: binding.clone(),
+                run_id: u64::MAX,
+                require_sim: true,
+            }
+        );
+
+        let plan = StressPlan {
+            binding,
+            workload: StressWorkload::Vram,
+            expected_min_work: 64,
+            timeout_ms: 1200,
+            seed: 3,
+            require_sim: true,
+        };
+        let mut status = StressStatus::new(u64::MAX, &plan, true);
+        status.completed_work = 64;
+        status.termination_reason = Some(TerminationReason::Completed);
+        store.complete(
+            lookup,
+            Ok(serde_json::to_value(&status).unwrap()),
+            Instant::now(),
+        );
+        panel.status_due = Some(Instant::now() + Duration::from_secs(3600));
+        let _ = render(&ctx, &mut panel, &mut store, vec![]);
+        let done_frame = render(&ctx, &mut panel, &mut store, vec![]);
+        let copy_pos = find_rect(&done_frame, "Copy Run ID").center();
+        let _ = render(
+            &ctx,
+            &mut panel,
+            &mut store,
+            vec![
+                Event::PointerMoved(copy_pos),
+                Event::PointerButton {
+                    pos: copy_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let copied_frame = render(
+            &ctx,
+            &mut panel,
+            &mut store,
+            vec![
+                Event::PointerMoved(copy_pos),
+                Event::PointerButton {
+                    pos: copy_pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let copied = copied_frame
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("expected CopyText command");
+        assert_eq!(copied, "18446744073709551615");
     }
 }

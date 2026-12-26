@@ -251,7 +251,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 "This socket session cannot perform the requested operation.",
             )));
         }
-        if write {
+        if write && !policy.global && !policy.amd_sim_inject {
             if let Err(error) = self.verify_card(work.device.as_ref()).await? {
                 return Ok(Err(error));
             }
@@ -274,7 +274,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 return Ok(Err(error));
             }
         }
-        Ok(reply.and_then(|result| work.check_result(result)))
+        if policy.global || policy.amd_sim_inject {
+            Ok(reply)
+        } else {
+            Ok(reply.and_then(|result| work.check_result(result)))
+        }
     }
 }
 
@@ -621,5 +625,327 @@ mod v04_write_tests {
                 assert_eq!(reply.unwrap_err().code, -32010);
             }
         }
+    }
+
+    fn monitor(sim: bool) -> WhoAmI {
+        WhoAmI {
+            can_write: false,
+            effective_role: EffectiveRole::Monitor,
+            sim_mode: sim,
+        }
+    }
+
+    fn nv_caps(bdf: &str, uuid: &str) -> isg_protocol::DeviceCaps {
+        isg_protocol::DeviceCaps {
+            identity: isg_protocol::DeviceIdentity {
+                bdf: bdf.parse().unwrap(),
+                uuid: uuid.into(),
+                name: "NV Fixture".into(),
+                generation: 1,
+            },
+            driver: "sim".into(),
+            offsets: vec![],
+            power: None,
+            locked_clocks: None,
+            fans: vec![],
+            temperature_limit_c: None,
+            locked_clock_step_mhz: None,
+            locked_clock_readback: false,
+            capabilities: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn global_record_start_and_stop_succeed_without_nvml_probe_caps_and_preserve_watchdog() {
+        // 1. AMD-only / zero-NVML session: record-start & record-stop skip probe-caps completely.
+        let mut store = Store::new(false);
+        store.online(1, Ok(admin(false)));
+        assert!(store.draft_key().is_none());
+        assert!(store.request(
+            "record.start",
+            "record-start",
+            json!({"max_duration_secs": 30, "max_bytes": 1048576, "version": 2}),
+            true,
+        ));
+        let start_cmd = store.next_call(Instant::now()).unwrap();
+        let (socket, mut peer) = tokio::io::duplex(8192);
+        let client = async {
+            let mut wire = Wire {
+                stream: socket,
+                next_id: 1,
+            };
+            wire.dispatch(&start_cmd, Some(&admin(false)))
+                .await
+                .unwrap()
+        };
+        let daemon = async {
+            let req = read_req(&mut peer).await;
+            assert_eq!(req.method, "record-start");
+            assert_eq!(req.params["version"], 2);
+            write_frame(
+                &mut peer,
+                &Response::ok(
+                    req.id,
+                    json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0, "version": 2}),
+                ),
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(client, daemon)
+        })
+        .await
+        .unwrap();
+        let ok = reply.expect("global record-start should succeed without NVML probe-caps");
+        assert_eq!(ok["recording_id"], 7);
+        store.complete(start_cmd, Ok(ok), Instant::now());
+        assert_eq!(store.reply("record.start").unwrap()["version"], 2);
+
+        // 2. With NVML devices & active watchdog: global record-start/stop preserve NVML watchdog
+        //    on both queue and completion, and pending/completed "record.*" survive selection switch.
+        let a = nv_caps(NV_BDF, "GPU-NV-A");
+        let b = nv_caps("0000:42:00.0", "GPU-NV-B");
+        store.devices = vec![a.clone(), b.clone()];
+        store.select(&a.identity.bdf);
+        assert_eq!(store.reply("record.start").unwrap()["recording_id"], 7);
+        store.watchdog = Some(isg_protocol::WatchdogStatus {
+            device: a.identity.bdf.clone(),
+            observed_mono_ns: 1_000,
+            transaction: Some("tx-nv".into()),
+            phase: Some(isg_protocol::TrialPhase::Pending),
+            deadline_mono_ns: Some(31_000_000_000),
+            remaining_ms: Some(30_000),
+        });
+        assert!(store.request("record.stop", "record-stop", json!({}), true));
+        assert!(
+            store.watchdog.is_some(),
+            "global record-stop must not drop NVML watchdog on queue"
+        );
+        let stop_cmd = store.next_call(Instant::now()).unwrap();
+        let (socket, mut peer) = tokio::io::duplex(8192);
+        let client = async {
+            let mut wire = Wire {
+                stream: socket,
+                next_id: 1,
+            };
+            wire.dispatch(&stop_cmd, Some(&admin(false))).await.unwrap()
+        };
+        let daemon = async {
+            let req = read_req(&mut peer).await;
+            assert_eq!(req.method, "record-stop");
+            write_frame(
+                &mut peer,
+                &Response::ok(
+                    req.id,
+                    json!({"recording_id": 7, "active": false, "bytes": 512, "dropped": 0, "version": 2}),
+                ),
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(client, daemon)
+        })
+        .await
+        .unwrap();
+        store.complete(stop_cmd, reply, Instant::now());
+        assert!(
+            store.watchdog.is_some(),
+            "global record-stop completion must not drop NVML watchdog"
+        );
+        assert_eq!(
+            store.take_reply("record.stop").unwrap()["active"],
+            json!(false)
+        );
+
+        // 3. Pending "record.*" request survives NVML selection switch and completes cleanly.
+        assert!(store.request("record.status", "record-status", json!({}), false));
+        let status_cmd = store.next_call(Instant::now()).unwrap();
+        store.select(&b.identity.bdf);
+        assert!(store.pending("record.status"));
+        assert!(!status_cmd.cancelled.load(Ordering::Acquire));
+        store.complete(
+            status_cmd,
+            Ok(json!({"recording_id": 7, "active": false, "bytes": 512, "dropped": 0, "version": 2})),
+            Instant::now(),
+        );
+        assert_eq!(store.take_reply("record.status").unwrap()["bytes"], 512);
+    }
+
+    #[tokio::test]
+    async fn global_record_start_fails_closed_on_monitor_and_readonly() {
+        for (readonly, peer) in [
+            (false, Some(monitor(true))),
+            (true, Some(admin(true))),
+            (false, None),
+        ] {
+            let mut store = Store::new(readonly);
+            store.online(1, peer.clone().ok_or_else(|| "unverified peer".to_owned()));
+            assert!(!store.request("record.start", "record-start", json!({"version": 2}), true));
+
+            let forged = Queued {
+                call: crate::state::RpcCall {
+                    key: "record.start".into(),
+                    method: "record-start".into(),
+                    params: json!({"version": 2}),
+                    write: false,
+                },
+                route: Route::View,
+                connection: 1,
+                selection: 0,
+                device: None,
+                cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                readonly,
+                queued_at: Instant::now(),
+            };
+            let (socket, mut daemon_peer) = tokio::io::duplex(8192);
+            let client = async {
+                let mut wire = Wire {
+                    stream: socket,
+                    next_id: 1,
+                };
+                wire.dispatch(&forged, peer.as_ref()).await.unwrap()
+            };
+            let daemon = async {
+                assert!(
+                    read_frame(&mut daemon_peer).await.unwrap().is_none(),
+                    "unauthorized record-start must not send any wire frame"
+                );
+            };
+            let (reply, ()) = timeout(Duration::from_secs(3), async {
+                tokio::join!(client, daemon)
+            })
+            .await
+            .unwrap();
+            assert_eq!(reply.unwrap_err().code, -32003);
+        }
+    }
+
+    #[tokio::test]
+    async fn amd_sim_inject_skips_nvml_probe_caps_and_enforces_sim_admin_guards() {
+        // 1. Succeeds with zero NVML devices (draft_key == None) and zero probe-caps frames.
+        let mut store = Store::new(false);
+        store.online(1, Ok(admin(true)));
+        assert!(store.draft_key().is_none());
+        let params = json!({
+            "device": AMD_BDF,
+            "fault": {"kind": "amd_scenario", "scenario": "reset"},
+        });
+        assert!(store.request("sim.amd.reset", "sim-inject", params.clone(), true));
+        let cmd = store.next_call(Instant::now()).unwrap();
+        let (socket, mut peer) = tokio::io::duplex(8192);
+        let client = async {
+            let mut wire = Wire {
+                stream: socket,
+                next_id: 1,
+            };
+            wire.dispatch(&cmd, Some(&admin(true))).await.unwrap()
+        };
+        let daemon = async {
+            let req = read_req(&mut peer).await;
+            assert_eq!(req.method, "sim-inject");
+            assert_eq!(req.params, params);
+            write_frame(
+                &mut peer,
+                &Response::ok(
+                    req.id,
+                    json!({"injected": true, "now_ns": 42, "bus_epoch": 1}),
+                ),
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(client, daemon)
+        })
+        .await
+        .unwrap();
+        let ok = reply.expect("AMD sim-inject should succeed without NVML probe-caps");
+        assert_eq!(ok["injected"], json!(true));
+        store.complete(cmd, Ok(ok), Instant::now());
+        // Survives NVML selection changes.
+        let nv = nv_caps(NV_BDF, "GPU-NV-1");
+        store.devices = vec![nv.clone()];
+        store.select(&nv.identity.bdf);
+        assert_eq!(
+            store.reply("sim.amd.reset").unwrap()["injected"],
+            json!(true)
+        );
+
+        // 2. Non-AMD NVML sim-inject STILL requires NVML DraftKey and fails closed without it.
+        let mut amd_only = Store::new(false);
+        amd_only.online(1, Ok(admin(true)));
+        assert!(!amd_only.request(
+            "sim.nv.temp",
+            "sim-inject",
+            json!({"device": NV_BDF, "fault": {"kind": "temperature", "c": 85}}),
+            true,
+        ));
+        assert!(amd_only.notice.contains("selected GPU"));
+
+        // 3. AMD sim-inject fails closed on Monitor, --readonly, non-sim hardware, or unverified peer.
+        for (readonly, peer) in [
+            (false, Some(monitor(true))),
+            (true, Some(admin(true))),
+            (false, Some(admin(false))),
+            (false, None),
+        ] {
+            let mut s = Store::new(readonly);
+            s.online(1, peer.clone().ok_or_else(|| "unverified peer".to_owned()));
+            assert!(!s.request("sim.amd.reset", "sim-inject", params.clone(), true));
+
+            let forged = Queued {
+                call: crate::state::RpcCall {
+                    key: "sim.amd.reset".into(),
+                    method: "sim-inject".into(),
+                    params: params.clone(),
+                    write: false,
+                },
+                route: Route::View,
+                connection: 1,
+                selection: 0,
+                device: None,
+                cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                readonly,
+                queued_at: Instant::now(),
+            };
+            let (socket, mut daemon_peer) = tokio::io::duplex(8192);
+            let client = async {
+                let mut wire = Wire {
+                    stream: socket,
+                    next_id: 1,
+                };
+                wire.dispatch(&forged, peer.as_ref()).await.unwrap()
+            };
+            let daemon = async {
+                assert!(
+                    read_frame(&mut daemon_peer).await.unwrap().is_none(),
+                    "unauthorized AMD sim-inject must not send any wire frame"
+                );
+            };
+            let (reply, ()) = timeout(Duration::from_secs(3), async {
+                tokio::join!(client, daemon)
+            })
+            .await
+            .unwrap();
+            assert_eq!(reply.unwrap_err().code, -32003);
+        }
+    }
+
+    #[test]
+    fn global_dirty_sections_work_without_nvml_draft_key_and_reset_on_reconnect() {
+        let mut store = Store::new(false);
+        store.online(1, Ok(admin(true)));
+        assert!(store.draft_key().is_none());
+        store.set_dirty("amd_tuning", true);
+        store.set_dirty("vf_exact", true);
+        assert!(store.dirty("amd_tuning"));
+        assert!(store.dirty("vf_exact"));
+        store.set_dirty("amd_tuning", false);
+        assert!(!store.dirty("amd_tuning"));
+        assert!(store.dirty("vf_exact"));
+        store.offline(1, "disconnected".into());
+        assert!(!store.dirty("vf_exact"));
     }
 }

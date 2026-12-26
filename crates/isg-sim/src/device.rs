@@ -30,13 +30,16 @@ pub fn exports(driver: u32) -> BTreeSet<String> {
         "nvmlDeviceGetTemperatureThreshold",
         "nvmlDeviceSetTemperatureThreshold",
         "nvmlDeviceGetMemoryInfo",
+        "nvmlDeviceGetMemoryInfo_v2",
         "nvmlDeviceGetUtilizationRates",
-        "nvmlDeviceGetGpcClkVfOffset",
-        "nvmlDeviceGetGpcClkMinMaxVfOffset",
-        "nvmlDeviceSetGpcClkVfOffset",
-        "nvmlDeviceGetMemClkVfOffset",
-        "nvmlDeviceGetMemClkMinMaxVfOffset",
-        "nvmlDeviceSetMemClkVfOffset",
+        "nvmlDeviceGetEncoderUtilization",
+        "nvmlDeviceGetDecoderUtilization",
+        "nvmlDeviceGetEccMode",
+        "nvmlDeviceGetTotalEccErrors",
+        "nvmlDeviceGetCurrPcieLinkGeneration",
+        "nvmlDeviceGetMaxPcieLinkGeneration",
+        "nvmlDeviceGetCurrPcieLinkWidth",
+        "nvmlDeviceGetMaxPcieLinkWidth",
         "nvmlDeviceGetPowerManagementLimitConstraints",
         "nvmlDeviceGetPowerManagementDefaultLimit",
         "nvmlDeviceGetPowerManagementLimit",
@@ -47,6 +50,7 @@ pub fn exports(driver: u32) -> BTreeSet<String> {
         "nvmlDeviceGetMinMaxFanSpeed",
         "nvmlDeviceGetFanControlPolicy_v2",
         "nvmlDeviceGetTargetFanSpeed",
+        "nvmlDeviceGetFanSpeed_v2",
         "nvmlDeviceSetFanSpeed_v2",
         "nvmlDeviceSetDefaultFanSpeed_v2",
         "nvmlDeviceGetFieldValues",
@@ -58,16 +62,47 @@ pub fn exports(driver: u32) -> BTreeSet<String> {
     .into_iter()
     .map(str::to_owned)
     .collect();
-    if driver != 535 {
+    if driver != 620 {
+        names.extend(
+            [
+                "nvmlDeviceGetGpcClkVfOffset",
+                "nvmlDeviceGetGpcClkMinMaxVfOffset",
+                "nvmlDeviceSetGpcClkVfOffset",
+                "nvmlDeviceGetMemClkVfOffset",
+                "nvmlDeviceGetMemClkMinMaxVfOffset",
+                "nvmlDeviceSetMemClkVfOffset",
+            ]
+            .map(str::to_owned),
+        );
+    }
+    if driver == 535 {
+        names.extend(
+            [
+                "nvmlDeviceGetCurrentClocksThrottleReasons",
+                "nvmlDeviceGetSupportedClocksThrottleReasons",
+            ]
+            .map(str::to_owned),
+        );
+    } else {
         names.extend(
             [
                 "nvmlDeviceGetClockOffsets",
                 "nvmlDeviceSetClockOffsets",
                 "nvmlDeviceGetFanSpeedRPM",
+                "nvmlDeviceGetCurrentClocksEventReasons",
+                "nvmlDeviceGetSupportedClocksEventReasons",
             ]
             .map(str::to_owned),
         );
     }
+    names
+}
+
+/// Complete union of public NVML symbols across all supported simulated driver branches.
+pub fn known_symbols() -> BTreeSet<String> {
+    let mut names = exports(535);
+    names.extend(exports(570));
+    names.extend(exports(620));
     names
 }
 
@@ -400,6 +435,42 @@ impl Gpu {
             ("firmware_fan_curve".into(), "unsupported".into()),
             ("hot_spot".into(), "unsupported".into()),
             ("memory_junction".into(), "unsupported".into()),
+            (
+                "gpu_max_temperature".into(),
+                "unavailable: maximum-die sensor is not identified by the verified core-temperature ABI"
+                    .into(),
+            ),
+            (
+                "clock_reason.cumulative_counters".into(),
+                "unavailable: no verified cumulative count or duration source".into(),
+            ),
+            (
+                "power_usage.window".into(),
+                "driver-defined for this SKU; separate fields report 1 s average and instantaneous power when available"
+                    .into(),
+            ),
+            (
+                "ecc.total_counters".into(),
+                if self.b() {
+                    "unsupported"
+                } else if names.contains("nvmlDeviceGetTotalEccErrors") {
+                    "available"
+                } else {
+                    "symbol_missing"
+                }
+                .into(),
+            ),
+            (
+                "memory.accounting".into(),
+                if names.contains("nvmlDeviceGetMemoryInfo_v2") {
+                    "nvmlDeviceGetMemoryInfo_v2; driver-reported used bytes and separate reserved bytes"
+                } else if names.contains("nvmlDeviceGetMemoryInfo") {
+                    "nvmlDeviceGetMemoryInfo v1; used includes driver reservation"
+                } else {
+                    "symbol_missing"
+                }
+                .into(),
+            ),
             (
                 "power.write".into(),
                 if names.contains("nvmlDeviceSetPowerManagementLimit") {

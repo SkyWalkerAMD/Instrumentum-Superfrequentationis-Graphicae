@@ -941,7 +941,7 @@ impl Machine {
                 self.sleeping = *preparing
             }
             SimFault::DropSymbol { name } | SimFault::RestoreSymbol { name } => {
-                if !exports(620).contains(name) {
+                if !known_symbols().contains(name) {
                     return Err(IsgError::invalid("unknown public symbol"));
                 }
                 if matches!(f, SimFault::DropSymbol { .. }) {
@@ -1010,6 +1010,8 @@ impl Machine {
                 p.min_mw = *min_mw;
                 p.default_mw = *default_mw;
                 p.max_mw = *max_mw;
+                let d = &self.devices[i];
+                refresh_power_bounds(self.sensors.get_mut(&label).unwrap(), d, self.now_ns);
             }
             SimFault::AmdTuningFault { .. }
             | SimFault::AmdTuningCaps { .. }
@@ -1309,5 +1311,239 @@ mod tests {
             );
         }
         assert_eq!(machine.inspect(), before);
+    }
+
+    fn find_reading<'a>(readings: &'a [Reading], channel: &str, metric: &str) -> &'a Reading {
+        readings
+            .iter()
+            .find(|r| r.key.channel_id == channel && r.key.metric == metric)
+            .unwrap_or_else(|| panic!("missing reading {channel}/{metric}"))
+    }
+
+    #[test]
+    fn v04_observation_parity_validation_and_frame_budget() {
+        let mut machine = Machine::new("modern-pair", 570).unwrap();
+        let a = machine.devices[0].identity.clone();
+        let b = machine.devices[1].identity.clone();
+        let actor = Actor::default();
+
+        machine
+            .program(&a.bdf, &Program::At { at_ms: 123_456_789 }, &actor)
+            .unwrap();
+        let obs_a = machine.observe_gpu(&a, 1).unwrap();
+        let obs_b = machine.observe_gpu(&b, 1).unwrap();
+
+        let envelope = GpuObservations {
+            simulated: true,
+            devices: vec![
+                GpuObservation {
+                    binding: GpuBinding {
+                        bdf: a.bdf.clone(),
+                        uuid: Some(a.uuid.clone()),
+                        generation: a.generation,
+                        vendor: GpuVendor::Nvidia,
+                    },
+                    provider: "sim.nvml".into(),
+                    readings: obs_a.clone(),
+                },
+                GpuObservation {
+                    binding: GpuBinding {
+                        bdf: b.bdf.clone(),
+                        uuid: Some(b.uuid.clone()),
+                        generation: b.generation,
+                        vendor: GpuVendor::Nvidia,
+                    },
+                    provider: "sim.nvml".into(),
+                    readings: obs_b.clone(),
+                },
+            ],
+        };
+        envelope.validate().unwrap();
+
+        let bytes = serde_json::to_vec(&envelope).unwrap().len();
+        assert!(
+            bytes <= MAX_FRAME - 25_000,
+            "two-GPU sim.nvml observations used {bytes} bytes"
+        );
+
+        assert_eq!(
+            find_reading(&obs_a, "gpu", "gpu_max_temperature").status,
+            SampleStatus::Unavailable
+        );
+        assert_eq!(
+            find_reading(&obs_a, "ecc", "enabled_current").status,
+            SampleStatus::Ok
+        );
+        assert_eq!(
+            find_reading(&obs_b, "ecc", "enabled_current").status,
+            SampleStatus::Unsupported
+        );
+        assert_eq!(
+            find_reading(&obs_a, "gpu", "power_average_1s").time_basis,
+            TimeBasis::SourceSample
+        );
+        assert_eq!(
+            find_reading(&obs_a, "gpu", "power_limit_min").time_basis,
+            TimeBasis::DirectRead
+        );
+        assert_eq!(
+            find_reading(&obs_a, "pcie", "current_link_generation")
+                .key
+                .unit,
+            "gen"
+        );
+        assert_eq!(
+            find_reading(&obs_a, "pcie", "current_link_width").key.unit,
+            "lanes"
+        );
+        assert_eq!(
+            find_reading(&obs_a, "fan0", "driver_speed").value,
+            Some(32.0)
+        );
+        assert_eq!(
+            find_reading(&obs_a, "memory", "reserved").value,
+            Some(536_870_912.0)
+        );
+
+        let legacy = machine.readings(&a.bdf, 1).unwrap();
+        assert!(legacy.iter().all(|r| r.key.channel_id != "pcie"));
+        assert!(legacy.iter().all(|r| r.key.channel_id != "ecc"));
+        assert!(legacy
+            .iter()
+            .all(|r| !r.key.metric.starts_with("clock_reason_")));
+    }
+
+    #[test]
+    fn branch_620_omits_legacy_vf_symbols_while_known_symbols_supports_restore() {
+        let mut machine = Machine::new("modern-pair", 620).unwrap();
+        let a = machine.devices[0].identity.clone();
+        let actor = Actor::default();
+
+        for sym in [
+            "nvmlDeviceGetGpcClkVfOffset",
+            "nvmlDeviceGetGpcClkMinMaxVfOffset",
+            "nvmlDeviceSetGpcClkVfOffset",
+            "nvmlDeviceGetMemClkVfOffset",
+            "nvmlDeviceGetMemClkMinMaxVfOffset",
+            "nvmlDeviceSetMemClkVfOffset",
+        ] {
+            assert!(!machine.symbols.contains(sym), "{sym} leaked on 620");
+            assert!(
+                known_symbols().contains(sym),
+                "{sym} missing from known_symbols"
+            );
+        }
+        let caps = machine.caps().unwrap();
+        assert!(caps[0]
+            .offsets
+            .iter()
+            .all(|o| o.api == OffsetApi::ClockOffsets && o.pstate == 0));
+
+        machine
+            .inject(
+                &a.bdf,
+                &SimFault::RestoreSymbol {
+                    name: "nvmlDeviceGetGpcClkVfOffset".into(),
+                },
+                &actor,
+            )
+            .unwrap();
+        assert!(machine.symbols.contains("nvmlDeviceGetGpcClkVfOffset"));
+    }
+
+    #[test]
+    fn driver_535_uses_throttle_reasons_and_drop_symbol_toggles_parity_streams() {
+        let mut machine = Machine::new("modern-pair", 535).unwrap();
+        let a = machine.devices[0].identity.clone();
+        let actor = Actor::default();
+
+        assert!(machine
+            .symbols
+            .contains("nvmlDeviceGetCurrentClocksThrottleReasons"));
+        assert!(machine
+            .symbols
+            .contains("nvmlDeviceGetSupportedClocksThrottleReasons"));
+        assert!(!machine
+            .symbols
+            .contains("nvmlDeviceGetCurrentClocksEventReasons"));
+        let obs = machine.observe_gpu(&a, 1).unwrap();
+        assert_eq!(
+            find_reading(&obs, "gpu", "clock_reason_display_clock_setting").status,
+            SampleStatus::Ok
+        );
+
+        machine
+            .inject(
+                &a.bdf,
+                &SimFault::DropSymbol {
+                    name: "nvmlDeviceGetSupportedClocksThrottleReasons".into(),
+                },
+                &actor,
+            )
+            .unwrap();
+        let obs = machine.observe_gpu(&a, 1).unwrap();
+        assert_eq!(
+            find_reading(&obs, "gpu", "thermal_limit_active").status,
+            SampleStatus::Ok
+        );
+        assert_eq!(
+            find_reading(&obs, "gpu", "clock_reason_display_clock_setting").status,
+            SampleStatus::Unsupported
+        );
+
+        machine
+            .inject(
+                &a.bdf,
+                &SimFault::DropSymbol {
+                    name: "nvmlDeviceGetMemoryInfo_v2".into(),
+                },
+                &actor,
+            )
+            .unwrap();
+        let obs = machine.observe_gpu(&a, 1).unwrap();
+        assert_eq!(
+            find_reading(&obs, "memory", "total").status,
+            SampleStatus::Ok
+        );
+        assert_eq!(
+            find_reading(&obs, "memory", "reserved").status,
+            SampleStatus::Unsupported
+        );
+
+        // Verify PowerBounds refreshes power_limit_{min,max,default} and gpu_max_temperature survives Reconnect.
+        machine
+            .inject(
+                &a.bdf,
+                &SimFault::PowerBounds {
+                    min_mw: 155_000,
+                    default_mw: 245_000,
+                    max_mw: 315_000,
+                },
+                &actor,
+            )
+            .unwrap();
+        let obs = machine.observe_gpu(&a, 1).unwrap();
+        assert_eq!(
+            find_reading(&obs, "gpu", "power_limit_min").value,
+            Some(155_000.0)
+        );
+        assert_eq!(
+            find_reading(&obs, "gpu", "power_limit_default").value,
+            Some(245_000.0)
+        );
+        assert_eq!(
+            find_reading(&obs, "gpu", "power_limit_max").value,
+            Some(315_000.0)
+        );
+
+        machine
+            .inject(&a.bdf, &SimFault::Reconnect, &actor)
+            .unwrap();
+        let a2 = machine.devices[0].identity.clone();
+        let obs = machine.observe_gpu(&a2, 2).unwrap();
+        assert_eq!(
+            find_reading(&obs, "gpu", "gpu_max_temperature").status,
+            SampleStatus::Unavailable
+        );
     }
 }

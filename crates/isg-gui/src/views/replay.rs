@@ -1,28 +1,145 @@
 use super::gpu_observations::update_clock_bounds;
 use super::plugins::{page, reading, PAGE_SIZE};
-use egui::{Button, Context, Grid, Slider, Ui};
+use crate::state::Store;
+use crate::widgets::transaction_id;
+use egui::{Button, Context, DragValue, Grid, Slider, Ui};
 use isg_protocol::{
-    BandwidthTimeBasis, ComputeBackend, GpuBinding, GpuObservation, GpuVendor, Reading,
-    RecordedObservations, RecordingEvent, ReplayControl, ReplayedStressRun, SampleStatus,
-    ScanPhase, StressStatus, StressWorkload, TelemetryFrame, TerminationReason, TimeBasis,
+    BandwidthTimeBasis, ComputeBackend, EmptyParams, GpuBinding, GpuObservation, GpuVendor,
+    Reading, RecordPage, RecordReadParams, RecordStartParams, RecordStatus, RecordedObservations,
+    RecordingEvent, ReplayControl, ReplayedStressRun, SampleStatus, ScanPhase, StressStatus,
+    StressWorkload, TelemetryFrame, TerminationReason, TimeBasis, RECORDING_VERSION_V1,
     RECORDING_VERSION_V2,
 };
-use isg_telemetry_bus::Replay as Recording;
+use isg_telemetry_bus::{Replay as Recording, MAX_RECORD_BYTES, MAX_RECORD_PAGE};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const PATH_LIMIT: usize = 4096;
 const TIMELINE_BINS: usize = 128;
+const RECORD_START: &str = "record.start";
+const RECORD_STOP: &str = "record.stop";
+const RECORD_STATUS: &str = "record.status";
+const RECORD_READ: &str = "record.read";
+const MIN_RECORD_DURATION_SECS: u32 = 1;
+const MAX_RECORD_DURATION_SECS: u32 = 86_400;
+const DEFAULT_RECORD_DURATION_SECS: u32 = 300;
+const MIN_RECORD_BYTES: u64 = 1024;
+const DEFAULT_RECORD_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DOWNLOAD_PAGES: u64 = MAX_RECORD_BYTES / MAX_RECORD_PAGE as u64 + 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordFormat {
+    V1,
+    V2,
+}
+
+impl RecordFormat {
+    fn version(self) -> u32 {
+        match self {
+            Self::V1 => RECORDING_VERSION_V1,
+            Self::V2 => RECORDING_VERSION_V2,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::V1 => "v1 (legacy)",
+            Self::V2 => "v2 (GPU observations + stress)",
+        }
+    }
+}
+
+struct DownloadState {
+    recording_id: u64,
+    expected_bytes: u64,
+    expected_version: Option<u32>,
+    next_offset: u64,
+    pages: u64,
+    bytes: Vec<u8>,
+    save_path: Option<PathBuf>,
+}
+
+struct LiveRecorder {
+    connection: Option<u64>,
+    format: RecordFormat,
+    max_duration_secs: u32,
+    max_bytes: u64,
+    save_path: String,
+    status: Option<RecordStatus>,
+    download: Option<DownloadState>,
+    pending_finalize: Option<DownloadState>,
+    notice: Option<String>,
+    error: Option<String>,
+}
+
+impl Default for LiveRecorder {
+    fn default() -> Self {
+        Self {
+            connection: None,
+            format: RecordFormat::V2,
+            max_duration_secs: DEFAULT_RECORD_DURATION_SECS,
+            max_bytes: DEFAULT_RECORD_BYTES,
+            save_path: String::new(),
+            status: None,
+            download: None,
+            pending_finalize: None,
+            notice: None,
+            error: None,
+        }
+    }
+}
+
+impl LiveRecorder {
+    fn reset_session(&mut self, connection: Option<u64>) {
+        self.connection = connection;
+        self.status = None;
+        self.download = None;
+        self.pending_finalize = None;
+        self.notice = None;
+        self.error = None;
+    }
+}
+
+struct LoadedPlayback {
+    playback: Playback,
+    display_path: Option<String>,
+    live_notice: Option<String>,
+}
+
+enum LoadError {
+    Local(String),
+    Live(String),
+}
+
+struct TempGuard(Option<PathBuf>);
+
+impl TempGuard {
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Replay {
     path: String,
-    loading: Option<Receiver<Result<Playback, String>>>,
+    loading: Option<Receiver<Result<LoadedPlayback, LoadError>>>,
     next_file: Option<PathBuf>,
     playback: Option<Playback>,
     error: Option<String>,
+    live: LiveRecorder,
 }
 
 struct Playback {
@@ -33,8 +150,10 @@ struct Playback {
     safeguards: Vec<usize>,
     stress_positions: Vec<u64>,
     gaps: Vec<usize>,
+    gap_positions: Vec<u64>,
     guard_marks: [Option<u64>; TIMELINE_BINS],
     stress_marks: [Option<u64>; TIMELINE_BINS],
+    gap_marks: [Option<u64>; TIMELINE_BINS],
     control: ReplayControl,
     last_tick: Option<Instant>,
     event_page: usize,
@@ -45,6 +164,146 @@ struct Playback {
     frame: Option<TelemetryFrame>,
     observations: Option<RecordedObservations>,
     stress_runs: Vec<ReplayedStressRun>,
+}
+
+fn validate_record_status(status: &RecordStatus) -> Result<(), String> {
+    if status.bytes > MAX_RECORD_BYTES {
+        return Err("Daemon reported a recording larger than the 64 MiB limit.".into());
+    }
+    if status
+        .version
+        .is_some_and(|v| v != RECORDING_VERSION_V1 && v != RECORDING_VERSION_V2)
+    {
+        return Err("Daemon reported an unsupported recording format version.".into());
+    }
+    Ok(())
+}
+
+fn valid_record_page(page: &RecordPage, state: &DownloadState) -> bool {
+    page.recording_id == state.recording_id
+        && page.data.len() <= usize::from(MAX_RECORD_PAGE)
+        && page.next_offset <= MAX_RECORD_BYTES
+        && page.next_offset <= state.expected_bytes
+        && state.next_offset.checked_add(page.data.len() as u64) == Some(page.next_offset)
+        && (page.eof || !page.data.is_empty())
+        && state
+            .bytes
+            .len()
+            .checked_add(page.data.len())
+            .is_some_and(|n| (n as u64) <= MAX_RECORD_BYTES)
+        && state.pages < MAX_DOWNLOAD_PAGES
+}
+
+fn validate_save_path(raw: &str) -> Result<Option<PathBuf>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > PATH_LIMIT {
+        return Err(format!("Enter a save path of at most {PATH_LIMIT} bytes."));
+    }
+    let path = PathBuf::from(trimmed);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Save path must not contain '..' components.".into());
+    }
+    if path.file_name().is_none() {
+        return Err("Save path must name a recording file.".into());
+    }
+    Ok(Some(path))
+}
+
+fn write_private_new(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        #[cfg(target_os = "linux")]
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("Could not create recording file: {e}"))?;
+    let result = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = fs::remove_file(path);
+        return Err(format!("Could not write recording file: {e}"));
+    }
+    Ok(())
+}
+
+fn finalize_downloaded_recording(
+    recording_id: u64,
+    expected_version: Option<u32>,
+    bytes: Vec<u8>,
+    save_path: Option<PathBuf>,
+) -> Result<LoadedPlayback, String> {
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_RECORD_BYTES {
+        return Err("Downloaded recording must be 1..=67108864 bytes.".into());
+    }
+    let temp_path = if let Some(target) = &save_path {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(
+                    "Save destination must be a regular file, not a symlink or directory.".into(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Could not inspect save destination: {e}")),
+        }
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        parent.join(format!(".{}.tmp", transaction_id("replay-dl")))
+    } else {
+        std::env::temp_dir().join(format!("{}.jsonl", transaction_id("replay-dl")))
+    };
+    write_private_new(&temp_path, &bytes)?;
+    let mut guard = TempGuard(Some(temp_path.clone()));
+    let mut playback = Playback::open(&temp_path)?;
+    let actual_version = playback.file.version();
+    let expected = expected_version.unwrap_or(RECORDING_VERSION_V1);
+    if actual_version != expected {
+        return Err(format!(
+            "Downloaded recording format v{actual_version} differs from daemon status v{expected}."
+        ));
+    }
+    let display_path = if let Some(target) = save_path {
+        fs::rename(&temp_path, &target)
+            .map_err(|e| format!("Could not move downloaded recording into place: {e}"))?;
+        guard.keep();
+        playback.name = target
+            .file_name()
+            .unwrap_or(target.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        Some(target.to_string_lossy().into_owned())
+    } else {
+        playback.name = format!("recording-{recording_id}.jsonl");
+        None
+    };
+    Ok(LoadedPlayback {
+        playback,
+        display_path,
+        live_notice: Some(format!(
+            "Downloaded recording {recording_id} (v{actual_version}, {} bytes) and opened in Replay.",
+            bytes.len()
+        )),
+    })
+}
+
+fn decode_record_status_reply(value: Value) -> Result<RecordStatus, String> {
+    if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
+        return Err(error.to_owned());
+    }
+    let status: RecordStatus = serde_json::from_value(value)
+        .map_err(|e| format!("Invalid recording status reply: {e}"))?;
+    validate_record_status(&status)?;
+    Ok(status)
 }
 
 fn seconds(ns: u64) -> String {
@@ -421,6 +680,13 @@ impl Playback {
                 / u128::from(duration.max(1))) as usize;
             stress_marks[bin].get_or_insert(position);
         }
+        let gap_positions = file.gap_positions();
+        let mut gap_marks = [None; TIMELINE_BINS];
+        for &position in &gap_positions {
+            let bin = (u128::from(position) * (TIMELINE_BINS - 1) as u128
+                / u128::from(duration.max(1))) as usize;
+            gap_marks[bin].get_or_insert(position);
+        }
         Ok(Self {
             file,
             name: path
@@ -433,8 +699,10 @@ impl Playback {
             safeguards,
             stress_positions,
             gaps,
+            gap_positions,
             guard_marks,
             stress_marks,
+            gap_marks,
             control: ReplayControl {
                 position_ns: 0,
                 paused: true,
@@ -577,7 +845,22 @@ impl Playback {
                 );
             }
         }
-        if !self.safeguards.is_empty() || (self.is_v2() && !self.stress_positions.is_empty()) {
+        for &time in self.gap_marks.iter().flatten() {
+            let fraction = time as f64 / duration.max(1) as f64;
+            let x = egui::lerp(
+                (rect.left() + inset)..=(rect.right() - inset),
+                fraction as f32,
+            );
+            ui.painter().vline(
+                x,
+                rect.center().y - 3.0..=rect.center().y + 3.0,
+                (2.0, ui.visuals().error_fg_color),
+            );
+        }
+        if !self.safeguards.is_empty()
+            || (self.is_v2() && !self.stress_positions.is_empty())
+            || !self.gap_positions.is_empty()
+        {
             let at = self.source_time();
             let entries = self.file.entries();
             let guard_previous = if self.safeguards.is_empty() {
@@ -610,6 +893,18 @@ impl Playback {
             let stress_next = if self.is_v2() && !self.stress_positions.is_empty() {
                 let through = self.stress_positions.partition_point(|&p| p <= current_pos);
                 self.stress_positions.get(through).copied()
+            } else {
+                None
+            };
+            let gap_previous = if !self.gap_positions.is_empty() {
+                let before = self.gap_positions.partition_point(|&p| p < current_pos);
+                before.checked_sub(1).map(|i| self.gap_positions[i])
+            } else {
+                None
+            };
+            let gap_next = if !self.gap_positions.is_empty() {
+                let through = self.gap_positions.partition_point(|&p| p <= current_pos);
+                self.gap_positions.get(through).copied()
             } else {
                 None
             };
@@ -649,6 +944,24 @@ impl Playback {
                         .clicked()
                     {
                         if let Some(t) = stress_next {
+                            self.jump(t);
+                        }
+                    }
+                }
+                if !self.gap_positions.is_empty() {
+                    if ui
+                        .add_enabled(gap_previous.is_some(), Button::new("Previous gap"))
+                        .clicked()
+                    {
+                        if let Some(t) = gap_previous {
+                            self.jump(t);
+                        }
+                    }
+                    if ui
+                        .add_enabled(gap_next.is_some(), Button::new("Next gap"))
+                        .clicked()
+                    {
+                        if let Some(t) = gap_next {
                             self.jump(t);
                         }
                     }
@@ -873,6 +1186,14 @@ impl Playback {
 }
 
 impl Replay {
+    /// Loaded recording version and offline/replay error state for smoke verification.
+    pub fn smoke_state(&self) -> (Option<u32>, String) {
+        (
+            self.playback.as_ref().map(|p| p.file.version()),
+            self.error.clone().unwrap_or_default(),
+        )
+    }
+
     /// Local file opening works without a daemon client. One reader runs at a time.
     pub fn open_file(&mut self, path: PathBuf, ctx: &Context) {
         if path.as_os_str().is_empty() || path.as_os_str().len() > PATH_LIMIT {
@@ -881,6 +1202,7 @@ impl Replay {
         }
         self.path = path.to_string_lossy().into_owned();
         self.error = None;
+        self.live.pending_finalize = None;
         if self.loading.is_some() {
             self.next_file = Some(path);
         } else {
@@ -896,11 +1218,47 @@ impl Replay {
             .name("isg-recording-reader".into())
             .spawn(move || {
                 drop(previous);
-                let _ = tx.send(Playback::open(&path));
+                let result = Playback::open(&path)
+                    .map(|playback| LoadedPlayback {
+                        playback,
+                        display_path: None,
+                        live_notice: None,
+                    })
+                    .map_err(LoadError::Local);
+                let _ = tx.send(result);
                 redraw.request_repaint();
             }) {
             Ok(_) => self.loading = Some(rx),
             Err(e) => self.error = Some(format!("Could not start the recording reader. {e}")),
+        }
+    }
+
+    fn start_downloaded(&mut self, download: DownloadState, ctx: &Context) {
+        if self.loading.is_some() {
+            self.live.pending_finalize = Some(download);
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let redraw = ctx.clone();
+        let previous = self.playback.take();
+        match std::thread::Builder::new()
+            .name("isg-recording-reader".into())
+            .spawn(move || {
+                drop(previous);
+                let result = finalize_downloaded_recording(
+                    download.recording_id,
+                    download.expected_version,
+                    download.bytes,
+                    download.save_path,
+                )
+                .map_err(LoadError::Live);
+                let _ = tx.send(result);
+                redraw.request_repaint();
+            }) {
+            Ok(_) => self.loading = Some(rx),
+            Err(e) => {
+                self.live.error = Some(format!("Could not start the recording reader. {e}"));
+            }
         }
     }
 
@@ -909,22 +1267,323 @@ impl Replay {
         let result = match loading.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("The recording reader stopped.".into()),
+            Err(TryRecvError::Disconnected) => {
+                Err(LoadError::Local("The recording reader stopped.".into()))
+            }
         };
         self.loading = None;
         match result {
-            Ok(playback) => self.playback = Some(playback),
-            Err(message) => self.error = Some(message),
+            Ok(loaded) => {
+                self.playback = Some(loaded.playback);
+                self.error = None;
+                if let Some(display_path) = loaded.display_path {
+                    self.path = display_path;
+                }
+                if let Some(notice) = loaded.live_notice {
+                    self.live.notice = Some(notice);
+                    self.live.error = None;
+                }
+            }
+            Err(LoadError::Local(message)) => self.error = Some(message),
+            Err(LoadError::Live(message)) => self.live.error = Some(message),
         }
         if let Some(path) = self.next_file.take() {
             self.error = None;
+            self.live.pending_finalize = None;
             self.start(path, ctx);
+        } else if let Some(download) = self.live.pending_finalize.take() {
+            self.start_downloaded(download, ctx);
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
+    fn sync_live_replies(&mut self, store: &mut Store, ctx: &Context) {
+        let epoch = store.connection_epoch();
+        if self.live.connection != Some(epoch) {
+            self.live.reset_session(Some(epoch));
+        }
+        if let Some(value) = store.take_reply(RECORD_START) {
+            match decode_record_status_reply(value) {
+                Ok(status) => {
+                    let version = status.version.unwrap_or(RECORDING_VERSION_V1);
+                    self.live.notice = Some(format!(
+                        "Recording {} started (v{version}).",
+                        status.recording_id
+                    ));
+                    self.live.error = None;
+                    self.live.status = Some(status);
+                }
+                Err(error) => self.live.error = Some(error),
+            }
+        }
+        if let Some(value) = store.take_reply(RECORD_STOP) {
+            match decode_record_status_reply(value) {
+                Ok(status) => {
+                    self.live.notice = Some(if status.recording_id == 0 {
+                        "No active recording on the daemon.".into()
+                    } else {
+                        let version = status.version.unwrap_or(RECORDING_VERSION_V1);
+                        format!(
+                            "Recording {} stopped (v{version}, {} bytes).",
+                            status.recording_id, status.bytes
+                        )
+                    });
+                    self.live.error = None;
+                    self.live.status = Some(status);
+                }
+                Err(error) => self.live.error = Some(error),
+            }
+        }
+        if let Some(value) = store.take_reply(RECORD_STATUS) {
+            match decode_record_status_reply(value) {
+                Ok(status) => {
+                    self.live.error = None;
+                    self.live.status = Some(status);
+                }
+                Err(error) => self.live.error = Some(error),
+            }
+        }
+        if let Some(value) = store.take_reply(RECORD_READ) {
+            if let Some(mut dl) = self.live.download.take() {
+                if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
+                    self.live.error = Some(error.to_owned());
+                } else {
+                    match serde_json::from_value::<RecordPage>(value) {
+                        Ok(page) if valid_record_page(&page, &dl) => {
+                            dl.bytes.extend_from_slice(&page.data);
+                            dl.next_offset = page.next_offset;
+                            dl.pages += 1;
+                            if page.eof {
+                                if dl.next_offset != dl.expected_bytes || dl.bytes.is_empty() {
+                                    self.live.error = Some(
+                                        "Downloaded recording size disagrees with daemon status."
+                                            .into(),
+                                    );
+                                } else {
+                                    self.start_downloaded(dl, ctx);
+                                }
+                            } else if store.request(
+                                RECORD_READ,
+                                "record-read",
+                                json!(RecordReadParams {
+                                    recording_id: dl.recording_id,
+                                    offset: dl.next_offset,
+                                    limit: MAX_RECORD_PAGE,
+                                }),
+                                false,
+                            ) {
+                                self.live.download = Some(dl);
+                                ctx.request_repaint();
+                            } else {
+                                self.live.error =
+                                    Some("Could not queue the next recording page.".into());
+                            }
+                        }
+                        Ok(_) => {
+                            self.live.error = Some(
+                                "Daemon returned an invalid recording page or exceeded the size cap."
+                                    .into(),
+                            );
+                        }
+                        Err(e) => {
+                            self.live.error = Some(format!("Invalid recording page reply: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn live_recording_ui(&mut self, ui: &mut Ui, store: &mut Store, ctx: &Context) {
+        ui.heading("Live recording");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Format");
+            for format in [RecordFormat::V2, RecordFormat::V1] {
+                ui.selectable_value(&mut self.live.format, format, format.label());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Max duration");
+            ui.add(
+                DragValue::new(&mut self.live.max_duration_secs)
+                    .range(MIN_RECORD_DURATION_SECS..=MAX_RECORD_DURATION_SECS)
+                    .suffix(" s"),
+            );
+            ui.label("Max size");
+            ui.add(
+                DragValue::new(&mut self.live.max_bytes)
+                    .range(MIN_RECORD_BYTES..=MAX_RECORD_BYTES)
+                    .suffix(" B"),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Save to (optional)");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.live.save_path)
+                    .char_limit(PATH_LIMIT)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Leave blank to open from a private temporary file"),
+            );
+        });
+        let can_record = store.can_write() && store.connection_epoch() > 0 && !store.readonly;
+        let rpc_busy = store.pending(RECORD_START)
+            || store.pending(RECORD_STOP)
+            || store.pending(RECORD_STATUS)
+            || store.pending(RECORD_READ)
+            || self.live.download.is_some();
+        let active = self.live.status.as_ref().is_some_and(|s| s.active);
+        let can_start = can_record && !rpc_busy && !active;
+        let can_stop =
+            can_record && !rpc_busy && self.live.status.as_ref().is_none_or(|s| s.active);
+        let downloadable = self
+            .live
+            .status
+            .as_ref()
+            .filter(|s| {
+                !s.active && s.recording_id > 0 && s.bytes > 0 && s.bytes <= MAX_RECORD_BYTES
+            })
+            .cloned();
+        let can_download = downloadable.is_some()
+            && !rpc_busy
+            && self.loading.is_none()
+            && self.live.pending_finalize.is_none();
+        if !can_record {
+            ui.weak(
+                "Read-only or Monitor session · Start and Stop recording require Administrator write access.",
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(can_start, Button::new("Start recording"))
+                .clicked()
+            {
+                let max_duration_secs = self
+                    .live
+                    .max_duration_secs
+                    .clamp(MIN_RECORD_DURATION_SECS, MAX_RECORD_DURATION_SECS);
+                let max_bytes = self
+                    .live
+                    .max_bytes
+                    .clamp(MIN_RECORD_BYTES, MAX_RECORD_BYTES);
+                self.live.max_duration_secs = max_duration_secs;
+                self.live.max_bytes = max_bytes;
+                let params = RecordStartParams {
+                    max_duration_secs,
+                    max_bytes,
+                    version: self.live.format.version(),
+                };
+                if store.request(RECORD_START, "record-start", json!(params), true) {
+                    self.live.error = None;
+                    self.live.notice = None;
+                }
+            }
+            if ui
+                .add_enabled(can_stop, Button::new("Stop recording"))
+                .clicked()
+                && store.request(RECORD_STOP, "record-stop", json!(EmptyParams {}), true)
+            {
+                self.live.error = None;
+                self.live.notice = None;
+            }
+            if ui
+                .add_enabled(!rpc_busy, Button::new("Refresh status"))
+                .clicked()
+                && store.request(RECORD_STATUS, "record-status", json!(EmptyParams {}), false)
+            {
+                self.live.error = None;
+            }
+            if ui
+                .add_enabled(can_download, Button::new("Download & open in Replay"))
+                .clicked()
+            {
+                if let Some(status) = downloadable {
+                    match validate_save_path(&self.live.save_path) {
+                        Ok(save_path) => {
+                            let dl = DownloadState {
+                                recording_id: status.recording_id,
+                                expected_bytes: status.bytes,
+                                expected_version: status.version,
+                                next_offset: 0,
+                                pages: 0,
+                                bytes: Vec::new(),
+                                save_path,
+                            };
+                            if store.request(
+                                RECORD_READ,
+                                "record-read",
+                                json!(RecordReadParams {
+                                    recording_id: dl.recording_id,
+                                    offset: 0,
+                                    limit: MAX_RECORD_PAGE,
+                                }),
+                                false,
+                            ) {
+                                self.live.download = Some(dl);
+                                self.live.error = None;
+                                self.live.notice = None;
+                                ctx.request_repaint();
+                            }
+                        }
+                        Err(error) => self.live.error = Some(error),
+                    }
+                }
+            }
+        });
+        if let Some(dl) = &self.live.download {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!(
+                    "Downloading recording {}… {} / {} bytes",
+                    dl.recording_id, dl.next_offset, dl.expected_bytes
+                ));
+            });
+        } else if store.pending(RECORD_START)
+            || store.pending(RECORD_STOP)
+            || store.pending(RECORD_STATUS)
+        {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Updating daemon recording status…");
+            });
+        }
+        if let Some(status) = &self.live.status {
+            let state_text = if status.recording_id == 0 {
+                "Idle"
+            } else if status.active {
+                "Active"
+            } else {
+                "Stopped"
+            };
+            let version_text = match (status.recording_id, status.version) {
+                (0, _) => "None".to_owned(),
+                (_, Some(v)) => format!("v{v}"),
+                (_, None) => "v1".to_owned(),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Status");
+                ui.monospace(format!("id {}", status.recording_id));
+                ui.label(state_text);
+                ui.monospace(version_text);
+                ui.monospace(format!("{} bytes", status.bytes));
+                ui.monospace(format!("{} dropped", status.dropped));
+            });
+        }
+        if let Some(notice) = &self.live.notice {
+            ui.label(notice);
+        }
+        if let Some(error) = &self.live.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, store: Option<&mut Store>) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        let mut live_store = store.filter(|s| s.connected && s.connection_epoch() > 0);
+        if let Some(store) = live_store.as_deref_mut() {
+            self.sync_live_replies(store, &ctx);
+        } else if self.live.connection.is_some() {
+            self.live.reset_session(None);
+        }
         if ctx.current_pass_index() == 0 {
             let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
             if let Some(path) = dropped {
@@ -934,6 +1593,10 @@ impl Replay {
         egui::ScrollArea::vertical()
             .id_salt("recording-page")
             .show(ui, |ui| {
+                if let Some(store) = live_store {
+                    self.live_recording_ui(ui, store, &ctx);
+                    ui.separator();
+                }
                 ui.heading("Offline replay");
                 let label = ui.label("Recording file");
                 let path = ui
@@ -975,11 +1638,10 @@ mod tests {
     use super::*;
     use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect};
     use isg_protocol::{
-        BandwidthSample, GpuObservations, RecordedSample, RecordingLine, Sample, ScanLimits,
-        ScanProgress, StreamKey, RECORDING_VERSION_V1,
+        BandwidthSample, EffectiveRole, GpuObservations, RecordedSample, RecordingLine, Sample,
+        ScanLimits, ScanProgress, StreamKey, WhoAmI,
     };
     use std::fs::File;
-    use std::io::Write;
 
     const BASE: u64 = 8_000_000_000;
     const TRIP: u64 = 100_000_000;
@@ -1146,9 +1808,43 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| view.show(ui));
+                egui::CentralPanel::default().show(ctx, |ui| view.show(ui, None));
             },
         )
+    }
+
+    fn frame_live(
+        ctx: &Context,
+        view: &mut Replay,
+        store: &mut Store,
+        events: Vec<Event>,
+        size: egui::Vec2,
+    ) -> FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| view.show(ui, Some(store)));
+            },
+        )
+    }
+
+    fn click_label_live(ctx: &Context, view: &mut Replay, store: &mut Store, name: &str) {
+        let size = egui::vec2(960.0, 2200.0);
+        let _ = frame_live(ctx, view, store, vec![], size);
+        let out = frame_live(ctx, view, store, vec![], size);
+        let at = label(&out, name).unwrap_or_else(|| panic!("missing clickable label {name:?}"));
+        let _ = frame_live(
+            ctx,
+            view,
+            store,
+            vec![Event::PointerMoved(at), button(at, true)],
+            size,
+        );
+        let _ = frame_live(ctx, view, store, vec![button(at, false)], size);
     }
 
     fn frame(ctx: &Context, view: &mut Replay, events: Vec<Event>) -> FullOutput {
@@ -1960,5 +2656,449 @@ mod tests {
             view.playback.as_ref().unwrap().control.position_ns,
             T_IC_CANCEL
         );
+    }
+
+    #[test]
+    fn live_v2_recording_start_stop_paged_download_opens_directly_in_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture_path = dir.path().join("live-source-v2.jsonl");
+        let nv = nvidia_binding();
+        let obs = GpuObservations {
+            simulated: true,
+            devices: vec![GpuObservation {
+                binding: nv.clone(),
+                provider: "sim.nvml".into(),
+                readings: vec![gpu_reading(
+                    "sim.nvml",
+                    nv.bdf.as_str(),
+                    "rail0",
+                    SampleStatus::Ok,
+                    TimeBasis::DirectRead,
+                    Some(BASE),
+                    Some(42.0),
+                )],
+            }],
+        };
+        let stress = StressStatus {
+            run_id: 77,
+            binding: nv,
+            simulated: true,
+            workload: StressWorkload::Vram,
+            expected_min_work: 128,
+            completed_work: 128,
+            data_errors: 0,
+            termination_reason: Some(TerminationReason::Completed),
+            vram_gib_s: None,
+            interconnect_gb_s: None,
+            backend: Some(ComputeBackend::Simulator),
+            measurement: None,
+        };
+        write_recording(
+            &fixture_path,
+            RECORDING_VERSION_V2,
+            vec![
+                (
+                    0,
+                    RecordingEvent::GpuObservations {
+                        observations: Box::new(obs),
+                    },
+                ),
+                (
+                    TRIP,
+                    RecordingEvent::StressStatus {
+                        status: Box::new(stress),
+                    },
+                ),
+            ],
+        );
+        let payload = fs::read(&fixture_path).unwrap();
+        assert!(payload.len() > 20);
+
+        let ctx = Context::default();
+        let mut view = Replay::default();
+        assert_eq!(view.smoke_state(), (None, String::new()));
+
+        let mut store = Store::new(false);
+        store.online(
+            1,
+            Ok(WhoAmI {
+                sim_mode: true,
+                effective_role: EffectiveRole::Administrator,
+                can_write: true,
+            }),
+        );
+        // Works with zero NVML GPU selected (e.g. AMD-only host).
+        assert!(store.selected_caps().is_none());
+
+        let size = egui::vec2(960.0, 2200.0);
+        let _ = frame_live(&ctx, &mut view, &mut store, vec![], size);
+        let out = frame_live(&ctx, &mut view, &mut store, vec![], size);
+        let texts = painted_texts(&out);
+        assert!(texts.contains(&"Live recording"));
+        assert!(texts.contains(&"v2 (GPU observations + stress)"));
+        assert!(texts.contains(&"v1 (legacy)"));
+        assert!(texts.contains(&"Start recording"));
+
+        // Start v2 recording.
+        click_label_live(&ctx, &mut view, &mut store, "Start recording");
+        let start_req = store.next_call(Instant::now()).unwrap();
+        assert_eq!(start_req.call.key, RECORD_START);
+        assert_eq!(start_req.call.method, "record-start");
+        assert!(start_req.call.write);
+        assert_eq!(
+            start_req.call.params,
+            json!({
+                "max_duration_secs": DEFAULT_RECORD_DURATION_SECS,
+                "max_bytes": DEFAULT_RECORD_BYTES,
+                "version": 2,
+            })
+        );
+        store.complete(
+            start_req,
+            Ok(json!({
+                "recording_id": 91,
+                "active": true,
+                "bytes": 0,
+                "dropped": 0,
+                "version": 2,
+            })),
+            Instant::now(),
+        );
+        let _ = frame_live(&ctx, &mut view, &mut store, vec![], size);
+        let out = frame_live(&ctx, &mut view, &mut store, vec![], size);
+        let texts = painted_texts(&out);
+        assert!(texts.contains(&"id 91"));
+        assert!(texts.contains(&"Active"));
+        assert!(texts.contains(&"v2"));
+
+        // Stop recording.
+        click_label_live(&ctx, &mut view, &mut store, "Stop recording");
+        let stop_req = store.next_call(Instant::now()).unwrap();
+        assert_eq!(stop_req.call.key, RECORD_STOP);
+        assert_eq!(stop_req.call.method, "record-stop");
+        assert!(stop_req.call.write);
+        assert_eq!(stop_req.call.params, json!({}));
+        store.complete(
+            stop_req,
+            Ok(json!({
+                "recording_id": 91,
+                "active": false,
+                "bytes": payload.len(),
+                "dropped": 0,
+                "version": 2,
+            })),
+            Instant::now(),
+        );
+        let _ = frame_live(&ctx, &mut view, &mut store, vec![], size);
+        let out = frame_live(&ctx, &mut view, &mut store, vec![], size);
+        let texts = painted_texts(&out);
+        assert!(texts.contains(&"Stopped"));
+        assert!(texts.contains(&format!("{} bytes", payload.len()).as_str()));
+
+        // Download across two pages and verify it opens directly in Replay without blocking UI.
+        click_label_live(&ctx, &mut view, &mut store, "Download & open in Replay");
+        let split = payload.len() / 2;
+        let page1_req = store.next_call(Instant::now()).unwrap();
+        assert_eq!(page1_req.call.key, RECORD_READ);
+        assert_eq!(page1_req.call.method, "record-read");
+        assert!(!page1_req.call.write);
+        assert_eq!(
+            page1_req.call.params,
+            json!({"recording_id": 91, "offset": 0, "limit": MAX_RECORD_PAGE})
+        );
+        store.complete(
+            page1_req,
+            Ok(json!({
+                "recording_id": 91,
+                "next_offset": split,
+                "data": &payload[..split],
+                "eof": false,
+            })),
+            Instant::now(),
+        );
+        let _ = frame_live(&ctx, &mut view, &mut store, vec![], size);
+
+        let page2_req = store.next_call(Instant::now()).unwrap();
+        assert_eq!(page2_req.call.method, "record-read");
+        assert_eq!(
+            page2_req.call.params,
+            json!({"recording_id": 91, "offset": split, "limit": MAX_RECORD_PAGE})
+        );
+        store.complete(
+            page2_req,
+            Ok(json!({
+                "recording_id": 91,
+                "next_offset": payload.len(),
+                "data": &payload[split..],
+                "eof": true,
+            })),
+            Instant::now(),
+        );
+        let _ = frame_live(&ctx, &mut view, &mut store, vec![], size);
+        wait_for_file(&mut view, &ctx);
+        assert_eq!(
+            view.smoke_state(),
+            (Some(RECORDING_VERSION_V2), String::new())
+        );
+
+        let _ = frame_live(&ctx, &mut view, &mut store, vec![], size);
+        let out = frame_live(&ctx, &mut view, &mut store, vec![], size);
+        let texts = painted_texts(&out);
+        assert!(texts.contains(&"recording-91.jsonl"));
+        assert!(texts
+            .contains(&"Version 2 recording · GPU observations and standalone stress included"));
+        assert!(texts.contains(&"42 W"));
+    }
+
+    #[test]
+    fn live_v1_recording_omits_version_on_wire() {
+        let ctx = Context::default();
+        let mut view = Replay::default();
+        let mut store = Store::new(false);
+        store.online(
+            1,
+            Ok(WhoAmI {
+                sim_mode: false,
+                effective_role: EffectiveRole::Administrator,
+                can_write: true,
+            }),
+        );
+        click_label_live(&ctx, &mut view, &mut store, "v1 (legacy)");
+        click_label_live(&ctx, &mut view, &mut store, "Start recording");
+        let start_req = store.next_call(Instant::now()).unwrap();
+        assert_eq!(start_req.call.method, "record-start");
+        assert!(
+            start_req.call.params.get("version").is_none(),
+            "v1 record-start must omit version on wire: {}",
+            start_req.call.params
+        );
+        assert_eq!(
+            start_req.call.params,
+            json!({
+                "max_duration_secs": DEFAULT_RECORD_DURATION_SECS,
+                "max_bytes": DEFAULT_RECORD_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn monitor_and_readonly_sessions_disable_recording_writes_and_offline_hides_live_ui() {
+        let ctx = Context::default();
+        let size = egui::vec2(960.0, 2200.0);
+
+        // Offline store == None renders ZERO live recording controls.
+        let mut offline_view = Replay::default();
+        let _ = frame_sized(&ctx, &mut offline_view, vec![], size);
+        let out = frame_sized(&ctx, &mut offline_view, vec![], size);
+        let texts = painted_texts(&out);
+        for forbidden in [
+            "Live recording",
+            "Start recording",
+            "Stop recording",
+            "Refresh status",
+            "Download & open in Replay",
+        ] {
+            assert!(
+                !texts.contains(&forbidden),
+                "unexpected live control {forbidden:?} in offline Replay"
+            );
+        }
+
+        // Disconnected store == Some(&mut disconnected) also hides live recording controls.
+        let mut disconnected = Store::new(false);
+        let _ = frame_live(&ctx, &mut offline_view, &mut disconnected, vec![], size);
+        let out = frame_live(&ctx, &mut offline_view, &mut disconnected, vec![], size);
+        assert!(!painted_texts(&out).contains(&"Live recording"));
+
+        // Online Monitor and --readonly Admin sessions disable Start/Stop while allowing Refresh status.
+        for (readonly, identity) in [
+            (
+                false,
+                WhoAmI {
+                    sim_mode: true,
+                    effective_role: EffectiveRole::Monitor,
+                    can_write: false,
+                },
+            ),
+            (
+                true,
+                WhoAmI {
+                    sim_mode: true,
+                    effective_role: EffectiveRole::Administrator,
+                    can_write: true,
+                },
+            ),
+        ] {
+            let mut view = Replay::default();
+            let mut store = Store::new(readonly);
+            store.online(1, Ok(identity));
+            let _ = frame_live(&ctx, &mut view, &mut store, vec![], size);
+            let out = frame_live(&ctx, &mut view, &mut store, vec![], size);
+            let texts = painted_texts(&out);
+            assert!(texts.contains(&"Live recording"));
+            assert!(texts.contains(
+                &"Read-only or Monitor session · Start and Stop recording require Administrator write access."
+            ));
+            click_label_live(&ctx, &mut view, &mut store, "Start recording");
+            click_label_live(&ctx, &mut view, &mut store, "Stop recording");
+            assert!(!store.pending(RECORD_START));
+            assert!(!store.pending(RECORD_STOP));
+            assert!(!store.pending(RECORD_READ));
+            assert!(store
+                .next_call(Instant::now())
+                .is_none_or(|q| q.call.key.is_empty()));
+
+            // Read-only Refresh status still dispatches cleanly.
+            click_label_live(&ctx, &mut view, &mut store, "Refresh status");
+            let status_req = store.next_call(Instant::now()).unwrap();
+            assert_eq!(status_req.call.key, RECORD_STATUS);
+            assert_eq!(status_req.call.method, "record-status");
+            assert!(!status_req.call.write);
+        }
+    }
+
+    #[test]
+    fn live_download_validates_pages_and_save_paths_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("v1-src.jsonl");
+        fixture(&src);
+        let payload = fs::read(&src).unwrap();
+
+        // Save path guards reject parent traversal and overlong paths.
+        assert!(validate_save_path("").unwrap().is_none());
+        assert!(validate_save_path("../escape.jsonl").is_err());
+        assert!(validate_save_path(&"x".repeat(PATH_LIMIT + 1)).is_err());
+
+        // Page validator rejects mismatched recording ID, rewind, empty non-EOF page, and size cap overflow.
+        let dl = DownloadState {
+            recording_id: 5,
+            expected_bytes: 128,
+            expected_version: None,
+            next_offset: 16,
+            pages: 1,
+            bytes: vec![0; 16],
+            save_path: None,
+        };
+        assert!(valid_record_page(
+            &RecordPage {
+                recording_id: 5,
+                next_offset: 20,
+                data: vec![1, 2, 3, 4],
+                eof: false,
+            },
+            &dl,
+        ));
+        assert!(!valid_record_page(
+            &RecordPage {
+                recording_id: 6,
+                next_offset: 20,
+                data: vec![1, 2, 3, 4],
+                eof: false,
+            },
+            &dl,
+        ));
+        assert!(!valid_record_page(
+            &RecordPage {
+                recording_id: 5,
+                next_offset: 16,
+                data: Vec::new(),
+                eof: false,
+            },
+            &dl,
+        ));
+        assert!(!valid_record_page(
+            &RecordPage {
+                recording_id: 5,
+                next_offset: 200,
+                data: vec![1; 184],
+                eof: true,
+            },
+            &dl,
+        ));
+
+        // Atomic save preserves existing target on version mismatch, and writes cleanly when matching.
+        let target = dir.path().join("saved-recording.jsonl");
+        fs::write(&target, b"original-content").unwrap();
+        assert!(finalize_downloaded_recording(
+            5,
+            Some(RECORDING_VERSION_V2),
+            payload.clone(),
+            Some(target.clone()),
+        )
+        .is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original-content");
+
+        let loaded =
+            finalize_downloaded_recording(5, None, payload.clone(), Some(target.clone())).unwrap();
+        assert_eq!(loaded.playback.file.version(), RECORDING_VERSION_V1);
+        assert_eq!(loaded.playback.name, "saved-recording.jsonl");
+        assert_eq!(
+            loaded.display_path.as_deref(),
+            Some(target.to_string_lossy().as_ref())
+        );
+        assert_eq!(fs::read(&target).unwrap(), payload);
+    }
+
+    #[test]
+    fn gap_navigation_jumps_between_gaps_and_hides_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_gaps = dir.path().join("two-gaps.jsonl");
+        const GAP1: u64 = 150_000_000;
+        const GAP2: u64 = 300_000_000;
+        write_recording(
+            &with_gaps,
+            RECORDING_VERSION_V1,
+            vec![
+                (0, snapshot(0, 1, false)),
+                (GAP1, RecordingEvent::Gap { dropped: 2 }),
+                (GAP2, RecordingEvent::Gap { dropped: 5 }),
+                (END, snapshot(END, 2, false)),
+            ],
+        );
+
+        let ctx = Context::default();
+        let mut view = Replay::default();
+        view.open_file(with_gaps, &ctx);
+        wait_for_file(&mut view, &ctx);
+        assert_eq!(
+            view.playback.as_ref().unwrap().gap_positions,
+            vec![GAP1, GAP2]
+        );
+
+        let _ = frame_tall(&ctx, &mut view, vec![]);
+        let out = frame_tall(&ctx, &mut view, vec![]);
+        let texts = painted_texts(&out);
+        assert!(texts.contains(&"Previous gap"));
+        assert!(texts.contains(&"Next gap"));
+
+        // At t = 0: Next gap jumps to GAP1, then GAP2; Previous gap jumps back to GAP1.
+        click_label_tall(&ctx, &mut view, "Next gap");
+        assert_eq!(view.playback.as_ref().unwrap().control.position_ns, GAP1);
+        assert!(view.playback.as_ref().unwrap().control.paused);
+
+        click_label_tall(&ctx, &mut view, "Next gap");
+        assert_eq!(view.playback.as_ref().unwrap().control.position_ns, GAP2);
+
+        // Clicking Next gap at last gap is disabled and does not move cursor.
+        click_label_tall(&ctx, &mut view, "Next gap");
+        assert_eq!(view.playback.as_ref().unwrap().control.position_ns, GAP2);
+
+        click_label_tall(&ctx, &mut view, "Previous gap");
+        assert_eq!(view.playback.as_ref().unwrap().control.position_ns, GAP1);
+
+        // Recording without gaps hides Previous gap / Next gap buttons.
+        let no_gaps = dir.path().join("no-gaps.jsonl");
+        write_recording(
+            &no_gaps,
+            RECORDING_VERSION_V1,
+            vec![(0, snapshot(0, 1, false)), (END, snapshot(END, 2, false))],
+        );
+        view.open_file(no_gaps, &ctx);
+        wait_for_file(&mut view, &ctx);
+        let _ = frame_tall(&ctx, &mut view, vec![]);
+        let out = frame_tall(&ctx, &mut view, vec![]);
+        let texts = painted_texts(&out);
+        assert!(!texts.contains(&"Previous gap"));
+        assert!(!texts.contains(&"Next gap"));
     }
 }

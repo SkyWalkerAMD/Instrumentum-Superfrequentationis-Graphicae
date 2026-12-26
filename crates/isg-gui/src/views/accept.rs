@@ -3,14 +3,15 @@ use super::accept_runner::{
     DEFAULT_REVERSIBLE_TRIAL_SECS, DEFAULT_STRESS_TIMEOUT_MS, DEFAULT_STRESS_WORK,
 };
 use crate::state::{GpuMethod, GpuRequest, GpuResponse, GpuScope, Store};
+use crate::widgets::transaction_id;
 use egui::{Button, ComboBox, DragValue, Grid, RichText, ScrollArea, Ui};
 use isg_protocol::{
     parse_json, AcceptanceMode, AcceptanceProfile, AcceptanceReport, GpuBinding, GpuVendor, PciBdf,
     RpcError, StepOutcome, MAX_EXPECTED_WORK, MAX_STRESS_TIMEOUT_MS,
 };
-use std::fs::OpenOptions;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const ACCEPT_RPC_KEY: &str = "accept.rpc";
@@ -244,6 +245,91 @@ fn read_bounded_report_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+fn check_export_target(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                return Err("Refusing to export acceptance report through a symlink.".into());
+            }
+            if file_type.is_dir() {
+                return Err("Export path refers to a directory, not a file.".into());
+            }
+            if !file_type.is_file() {
+                return Err("Export path must refer to a regular file.".into());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Could not inspect export path: {e}")),
+    }
+}
+
+fn write_bounded_report_file(path: &Path, report: &AcceptanceReport) -> Result<(), String> {
+    let raw_len = path.as_os_str().len();
+    if raw_len == 0 || raw_len > PATH_LIMIT {
+        return Err(format!(
+            "Enter an export file path of 1–{PATH_LIMIT} bytes."
+        ));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Export path must not contain '..' components.".into());
+    }
+    let raw_lossy = path.to_string_lossy();
+    if raw_lossy.ends_with('/') || raw_lossy.ends_with('\\') {
+        return Err("Export path must name a file, not a directory.".into());
+    }
+    let Some(file_name) = path.file_name() else {
+        return Err("Export path must end with a regular file name.".into());
+    };
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return Err("Export path must end with a regular file name.".into());
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|e| format!("Could not inspect export parent directory: {e}"))?;
+    if parent_meta.file_type().is_symlink() {
+        return Err("Export parent directory must not be a symlink.".into());
+    }
+    if !parent_meta.file_type().is_dir() {
+        return Err("Export parent path is not a directory.".into());
+    }
+    check_export_target(path)?;
+
+    validate_report(report)?;
+    let mut data = serde_json::to_vec_pretty(report)
+        .map_err(|e| format!("Could not serialize acceptance report JSON: {e}"))?;
+    data.push(b'\n');
+    if data.len() as u64 > MAX_REPORT_BYTES {
+        return Err("Acceptance report exceeds the 1 MiB size limit.".into());
+    }
+
+    let temp = parent.join(format!(".{}.tmp", transaction_id("accept-export")));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| format!("Could not create temporary export file: {e}"))?;
+    let write_res = file.write_all(&data).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("Could not write temporary export file: {e}"));
+    }
+    if let Err(err) = check_export_target(path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(e) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("Could not finalize acceptance report export: {e}"));
+    }
+    Ok(())
+}
+
 impl AcceptPanel {
     pub fn hidden(&mut self, store: &mut Store) {
         if !self.displayed {
@@ -287,6 +373,13 @@ impl AcceptPanel {
         self.import_error = None;
         self.copy_notice = None;
         Ok(())
+    }
+
+    pub(crate) fn export_report_file(&self, path: &Path) -> Result<(), String> {
+        let Some(loaded) = &self.report else {
+            return Err("No acceptance report loaded to export.".into());
+        };
+        write_bounded_report_file(path, &loaded.report)
     }
 
     fn record_finished_runner(&mut self) {
@@ -798,6 +891,7 @@ impl AcceptPanel {
             .labelled_by(label.id);
         let enter = path_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let mut load_file = false;
+        let mut export_file = false;
         ui.horizontal_wrapped(|ui| {
             load_file = ui
                 .add_enabled(!self.import_path.is_empty(), Button::new("Load JSON"))
@@ -805,17 +899,43 @@ impl AcceptPanel {
             if let Some(loaded) = &self.report {
                 if ui.button("Copy JSON").clicked() {
                     ui.ctx().copy_text(loaded.pretty_json.clone());
+                    self.import_error = None;
                     self.copy_notice = Some("Copied privacy-safe report JSON to clipboard.".into());
                 }
             } else {
                 ui.add_enabled(false, Button::new("Copy JSON"));
             }
+            export_file = ui
+                .add_enabled(
+                    self.report.is_some() && !self.import_path.is_empty(),
+                    Button::new("Export JSON"),
+                )
+                .on_hover_text(
+                    "Atomically export privacy-safe acceptance report JSON to the path above",
+                )
+                .clicked();
             ui.weak("Or drop a report JSON file here.");
         });
         if load_file || (enter && !self.import_path.is_empty()) {
             let path = PathBuf::from(&self.import_path);
             if let Err(err) = self.load_report_file(&path) {
                 self.import_error = Some(err);
+            }
+        }
+        if export_file {
+            let path = PathBuf::from(&self.import_path);
+            match self.export_report_file(&path) {
+                Ok(()) => {
+                    self.import_error = None;
+                    self.copy_notice = Some(format!(
+                        "Exported privacy-safe report JSON to {}.",
+                        path.display()
+                    ));
+                }
+                Err(err) => {
+                    self.copy_notice = None;
+                    self.import_error = Some(err);
+                }
             }
         }
 
@@ -1640,5 +1760,104 @@ mod tests {
         panel.selected = Some(AMD_BDF.parse().unwrap());
         let _ = render(&ctx, &mut panel, &mut store, vec![]);
         assert_eq!(panel.selected, Some(NV_BDF.parse().unwrap()));
+    }
+
+    #[test]
+    fn export_json_writes_atomically_and_rejects_symlinks_and_bad_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = AcceptanceReport {
+            version: 1,
+            mode: AcceptanceMode::Sim,
+            profile: Some(AcceptanceProfile::AmdV04),
+            reversible_trial_secs: 0,
+            passed: true,
+            steps: vec![AcceptanceStep {
+                step: "connection".into(),
+                outcome: StepOutcome::Passed,
+                reason: "mode_verified".into(),
+            }],
+        };
+
+        let ctx = Context::default();
+        let mut store = Store::new(true);
+        let mut panel = AcceptPanel::default();
+        panel
+            .load_report_json(&serde_json::to_string(&report).unwrap())
+            .unwrap();
+
+        // Valid atomic export via UI button creates file cleanly with zero leftover temp files.
+        let out_path = dir.path().join("exported-report.json");
+        panel.import_path = out_path.to_string_lossy().into_owned();
+        click_label(&ctx, &mut panel, &mut store, "Export JSON");
+        assert!(panel.import_error.is_none(), "{:?}", panel.import_error);
+        let notice = panel.copy_notice.as_deref().unwrap_or("");
+        assert!(notice.contains("Exported privacy-safe report JSON to"));
+        let written = fs::read_to_string(&out_path).unwrap();
+        assert!(written.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<AcceptanceReport>(&written).unwrap(),
+            report
+        );
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        // Atomic overwrite of existing regular file succeeds and round-trips through load_report_file.
+        fs::write(&out_path, b"stale").unwrap();
+        panel.export_report_file(&out_path).unwrap();
+        let mut reloaded = AcceptPanel::default();
+        reloaded.load_report_file(&out_path).unwrap();
+        assert_eq!(reloaded.report.as_ref().unwrap().report, report);
+
+        // Bad paths rejected: empty, oversized (>4096), '..', directory, trailing slash, missing parent.
+        assert!(panel.export_report_file(Path::new("")).is_err());
+        let too_long = PathBuf::from("a".repeat(PATH_LIMIT + 1));
+        assert!(panel.export_report_file(&too_long).is_err());
+        let traversal = dir.path().join("..").join("escape.json");
+        assert!(panel
+            .export_report_file(&traversal)
+            .unwrap_err()
+            .contains(".."));
+        assert!(panel
+            .export_report_file(dir.path())
+            .unwrap_err()
+            .contains("directory"));
+        let trailing_slash = PathBuf::from(format!("{}/", dir.path().join("sub").display()));
+        assert!(panel.export_report_file(&trailing_slash).is_err());
+        let missing_parent = dir.path().join("does-not-exist").join("report.json");
+        assert!(panel.export_report_file(&missing_parent).is_err());
+
+        // Symlink rejection (file symlink, dangling symlink, and symlinked parent directory).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = dir.path().join("victim.json");
+            fs::write(&victim, b"keep-me").unwrap();
+            let file_link = dir.path().join("link.json");
+            symlink(&victim, &file_link).unwrap();
+            assert!(panel
+                .export_report_file(&file_link)
+                .unwrap_err()
+                .contains("symlink"));
+            assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+
+            let dangling_link = dir.path().join("dangling.json");
+            symlink(dir.path().join("nonexistent-target.json"), &dangling_link).unwrap();
+            assert!(panel
+                .export_report_file(&dangling_link)
+                .unwrap_err()
+                .contains("symlink"));
+
+            let real_dir = dir.path().join("real_dir");
+            fs::create_dir(&real_dir).unwrap();
+            let dir_link = dir.path().join("dir_link");
+            symlink(&real_dir, &dir_link).unwrap();
+            assert!(panel
+                .export_report_file(&dir_link.join("out.json"))
+                .unwrap_err()
+                .contains("symlink"));
+        }
     }
 }

@@ -1,12 +1,12 @@
 # ISG v0.4.0 最终发布资产四机复验操作手册
 
-- **修订日期**：2026-12-25（JST，UTC+9）
+- **修订日期**：2026-12-26（JST，UTC+9）
 - **目标版本**：`v0.4.0` · 正式提交 `d1ff6b9b783dd977ac7f215d55495eef3990ee88` · 附注标签对象 `55a747e6a961d1bfd4441472f9a0f5f34afeae02` · 发布时间 `2026-12-23T08:56:47Z`
 - **升级基线**：`v0.3.0` · 提交 `186fae38009b37f09c13878bc8bbdcd6b84f2c3c` · 附注标签对象 `9c976a127f52ff989885896366872634190986ea` · `SHA256SUMS` 摘要 `90c79c03d5a743181828b6ae36e4e97e34bf2ac6b40a7dc5972a962035d057c0`
 - **目标矩阵**：Rocky Linux 8.10（`rocky8`，SELinux Enforcing，systemd 239）、Rocky Linux 9.9（`rocky9`，SELinux Enforcing，systemd 252）、Rocky Linux 10.3（`rocky10`，SELinux Enforcing，systemd 257）、Ubuntu 24.04（`ubuntu24.04`，systemd 255）
-- **范围边界**：本手册采用**离线自管四台一次性虚拟机**复验最终发布包，**不启用** GitHub Actions 自托管 `full_rhel` 矩阵（`workflow_dispatch` 的 `full_rhel` 选项保持关闭）。本手册仅覆盖原生软件包的安装、升级、降级、卸载、systemd 沙箱与 SELinux Enforcing 审计闭环，不替代实体 NVIDIA/AMD GPU 实卡验收；实卡验收另见 [HARDWARE-ACCEPTANCE.md](HARDWARE-ACCEPTANCE.md) 与 [V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md)。
+- **范围边界与源码行号口径**：本手册采用**离线自管四台一次性虚拟机**复验已发布的原版 `v0.4.0`（`d1ff6b9`）最终资产，**不启用** GitHub Actions 自托管 `full_rhel` 矩阵（`workflow_dispatch` 的 `full_rhel` 选项保持关闭）。文中凡标注源码行号（如 `rehearse-v04.py:*`、`test-installed-compute.py:*`、`test-package.sh:*`、`test-package-audit.py:*`、`isg.te 1.2`、`isg.spec:*`）以及 `v04_e2e.py` 5 项用例统计，均严格对应已封存的 **`v0.4.0`（`d1ff6b9`）源码包（`isg-0.4.0-src.tar.gz`）**；在当前 `HEAD`（`v0.5.0` 预发布筹备分支）上，`scripts/rehearse-v04.py` 已收敛为调用 [`scripts/rehearse-release.py`](../scripts/rehearse-release.py) 的固定 `0.4.0`/`0.3.0` 向后兼容封装，`packaging/selinux/isg.te` 已升级至 `1.3`（已显式向 `init_t` 授予 `isg_service_runtime:dir` `mounton`），且 `tests/v04_e2e.py` 已扩充至 10+ 项用例。若需演练 `v0.5.0` 预发布候选包（`v0.4.0 -> 0.5.0 -> v0.4.0` 与 `v0.3.0 -> 0.5.0 -> v0.3.0`），请使用 [`scripts/rehearse-release.py`](../scripts/rehearse-release.py) 并参阅 [0.5 预发布说明](V05-PRERELEASE-NOTES.md)。本手册不替代实体 NVIDIA/AMD GPU 实卡验收；实卡验收另见 [HARDWARE-ACCEPTANCE.md](HARDWARE-ACCEPTANCE.md) 与 [V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md)。
 
-相关文档与脚本：[v0.4 打包与验收说明](V04-PACKAGING.md) · [v0.4 交接与净室审计](audits/10-v04-handoff-and-cleanroom-audit.md) · [v0.4 实卡 GPU 验收方案](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md) · [v0.4 发布后整改设计](V04-POST-RELEASE-REMEDIATION-DESIGN.md) · [构建与包测试](../scripts/README.md) · [四机预演入口](../scripts/rehearse-v04.py) · [生命周期测试入口](../scripts/test-package.sh) · [审计核验器](../scripts/test-package-audit.py) · [安装态工作进程测试](../scripts/test-installed-compute.py)
+相关文档与脚本：[v0.4 打包与验收说明](V04-PACKAGING.md) · [0.5 预发布说明](V05-PRERELEASE-NOTES.md) · [v0.4 交接与净室审计](audits/10-v04-handoff-and-cleanroom-audit.md) · [v0.4 实卡 GPU 验收方案](V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md) · [v0.4 发布后整改设计](V04-POST-RELEASE-REMEDIATION-DESIGN.md) · [构建与包测试](../scripts/README.md) · [参数化预演入口](../scripts/rehearse-release.py) · [v0.4 兼容预演入口](../scripts/rehearse-v04.py) · [生命周期测试入口](../scripts/test-package.sh) · [审计核验器](../scripts/test-package-audit.py) · [安装态工作进程测试](../scripts/test-installed-compute.py)
 
 ---
 
@@ -18,13 +18,13 @@
 
 在首轮托管 CI（运行 `50988415335`）的 Ubuntu 22.04 虚拟机安装测试中，暴露出仅依赖 `TemporaryFileSystem=/run:ro` 时计算工作进程仍可见控制套接字且只读挂载不阻止 Unix 套接字 `connect()`。最终提交 `d1ff6b9` 相对 `42792ff` 修改了两个文件（可通过 `git diff 42792ffeaa643d8d3f117622916288e8c30ad8d1..d1ff6b9b783dd977ac7f215d55495eef3990ee88` 复核）：
 
-1. **[`packaging/systemd/isg-compute@.service`](../packaging/systemd/isg-compute@.service)**（第 44–46 行）：在 `TemporaryFileSystem=/run:ro` 与 `BindReadOnlyPaths=-/run/udev/data` 之后新增独立屏蔽指令：
+1. **[`packaging/systemd/isg-compute@.service`](../packaging/systemd/isg-compute@.service)**（`d1ff6b9` 第 44–46 行）：在 `TemporaryFileSystem=/run:ro` 与 `BindReadOnlyPaths=-/run/udev/data` 之后新增独立屏蔽指令：
    ```ini
    # Mask the socket directories independently of the parent mount. A read-only
    # view of a host socket still permits connect(). Activation uses only fd 3.
    InaccessiblePaths=-/run/isg -/run/isg-compute -/run/isg-sim -/run/dbus
    ```
-2. **[`scripts/test-installed-compute.py`](../scripts/test-installed-compute.py)**（第 94–100 行）：将 `run/isg-sim/device.sock` 加入命名空间屏蔽断言列表，并将原 `not os.path.lexists(...)` 检查收紧为显式 `(root / hidden).lstat()` 且**仅接受 `FileNotFoundError`**（若路径以不可访问的占位节点存在而抛出 `PermissionError`/`EACCES`，直接判失败）。
+2. **[`scripts/test-installed-compute.py`](../scripts/test-installed-compute.py)**（`d1ff6b9` 第 94–100 行）：将 `run/isg-sim/device.sock` 加入命名空间屏蔽断言列表，并将原 `not os.path.lexists(...)` 检查收紧为显式 `(root / hidden).lstat()` 且**仅接受 `FileNotFoundError`**（若路径以不可访问的占位节点存在而抛出 `PermissionError`/`EACCES`，直接判失败）。
 
 ### 1.2 托管 CI 的覆盖边界（EL 系 0 次 systemd / Enforcing 实测）
 
@@ -82,7 +82,7 @@
 
 从 GitHub Release `https://github.com/SkyWalkerAMD/Instrumentum-Superfrequentationis-Graphicae/releases/download/v0.3.0/` 获取并放入 `/mnt/isg-v04-rehearsal/v0.3.0/`：
 
-- `SHA256SUMS`：自身 SHA-256 必须精确等于 **`90c79c03d5a743181828b6ae36e4e97e34bf2ac6b40a7dc5972a962035d057c0`**（硬编码于 `scripts/rehearse-v04.py:18`）。
+- `SHA256SUMS`：自身 SHA-256 必须精确等于 **`90c79c03d5a743181828b6ae36e4e97e34bf2ac6b40a7dc5972a962035d057c0`**（硬编码于 `d1ff6b9` 原版 `scripts/rehearse-v04.py:18`；`HEAD` 由 [`scripts/rehearse-release.py`](../scripts/rehearse-release.py) 内置基线表托管）。
 - Rocky 8/9/10 必需：`isg-0.3.0-1.el8.x86_64.rpm`、`isg-gui-0.3.0-1.el8.x86_64.rpm`。
 - Ubuntu 24.04 必需：`isg_0.3.0-1_ubuntu24.04_amd64.deb`、`isg-gui_0.3.0-1_ubuntu24.04_amd64.deb`（`rehearse-v04.py` 强制要求 v0.3.0 基线 DEB 保留 `_ubuntu24.04_` 发行后缀名）。
 - **自动客户端提取核验**：`rehearse-v04.py --run` 会自动从已核验的 `v0.3.0` 核心包提取 `usr/bin/isgctl` 作为 `ISG_V03_CTL` 供 `tests/v04_e2e.py` 使用，并强制校验其 SHA-256 等于 **`30cd806af70aff7205fa0d8977c4eb50a93aeb2b394550916a85192cb564866c`**（无需手工提取）。
@@ -164,7 +164,7 @@ bash scripts/verify-reproducible.sh "$STAGE/v0.4.0/bundle"
    mkdir -p /mnt/isg-v04-rehearsal/src
    tar -C /mnt/isg-v04-rehearsal/src -xzf /mnt/isg-v04-rehearsal/v0.4.0/release-manifest/isg-0.4.0-src.tar.gz
    ```
-2. **严禁在 `--deb-dir` 中混放后缀名与无后缀名 DEB**：`/mnt/isg-v04-rehearsal/v0.4.0/deb/` 只放官方发布命名的 `isg_0.4.0-1_ubuntu24.04_amd64.deb` 与 `isg-gui_0.4.0-1_ubuntu24.04_amd64.deb`；若同时存在构建名 `isg_0.4.0-1_amd64.deb`，`rehearse-v04.py:103-105` 会直接拒绝。
+2. **严禁在 `--deb-dir` 中混放后缀名与无后缀名 DEB**：`/mnt/isg-v04-rehearsal/v0.4.0/deb/` 只放官方发布命名的 `isg_0.4.0-1_ubuntu24.04_amd64.deb` 与 `isg-gui_0.4.0-1_ubuntu24.04_amd64.deb`；若同时存在构建名 `isg_0.4.0-1_amd64.deb`，`d1ff6b9` 原版 `rehearse-v04.py:103-105`（`HEAD` 位于 `scripts/rehearse-release.py`）会直接拒绝。
 3. **严禁将 Ubuntu 22.04（Jammy）DEB 放入 `ubuntu24.04` 目录**：`isg_0.4.0-1_ubuntu22.04_amd64.deb`（`20ebead7...`）把 systemd 与 udev 单元打包在 `/lib/...` 下，而 Ubuntu 24.04 要求 `/usr/lib/...`（`b98970bc...`），误放会在 `--run` 的 vendor payload 检查中失败。
 4. **清理旧 RC 残留**：切勿在 `/mnt/isg-v04-rehearsal/` 复用任何来自 `42792ff` RC 的 RPM、DEB 或源码树。
 
@@ -411,7 +411,7 @@ apt-get -y install \
 
 ### 3.4 `scripts/rehearse-v04.py` CLI 参数、返回码与跨平台预检说明
 
-#### 精确 CLI 参数（`rehearse-v04.py:268-291`）
+#### 精确 CLI 参数（`d1ff6b9` 原版 `rehearse-v04.py:268-291`；`HEAD` 已封装至 `scripts/rehearse-release.py`）
 
 - **互斥模式开关**（同时传入任意两个将直接返回退出码 `2`）：
   - `--plan`（*未传模式参数时的默认模式*）：打印按目标生成的 Linux 来宾执行命令；零文件系统读写。
@@ -431,17 +431,17 @@ apt-get -y install \
 | --- | --- |
 | **`0`** | `--help`、`--plan`、通过的 `--preflight`，或全量通过的 `--run`。 |
 | **`2`** | `argparse` 参数错误（未知选项、非法 `--target`、混用互斥模式开关、传入超过 1 个 `--target`，或 `--run` 缺少 `--target`）。 |
-| **`1`** | 捕获 `(ValueError, OSError, subprocess.CalledProcessError)`（第 317–318 行），向 stderr 输出 `v0.4 rehearsal: <原因>`（缺文件/符号链接、摘要/魔数/ELF/载荷不匹配、来宾 OS/虚拟化/root/SELinux/干净度未通过、`/run/isg-v04-rehearsal.lock` 并发冲突，或子脚本失败）。 |
+| **`1`** | 捕获 `(ValueError, OSError, subprocess.CalledProcessError)`（`d1ff6b9` 第 317–318 行），向 stderr 输出 `v0.4 rehearsal: <原因>`（缺文件/符号链接、摘要/魔数/ELF/载荷不匹配、来宾 OS/虚拟化/root/SELinux/干净度未通过、`/run/isg-v04-rehearsal.lock` 并发冲突，或子脚本失败）。 |
 
 #### 跨平台（含 Windows Python 3.x）预检兼容性与校验边界
 
 - **`--plan`（完全兼容，退出码 `0`）**：仅使用纯标准库（`argparse`、`shlex.quote`、`print`），零文件系统与 POSIX 调用；如需生成直接复制到 Linux VM 的命令，请显式传入 `/mnt/isg-v04-rehearsal/...` 形式的 Linux 路径。
 - **`--preflight`（在 Windows / 非 Linux Python 3.x 上直接可用，退出码 `0`）**：所有 POSIX 专属导入与调用（`fcntl`、`os.O_NOFOLLOW`、`os.geteuid()`、`/etc/os-release`、`/proc/1/comm`、`systemd-detect-virt`、`getenforce`）均严格位于 `if args.run:` 分支内，`--preflight` 仅调用跨平台 `Path.lstat`、`stat.S_ISREG`、`Path.read_bytes`、`os.path.lexists`、`hashlib.sha256`。在非 Linux 主机预检本地暂存目录时须注意：
   1. 显式传入 `--release-dir`、`--baseline-dir`、`--rpm-dir`、`--deb-dir` 覆盖默认 `/staging/...` 路径；
-  2. 两份 `SHA256SUMS`（`v0.3.0` 与 `v0.4.0/bundle`）必须保持**纯 LF（`\n`）**字节，CRLF 会同时破坏固定 `BASELINE_SHA256` 与 `verify_release()` 第 86 行的 `"{}  {}\n"` 逐字节比对；
+  2. 两份 `SHA256SUMS`（`v0.3.0` 与 `v0.4.0/bundle`）必须保持**纯 LF（`\n`）**字节，CRLF 会同时破坏固定 `BASELINE_SHA256` 与 `verify_release()`（`d1ff6b9` 第 86 行）的 `"{}  {}\n"` 逐字节比对；
   3. 每个暂存文件必须是**常规文件**（不可为符号链接，`regular()` 使用 `lstat` + `S_ISREG` 校验）；
-  4. **`--preflight` 校验边界**：仅校验 `v0.3.0` 清单与基线包 SHA-256、`v0.4.0` 6 行 `bundle/SHA256SUMS` + 5 个 x86-64 ELF 文件头 + `BUILD-INFO` 摘要、以及暂存的 `v0.4.0` RPM/DEB 文件魔数并打印其 SHA-256；**不会**检查 `BUILD-INFO` 内容、`check-elf.sh` ABI/GLIBC、`check-package-split.py`、包内载荷（含 `isg-compute@.service`）、`v0.3.0` `isgctl`（`30cd806a...`）或 Noble `/usr/lib/` 路径（这些检查仅在 Linux VM 的 `--run` 及第 2.6 节前置闸门中完成）。
-- **`--run` 在非 x86_64 Linux 主机上安全拦截（退出码 `1`）**：`guest_version()`（第 147–148 行）在调用 `os.geteuid()` 或 `fcntl` 之前即退出并报错 `v0.4 rehearsal: native execution requires an x86_64 Linux guest`。
+  4. **`--preflight` 校验边界**：仅校验 `v0.3.0` 清单与基线包 SHA-256、`v0.4.0` 6 行 `bundle/SHA256SUMS` + 5 个 x86-64 ELF 文件头 + `BUILD-INFO` 摘要、以及暂存的 `v0.4.0` RPM/DEB 文件魔数并打印其 SHA-256；**不会**检查 `BUILD-INFO` 内容、`check-elf.sh` ABI/GLIBC、`check-package-split.py`、包内载荷（含 `isg-compute@.service`）、`v0.3.0` `isgctl`（`30cd806a...`）或 Noble `/usr/lib/` 路径（这些检查仅在 Linux VM 的 `--run` 及第 2.6 节前置闸门中完成；在 `HEAD` 上进行 `v0.5.0` 预发布预检时，可使用 [`scripts/rehearse-release.py`](../scripts/rehearse-release.py) 及可选 `--candidate-sha256`）。
+- **`--run` 在非 x86_64 Linux 主机上安全拦截（退出码 `1`）**：`guest_version()`（`d1ff6b9` 第 147–148 行）在调用 `os.geteuid()` 或 `fcntl` 之前即退出并报错 `v0.4 rehearsal: native execution requires an x86_64 Linux guest`。
 
 ### 3.5 四台虚拟机三段式执行命令（`--plan` -> `--preflight` -> root `--run`）
 
@@ -553,7 +553,7 @@ sudo python3 -B scripts/rehearse-v04.py --run --target ubuntu24.04 \
 ### 4.1 Rocky 8.10 / 9.9 / 10.3（SELinux Enforcing）共性硬判据
 
 1. **包生命周期与套件全通过**：
-   - `rehearse-v04.py --run` 进程退出码为 `0`；每台共计 **26/26** 项通过（`v04_e2e.py` 5 项 + `run-e2e.sh` 18 项 + `run-installed-unit-e2e.sh` 1 项 + `run-systemd-e2e.sh` 2 项）。
+   - `rehearse-v04.py --run` 进程退出码为 `0`；在原版 `v0.4.0`（`d1ff6b9`）源码包下每台共计 **26/26** 项通过（`v04_e2e.py` 5 项 + `run-e2e.sh` 18 项 + `run-installed-unit-e2e.sh` 1 项 + `run-systemd-e2e.sh` 2 项；注：`v0.5.0` 预发布分支已扩充 `tests/v04_e2e.py` 用例，详见 [0.5 预发布说明](V05-PRERELEASE-NOTES.md) 与 [测试说明](../tests/README.md)）。
    - 完成 `v0.3.0 -> v0.4.0 -> v0.3.0` 往返（保留既有配置、模拟状态、`isg-admin` GID，降级后清除 v0.4 计算单元与工作进程）、`v0.3.0` 卸载、全新 `v0.4.0` 核心包安装（`isg-compute` UID/GID 跨重装保持不变）与运行态卸载（原始 `isgd`/`isg-sim` 进程终止，公共/私有套接字与单元注册清零，`semodule -s targeted -lfull` 中无 `isg` 模块残留）。
 2. **零拒绝与零审计丢失**：
    - 全部审计窗口（含完整生命周期 `lifecycle.json` 及全部运行期窗口 JSON）必须满足：`denied == 0`、`lost_start == 0`、`lost_end == 0`（即 `lost == [0, 0]`）、`raw_avc == 0`、`errors == []`、`unexpected_records == []`。
@@ -574,7 +574,7 @@ sudo python3 -B scripts/rehearse-v04.py --run --target ubuntu24.04 \
    | 活跃进程域 | `isgd.service`、`isg-sim.service`、`isg-compute@*.service` | `isgd_t`、`isg_sim_t`、`isg_compute_t`（均 `NoNewPrivs=1`、`Seccomp=2`、`CapBnd=0`） |
 
 4. **`d1ff6b9` 修复专项验收（systemd 239 / 252 / 257）**：
-   - `test-package.sh:461` 确认已安装单元文件与 `packaging/systemd/isg-compute@.service`（含 `InaccessiblePaths=-/run/isg -/run/isg-compute -/run/isg-sim -/run/dbus`）逐字节一致。
+   - `d1ff6b9` `test-package.sh:461` 确认已安装单元文件与 `packaging/systemd/isg-compute@.service`（含 `InaccessiblePaths=-/run/isg -/run/isg-compute -/run/isg-sim -/run/dbus`）逐字节一致。
    - `scripts/test-installed-compute.py` 在 systemd 239（Rocky 8.10）、252（Rocky 9.9）、257（Rocky 10.3）与 Enforcing 下通过，并打印完整 JSON：确认普通账户 `nobody` 连接 `/run/isg-compute/worker.sock` 返回 `EACCES`；工作进程私有挂载命名空间中 `dev/nvidiactl`、`dev/kfd`、`dev/mem`、`dev/port`、`run/isg/isgd.sock`、`run/isg-compute/worker.sock`、`run/isg-sim/device.sock`、`run/dbus/system_bus_socket` 八条路径的 `lstat()` **全部抛出 `FileNotFoundError`**；断开连接后工作进程与激活实例干净退出，原 `isgd.service` `MainPID` 未重启且 `/proc/<pid>/maps` 中未加载 `libvulkan*.so`。
    - `packaging/selinux/check-compute-policy.py` 与 `check-provider-policy.py` 在 Enforcing 活体内核下通过。
 
@@ -601,7 +601,7 @@ sudo python3 -B scripts/rehearse-v04.py --run --target ubuntu24.04 \
 
 ### 4.4 Ubuntu 24.04（`ubuntu24.04`）判据、外层 `auditd` 封装与 22.04/26.04 覆盖边界
 
-1. **脚本内置行为说明**：`scripts/rehearse-v04.py:30-31` 对 `ubuntu24.04` 固定向 `scripts/test-package.sh` 传入 `--systemd`（而非 `--enforcing`），因此脚本内部**不会**调用 `auditctl`/`ausearch` 或输出 `lifecycle.json`。
+1. **脚本内置行为说明**：`d1ff6b9` 原版 `scripts/rehearse-v04.py:30-31`（`HEAD` 位于 `scripts/rehearse-release.py`）对 `ubuntu24.04` 固定向 `scripts/test-package.sh` 传入 `--systemd`（而非 `--enforcing`），因此脚本内部**不会**调用 `auditctl`/`ausearch` 或输出 `lifecycle.json`。
 2. **核心必过判据**：
    - 26/26 项全过（`v04=5` + `process=18` + `installed-unit=1` + `systemd=2`），完成 `v0.3.0 -> v0.4.0 -> v0.3.0` 往返、全新核心安装（`isg-compute` UID/GID 稳定）与运行态 `apt-get purge` 彻底清理（`dpkg-query` 无 `isg`/`isg-gui` 记录及 `rc` 残留）。
    - `scripts/test-installed-compute.py` 在 Ubuntu 24.04 systemd（255）上通过，证实 `d1ff6b9` 的 `InaccessiblePaths` 使全部 8 条屏蔽路径返回 `FileNotFoundError`。
@@ -661,7 +661,7 @@ sudo python3 -B scripts/rehearse-v04.py --run --target ubuntu24.04 \
 
 ### 5.1 `isg-compute@.service` 挂载命名空间在 systemd 239 / 252 / 257 下的执行轨迹
 
-对照 [`packaging/systemd/isg-compute@.service`](../packaging/systemd/isg-compute@.service)（第 42–46、59–190 行），PID 1 建立私有挂载命名空间的五步时序如下：
+对照 [`packaging/systemd/isg-compute@.service`](../packaging/systemd/isg-compute@.service)（`d1ff6b9` 第 42–46、59–190 行），PID 1 建立私有挂载命名空间的五步时序如下：
 
 1. **挂载前路径解析**：`chase_all_symlinks()` 先在宿主机根文件系统上解析路径；此时 `/run/isg`、`/run/isg-compute`、`/run/isg-sim`、`/run/dbus` 与 `/run/udev/data` 均存在，因此不会在挂载前被剔除。
 2. **字典序挂载执行**：systemd 按路径字典序先挂载 `/run`（`TemporaryFileSystem=/run:ro`，初始创建可写 `tmpfs`，延迟到 `make_read_only()` 再切换为 `MS_RDONLY`），随后才处理 `/run/{dbus,isg,isg-compute,isg-sim}`（`InaccessiblePaths=-...`）和 `/run/udev/data`（`BindReadOnlyPaths=-/run/udev/data`）。
@@ -669,17 +669,17 @@ sudo python3 -B scripts/rehearse-v04.py --run --target ubuntu24.04 \
 4. **回挂 udev 数据并只读封口**：`BindReadOnlyPaths=-/run/udev/data` 调用 `mkdir_p_label("/run/udev/data")`（创建 `udev_var_run_t` 或 `tmpfs_t` 目录）并绑定挂载宿主机 `/run/udev/data`，最后由 `make_read_only()` 将 `/run` 与 `/run/udev/data` 重新挂载为 `MS_RDONLY`。
 5. **设备隔离与渲染节点绑定**：`PrivateDevices=yes` 叠加 64 条 `BindPaths=-/dev/dri/renderD128..191` 在无 GPU 的虚拟机上跳过不存在节点；若虚拟机挂载了虚拟 GPU（例如 `virtio-gpu` 生成 `/dev/dri/renderD128`），systemd 会自动创建并绑定挂载 `/dev/dri/renderD128`，此时需额外关注 Enforcing 下 `init_t` 对 `dri_device_t` 的挂载权限。
 
-### 5.2 故障特征与诊断命令速查表（F1–F7）
+### 5.2 故障特征与诊断命令速查表（F1–F7，行号对应 `d1ff6b9` 原版 `v0.4.0`）
 
 | 编号 | 故障特征（报错原文 / 退出状态） | 根因与受影响目标 | 精确诊断命令 |
 | --- | --- | --- | --- |
-| **F1** | `Installed compute worker: incomplete worker handshake`（`test-installed-compute.py:33,149`）或 20 秒超时 | `isg-compute.socket`（`Accept=yes`）接受连接后，`isg-compute@<inst>.service` 在 `execve()` 之前因 **`status=226/NAMESPACE`**（或 `203/EXEC`、`217/USER`、`229/SELINUX_CONTEXT`）中止并关闭 fd 3，未发出 `{"type":"hello"}\n`。常见原因：`TemporaryFileSystem=/run:ro` 只读时机与 `mkdir_p_label("/run/udev/data")` 冲突、`InaccessiblePaths` 失败、虚拟 GPU 上 `BindPaths=-/dev/dri/renderD128` 失败，或 SELinux `init_t` 拒绝（systemd 239/252/257）。 | `journalctl -b --no-pager -u isg-compute.socket -u 'isg-compute@*'`; `systemctl status 'isg-compute@*' --no-pager`; `ausearch --input-logs --raw -m AVC,USER_AVC -ts recent`; `systemd-analyze verify /usr/lib/systemd/system/isg-compute.{socket,@.service}` |
-| **F2** | `226/NAMESPACE` 伴随原始 `AVC` `avc: denied { mounton }`（或 `create`/`setattr`），`scontext=system_u:system_r:init_t:s0`；或非致命 `AVC` 导致最终审计核验失败（`test-package.sh:777`） | [`packaging/selinux/isg.te`](../packaging/selinux/isg.te)（第 21、98 行）**未**向 `init_t` 授予 `isg_service_runtime:dir` 的 `mounton`，依赖发行版 `targeted` 基础策略。当 PID 1 准备 `/run/udev/data`（`udev_var_run_t:dir`）、`/run`（`tmpfs_t:dir`）、宿主机 `/run/{isg,isg-compute,isg-sim,dbus}`（`isgd_runtime_t`/`isg_compute_runtime_t`/`isg_sim_runtime_t`/`system_dbusd_var_run_t`）或虚拟 `/dev/dri/renderD128`（`dri_device_t:chr_file`）时，任何缺失的 `init_t` `mounton` 或 `isg_compute_t` 权限都会触发 `226/NAMESPACE` 或在 Rocky 8/9/10 严格零 AVC 审计中失败。 | `ausearch --input-logs -m AVC,USER_AVC -ts recent`; 查看 `$EVID/isg-package-audit.*/{lifecycle,runtime}.{audit,json}`; `ls -ldZ /run/isg* /run/dbus /run/udev/data /dev/dri /dev/dri/* 2>&1`; `python3 -B packaging/selinux/check-compute-policy.py`（需要离线策略查询时在独立分析机用 `sesearch`） |
-| **F3** | `Installed compute worker: [Errno 13] Permission denied: '/proc/<pid>/root/run/...'`（`PermissionError`），或 `[Errno 20] Not a directory`（`NotADirectoryError`），或 `unexpected private namespace entry <path>`（`ValueError`） | `test-installed-compute.py:96-100` **仅捕获 `FileNotFoundError`（`ENOENT`）**！若 `(root / hidden).lstat()` 遇到 `EACCES`（LSM/Yama/`hidepid` 阻断 `/proc/<pid>/root`，或被 `0000` 权限的 `InaccessiblePaths` 占位目录阻断遍历）会抛出未捕获 `PermissionError`；若目标被覆挂为 `inaccessible/reg` 占位文件会抛出 `NotADirectoryError`；若 `TemporaryFileSystem=/run:ro` 未隔离 `/run` 或 `PrivateDevices=yes` 泄漏 `/dev/*` 则 `lstat()` 成功并触发 `ValueError`。 | 在复现连接期间抓取活体挂载表：`cat /proc/<pid>/mountinfo`; `ls -la /proc/<pid>/root/run /proc/<pid>/root/dev /proc/<pid>/root/dev/dri`; `stat /proc/<pid>/root/run/isg 2>&1`; `sysctl kernel.yama.ptrace_scope`; `mount \| grep ' /proc '` |
-| **F4** | `Installed compute worker: [Errno 2] No such file or directory: '/proc/<pid>/...'` 或 `activated unit MainPID differs` | [`crates/isg-compute-worker/src/transport.rs`](../crates/isg-compute-worker/src/transport.rs)（第 15 行）强制执行 **`START_TIMEOUT = 2s`**（从 accept 到收到 `Start` 命令）。在虚拟机 CPU 严重争抢、`systemctl show` 卡顿或 NSS 解析缓慢时，2 秒定时器会在 `worker_snapshot()`（`test-installed-compute.py:152-155`）执行中途触发退出。 | `journalctl -b --no-pager -u 'isg-compute@*'`; `time systemctl show -p MainPID -p ActiveState isgd.service`; `cat /etc/nsswitch.conf` |
-| **F5** | Rocky 8：`Package audit: systemd MainPID is not the expected distribution dbus-daemon identity`（`test-package-audit.py:108-111`）或 `native Rocky 8 D-Bus identity changed`（第 561–562 行） | **`dbus-daemon` 正在运行已删除的旧可执行文件！** 在 Rocky 8 执行 `dnf install`/`dnf update` 升级磁盘上的 `dbus-daemon` 后未重启 `dbus.service`，导致 `/proc/<pid>/exe -> /usr/bin/dbus-daemon (deleted)`，`os.path.samefile(proc/"exe", "/usr/bin/dbus-daemon")` 返回 `False`（同时审计 `exe=` 也会无法匹配第 26 行 `NOTICE` 正则）。**处置**：保留故障日志，重启 Rocky 8 VM 后重跑。 | `pid=$(systemctl show -p MainPID --value dbus.service); readlink -v /proc/$pid/exe; stat -Lc '%n %d:%i' /usr/bin/dbus-daemon /proc/$pid/exe; rpm -V dbus-daemon; cat /proc/$pid/attr/current` |
-| **F6** | Rocky 8/9/10：`missing or duplicate policy-load syscall at serial <N>`（`test-package-audit.py:154-155`）、`invalid kernel audit loss counts`（第 293–294 行）或 `Enforcing lifecycle test requires active auditd`（`test-package.sh:83-87`） | (a) 存在 `-a never,task` 审计规则屏蔽了与 `MAC_POLICY_LOAD` 配对的 `type=SYSCALL`（`syscall=1`、`exe="/usr/sbin/load_policy"`），破坏 Rocky 8 `prove_load()`；(b) 内核审计缓冲区过小导致 6 次 SELinux 策略重载期间 `lost > 0`；(c) `auditd.service` 未运行或内核启动参数含 `audit=0`。 | `systemctl is-active auditd.service`; `auditctl -s`（要求 `enabled 1\|2`、`lost 0`、`backlog_limit >= 8192`）；`auditctl -l`（绝不可含 `-a never,task`）；`cat /proc/cmdline`; `ausearch --input-logs --raw -a <serial>` |
-| **F7** | 来宾前置闸门拒绝启动（`rehearse-v04.py:161-176`、`test-package.sh:56-78`、`isg.spec:189-194`） | 在物理机或容器内执行（必须 `systemd-detect-virt --vm` 返回 0 且 `--container` 返回 1）；存在残留 `isg`/`isg-gui` 包（含 `dpkg` 的 `rc` 残留状态）或 `/var/lib/isg{,-sim}` 非空；`/etc/systemd/system` 或 `/run/systemd/system` 残留单元/drop-in；预先存在 `isg-qa-watch`/`isg-qa-admin`/`isg-labpsu` 账户或 `isg-compute` 属于额外附加组（如 `video`）。 | `systemd-detect-virt --vm; echo vm=$?; systemd-detect-virt --container; echo ctr=$?`; `getenforce`; `rpm -qa 'isg*'` / `dpkg -l 'isg*'`; `ls -la /var/lib/isg /var/lib/isg-sim /etc/systemd/system/isg* 2>&1`; `getent passwd isg-compute isg-qa-watch isg-qa-admin isg-labpsu` |
+| **F1** | `Installed compute worker: incomplete worker handshake`（`d1ff6b9` `test-installed-compute.py:33,149`）或 20 秒超时 | `isg-compute.socket`（`Accept=yes`）接受连接后，`isg-compute@<inst>.service` 在 `execve()` 之前因 **`status=226/NAMESPACE`**（或 `203/EXEC`、`217/USER`、`229/SELINUX_CONTEXT`）中止并关闭 fd 3，未发出 `{"type":"hello"}\n`。常见原因：`TemporaryFileSystem=/run:ro` 只读时机与 `mkdir_p_label("/run/udev/data")` 冲突、`InaccessiblePaths` 失败、虚拟 GPU 上 `BindPaths=-/dev/dri/renderD128` 失败，或 SELinux `init_t` 拒绝（systemd 239/252/257）。 | `journalctl -b --no-pager -u isg-compute.socket -u 'isg-compute@*'`; `systemctl status 'isg-compute@*' --no-pager`; `ausearch --input-logs --raw -m AVC,USER_AVC -ts recent`; `systemd-analyze verify /usr/lib/systemd/system/isg-compute.{socket,@.service}` |
+| **F2** | `226/NAMESPACE` 伴随原始 `AVC` `avc: denied { mounton }`（或 `create`/`setattr`），`scontext=system_u:system_r:init_t:s0`；或非致命 `AVC` 导致最终审计核验失败（`d1ff6b9` `test-package.sh:777`） | **仅限原版 `v0.4.0`（`d1ff6b9`）打包的 `isg.te` `1.2`（第 21、98 行）**：原版 `1.2` **未**向 `init_t` 授予 `isg_service_runtime:dir` 的 `mounton`，依赖发行版 `targeted` 基础策略。当 PID 1 准备 `/run/udev/data`（`udev_var_run_t:dir`）、`/run`（`tmpfs_t:dir`）、宿主机 `/run/{isg,isg-compute,isg-sim,dbus}`（`isgd_runtime_t`/`isg_compute_runtime_t`/`isg_sim_runtime_t`/`system_dbusd_var_run_t`）或虚拟 `/dev/dri/renderD128`（`dri_device_t:chr_file`）时，任何缺失的 `init_t` `mounton` 或 `isg_compute_t` 权限都会触发 `226/NAMESPACE` 或在 Rocky 8/9/10 严格零 AVC 审计中失败。（注：当前 `HEAD` / `v0.5.0` 预发布分支的 [`packaging/selinux/isg.te`](../packaging/selinux/isg.te) **`1.3` 第 21、98 行已显式向 `init_t` 授予 `isg_service_runtime:dir` 的 `mounton`**，并由 `check-compute-policy.py` 校验 7 类目录 `mounton`，详见 [V04-PACKAGING.md](V04-PACKAGING.md) 与 [V05-PRERELEASE-NOTES.md](V05-PRERELEASE-NOTES.md)。） | `ausearch --input-logs -m AVC,USER_AVC -ts recent`; 查看 `$EVID/isg-package-audit.*/{lifecycle,runtime}.{audit,json}`; `ls -ldZ /run/isg* /run/dbus /run/udev/data /dev/dri /dev/dri/* 2>&1`; `python3 -B packaging/selinux/check-compute-policy.py`（需要离线策略查询时在独立分析机用 `sesearch`） |
+| **F3** | `Installed compute worker: [Errno 13] Permission denied: '/proc/<pid>/root/run/...'`（`PermissionError`），或 `[Errno 20] Not a directory`（`NotADirectoryError`），或 `unexpected private namespace entry <path>`（`ValueError`） | `d1ff6b9` `test-installed-compute.py:96-100` **仅捕获 `FileNotFoundError`（`ENOENT`）**！若 `(root / hidden).lstat()` 遇到 `EACCES`（LSM/Yama/`hidepid` 阻断 `/proc/<pid>/root`，或被 `0000` 权限的 `InaccessiblePaths` 占位目录阻断遍历）会抛出未捕获 `PermissionError`；若目标被覆挂为 `inaccessible/reg` 占位文件会抛出 `NotADirectoryError`；若 `TemporaryFileSystem=/run:ro` 未隔离 `/run` 或 `PrivateDevices=yes` 泄漏 `/dev/*` 则 `lstat()` 成功并触发 `ValueError`。 | 在复现连接期间抓取活体挂载表：`cat /proc/<pid>/mountinfo`; `ls -la /proc/<pid>/root/run /proc/<pid>/root/dev /proc/<pid>/root/dev/dri`; `stat /proc/<pid>/root/run/isg 2>&1`; `sysctl kernel.yama.ptrace_scope`; `mount \| grep ' /proc '` |
+| **F4** | `Installed compute worker: [Errno 2] No such file or directory: '/proc/<pid>/...'` 或 `activated unit MainPID differs` | [`crates/isg-compute-worker/src/transport.rs`](../crates/isg-compute-worker/src/transport.rs)（`d1ff6b9` 第 15 行）强制执行 **`START_TIMEOUT = 2s`**（从 accept 到收到 `Start` 命令）。在虚拟机 CPU 严重争抢、`systemctl show` 卡顿或 NSS 解析缓慢时，2 秒定时器会在 `worker_snapshot()`（`d1ff6b9` `test-installed-compute.py:152-155`）执行中途触发退出。 | `journalctl -b --no-pager -u 'isg-compute@*'`; `time systemctl show -p MainPID -p ActiveState isgd.service`; `cat /etc/nsswitch.conf` |
+| **F5** | Rocky 8：`Package audit: systemd MainPID is not the expected distribution dbus-daemon identity`（`d1ff6b9` `test-package-audit.py:108-111`）或 `native Rocky 8 D-Bus identity changed`（`d1ff6b9` 第 561–562 行） | **`dbus-daemon` 正在运行已删除的旧可执行文件！** 在 Rocky 8 执行 `dnf install`/`dnf update` 升级磁盘上的 `dbus-daemon` 后未重启 `dbus.service`，导致 `/proc/<pid>/exe -> /usr/bin/dbus-daemon (deleted)`，`os.path.samefile(proc/"exe", "/usr/bin/dbus-daemon")` 返回 `False`（同时审计 `exe=` 也会无法匹配 `d1ff6b9` 第 26 行 `NOTICE` 正则）。**处置**：保留故障日志，重启 Rocky 8 VM 后重跑。 | `pid=$(systemctl show -p MainPID --value dbus.service); readlink -v /proc/$pid/exe; stat -Lc '%n %d:%i' /usr/bin/dbus-daemon /proc/$pid/exe; rpm -V dbus-daemon; cat /proc/$pid/attr/current` |
+| **F6** | Rocky 8/9/10：`missing or duplicate policy-load syscall at serial <N>`（`d1ff6b9` `test-package-audit.py:154-155`）、`invalid kernel audit loss counts`（`d1ff6b9` 第 293–294 行）或 `Enforcing lifecycle test requires active auditd`（`d1ff6b9` `test-package.sh:83-87`） | (a) 存在 `-a never,task` 审计规则屏蔽了与 `MAC_POLICY_LOAD` 配对的 `type=SYSCALL`（`syscall=1`、`exe="/usr/sbin/load_policy"`），破坏 Rocky 8 `prove_load()`；(b) 内核审计缓冲区过小导致 6 次 SELinux 策略重载期间 `lost > 0`；(c) `auditd.service` 未运行或内核启动参数含 `audit=0`。 | `systemctl is-active auditd.service`; `auditctl -s`（要求 `enabled 1\|2`、`lost 0`、`backlog_limit >= 8192`）；`auditctl -l`（绝不可含 `-a never,task`）；`cat /proc/cmdline`; `ausearch --input-logs --raw -a <serial>` |
+| **F7** | 来宾前置闸门拒绝启动（`d1ff6b9` `rehearse-v04.py:161-176`、`test-package.sh:56-78`、`isg.spec:189-194`） | 在物理机或容器内执行（必须 `systemd-detect-virt --vm` 返回 0 且 `--container` 返回 1）；存在残留 `isg`/`isg-gui` 包（含 `dpkg` 的 `rc` 残留状态）或 `/var/lib/isg{,-sim}` 非空；`/etc/systemd/system` 或 `/run/systemd/system` 残留单元/drop-in；预先存在 `isg-qa-watch`/`isg-qa-admin`/`isg-labpsu` 账户或 `isg-compute` 属于额外附加组（如 `video`）。 | `systemd-detect-virt --vm; echo vm=$?; systemd-detect-virt --container; echo ctr=$?`; `getenforce`; `rpm -qa 'isg*'` / `dpkg -l 'isg*'`; `ls -la /var/lib/isg /var/lib/isg-sim /etc/systemd/system/isg* 2>&1`; `getent passwd isg-compute isg-qa-watch isg-qa-admin isg-labpsu` |
 
 ---
 

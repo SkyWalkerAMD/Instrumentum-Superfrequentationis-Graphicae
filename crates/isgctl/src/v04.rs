@@ -7,7 +7,7 @@ use isg_protocol::v04::{
     GpuObservations, GpuQuery, GpuVendor, StressLookup, StressPlan, StressStatus, VfAdjustment,
     VfDomain, VfRead, VfResult, VfTable, VfWrite, MAX_VF_POINTS,
 };
-use isg_protocol::{EmptyParams, PciBdf, VfLock, WhoAmI};
+use isg_protocol::{EmptyParams, PciBdf, TimeBasis, VfLock, WhoAmI};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
@@ -48,6 +48,14 @@ fn mode_label(simulated: bool) -> &'static str {
         "simulator"
     } else {
         "hardware"
+    }
+}
+
+fn time_basis_label(basis: TimeBasis) -> &'static str {
+    match basis {
+        TimeBasis::DirectRead => "direct_read",
+        TimeBasis::SourceSample => "source_sample",
+        TimeBasis::Unknown => "unknown",
     }
 }
 
@@ -959,6 +967,10 @@ fn emit_observations(
                     r.collected_at_mono_ns
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "-".into()),
+                    time_basis_label(r.time_basis).into(),
+                    r.sample_seq
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".into()),
                     r.ttl_ns.to_string(),
                 ]
             })
@@ -973,6 +985,8 @@ fn emit_observations(
                 "UNIT",
                 "STATUS",
                 "MONOTONIC ns",
+                "TIME BASIS",
+                "SEQ",
                 "TTL ns",
             ],
             &rows,
@@ -991,7 +1005,8 @@ mod tests {
         TerminationReason,
     };
     use isg_protocol::{
-        read_frame, write_frame, EffectiveRole, Request, Response, RpcError, VfCurve, VfPoint,
+        read_frame, write_frame, EffectiveRole, Reading, Request, Response, RpcError, SampleStatus,
+        StreamKey, VfCurve, VfPoint,
     };
     use serde_json::{json, Value};
     use std::fs;
@@ -1684,5 +1699,87 @@ mod tests {
         let amd_text = String::from_utf8(amd_out).unwrap();
         assert!(amd_text.contains("Capabilities") && amd_text.contains("Fan curve"));
         assert!(amd_text.contains("SIM\\r\\nAMD"));
+
+        let mut obs_out = Vec::new();
+        let obs = GpuObservations {
+            simulated: false,
+            devices: vec![GpuObservation {
+                binding: sample_amd_binding(),
+                provider: "amdgpu-sysfs".into(),
+                readings: vec![
+                    Reading {
+                        key: StreamKey {
+                            provider: "amdgpu-sysfs".into(),
+                            device_id: AMD_BDF.into(),
+                            channel_id: "edge".into(),
+                            metric: "gpu_temperature".into(),
+                            unit: "C".into(),
+                        },
+                        bus_epoch: 1,
+                        provider_epoch: "amd1".into(),
+                        sample_seq: Some(42),
+                        value: Some(55.5),
+                        collected_at_mono_ns: Some(9_000),
+                        time_basis: TimeBasis::DirectRead,
+                        status: SampleStatus::Ok,
+                        ttl_ns: 1_000_000_000,
+                    },
+                    Reading {
+                        key: StreamKey {
+                            provider: "nvml".into(),
+                            device_id: AMD_BDF.into(),
+                            channel_id: "card0".into(),
+                            metric: "power".into(),
+                            unit: "W".into(),
+                        },
+                        bus_epoch: 1,
+                        provider_epoch: "nv1".into(),
+                        sample_seq: Some(7),
+                        value: Some(120.0),
+                        collected_at_mono_ns: Some(9_001),
+                        time_basis: TimeBasis::SourceSample,
+                        status: SampleStatus::Ok,
+                        ttl_ns: 1_000_000_000,
+                    },
+                    Reading {
+                        key: StreamKey {
+                            provider: "amdgpu-sysfs".into(),
+                            device_id: AMD_BDF.into(),
+                            channel_id: "fan0".into(),
+                            metric: "fan_speed".into(),
+                            unit: "rpm".into(),
+                        },
+                        bus_epoch: 1,
+                        provider_epoch: "amd1".into(),
+                        sample_seq: None,
+                        value: None,
+                        collected_at_mono_ns: None,
+                        time_basis: TimeBasis::Unknown,
+                        status: SampleStatus::Unsupported,
+                        ttl_ns: 1_000_000_000,
+                    },
+                ],
+            }],
+        };
+        expect_ok(emit_observations(&mut obs_out, &obs, false));
+        let obs_text = String::from_utf8(obs_out).unwrap();
+        for token in [
+            "TIME BASIS",
+            "SEQ",
+            "MONOTONIC ns",
+            "TTL ns",
+            "direct_read",
+            "42",
+            "source_sample",
+            "7",
+            "unknown",
+            "Unsupported",
+        ] {
+            assert!(obs_text.contains(token), "missing {token} in {obs_text:?}");
+        }
+        let mut obs_json = Vec::new();
+        expect_ok(emit_observations(&mut obs_json, &obs, true));
+        let parsed: GpuObservations = serde_json::from_slice(&obs_json).unwrap();
+        assert_eq!(parsed, obs);
     }
 }

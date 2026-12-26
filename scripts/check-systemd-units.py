@@ -207,8 +207,10 @@ def check_compute_service(path, check_quotas=False):
         ("Group", "isg-compute"),
         ("SELinuxContext", "system_u:system_r:isg_compute_t:s0"),
         ("ExecStart", "/usr/libexec/isg/isg-compute-worker --systemd-socket"),
+        ("Restart", "no"),
         ("KillMode", "control-group"),
         ("SendSIGKILL", "yes"),
+        ("LimitCORE", "0"),
         ("MemoryAccounting", "yes"),
         ("TasksAccounting", "yes"),
         ("CPUAccounting", "yes"),
@@ -217,7 +219,16 @@ def check_compute_service(path, check_quotas=False):
         ("PrivateNetwork", "yes"),
         ("ProtectSystem", "strict"),
         ("ProtectHome", "yes"),
+        ("ProtectKernelModules", "yes"),
+        ("ProtectKernelTunables", "yes"),
+        ("ProtectControlGroups", "yes"),
+        ("RestrictNamespaces", "yes"),
+        ("RestrictRealtime", "yes"),
+        ("RestrictSUIDSGID", "yes"),
+        ("LockPersonality", "yes"),
         ("MemoryDenyWriteExecute", "yes"),
+        ("SystemCallArchitectures", "native"),
+        ("SystemCallErrorNumber", "ENOSYS"),
         ("PrivateDevices", "yes"),
         ("DevicePolicy", "closed"),
     )
@@ -225,6 +236,10 @@ def check_compute_service(path, check_quotas=False):
         actual = last_scalar(service, key)
         if actual != expected:
             errors.append("[Service] {} must be {!r} (got {!r})".format(key, expected, actual))
+
+    ro_paths = effective_tokens(service, "ReadOnlyPaths")
+    if "/sys" not in ro_paths:
+        errors.append("[Service] ReadOnlyPaths must include '/sys' (got {!r})".format(ro_paths))
 
     for cap_key in ("CapabilityBoundingSet", "AmbientCapabilities"):
         if cap_key not in service:

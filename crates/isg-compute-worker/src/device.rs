@@ -248,19 +248,47 @@ fn pci_address(domain: u32, bus: u32, device: u32, function: u32) -> Option<PciB
         .ok()
 }
 
-fn drm_address(drm: &vk::PhysicalDeviceDrmPropertiesEXT<'_>) -> Option<PciBdf> {
-    if drm.has_render != vk::TRUE || drm.render_major < 0 || drm.render_minor < 0 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrmNode {
+    pub(crate) has_render: bool,
+    pub(crate) render_major: i64,
+    pub(crate) render_minor: i64,
+}
+
+impl From<&vk::PhysicalDeviceDrmPropertiesEXT<'_>> for DrmNode {
+    fn from(drm: &vk::PhysicalDeviceDrmPropertiesEXT<'_>) -> Self {
+        Self {
+            has_render: drm.has_render == vk::TRUE,
+            render_major: drm.render_major,
+            render_minor: drm.render_minor,
+        }
+    }
+}
+
+pub(crate) fn drm_address_from(sys_root: &Path, drm: &DrmNode) -> Option<PciBdf> {
+    if !drm.has_render || drm.render_major < 0 || drm.render_minor < 0 {
         return None;
     }
-    let path = Path::new("/sys/dev/char")
+    let sys_devices = sys_root.join("devices").canonicalize().ok()?;
+    let pci_subsystem = sys_root.join("bus/pci").canonicalize().ok()?;
+    let path = sys_root
+        .join("dev/char")
         .join(format!("{}:{}", drm.render_major, drm.render_minor))
         .join("device")
         .canonicalize()
         .ok()?;
-    if path.join("subsystem").canonicalize().ok()?.file_name()? != "pci" {
+    if !path.starts_with(&sys_devices) || path == sys_devices {
+        return None;
+    }
+    let subsystem = path.join("subsystem").canonicalize().ok()?;
+    if subsystem != pci_subsystem || subsystem.file_name()? != "pci" {
         return None;
     }
     path.file_name()?.to_str()?.parse().ok()
+}
+
+fn drm_address(drm: &DrmNode) -> Option<PciBdf> {
+    drm_address_from(Path::new("/sys"), drm)
 }
 
 fn same_uuid(expected: &str, actual: [u8; vk::UUID_SIZE]) -> bool {
@@ -330,13 +358,14 @@ fn physical_matches(
     } else {
         None
     };
-    Ok(
-        address_matches(&binding.bdf, reported_pci, drm_address(&drm))
-            && binding
-                .uuid
-                .as_deref()
-                .is_none_or(|uuid| same_uuid(uuid, id.device_uuid)),
-    )
+    Ok(address_matches(
+        &binding.bdf,
+        reported_pci,
+        drm_address(&DrmNode::from(&drm)),
+    ) && binding
+        .uuid
+        .as_deref()
+        .is_none_or(|uuid| same_uuid(uuid, id.device_uuid)))
 }
 
 fn heap_allowances(
@@ -356,6 +385,23 @@ fn heap_allowances(
         });
     }
     available
+}
+
+/// Per Vulkan 1.1 §17.5, a queue family supports timestamp queries whenever its own
+/// `timestamp_valid_bits` is nonzero and `timestamp_period` is finite and positive,
+/// even if `timestamp_compute_and_graphics` is false for other families on the device.
+fn effective_timestamp_bits(
+    props: &vk::PhysicalDeviceProperties,
+    queue_props: &vk::QueueFamilyProperties,
+) -> u32 {
+    if props.limits.timestamp_period.is_finite()
+        && props.limits.timestamp_period > 0.0
+        && (1..=64).contains(&queue_props.timestamp_valid_bits)
+    {
+        queue_props.timestamp_valid_bits
+    } else {
+        0
+    }
 }
 
 impl Device {
@@ -452,11 +498,7 @@ impl Device {
             handle,
             queue,
             family,
-            timestamp_bits: if props.limits.timestamp_compute_and_graphics == vk::TRUE {
-                queue_props.timestamp_valid_bits
-            } else {
-                0
-            },
+            timestamp_bits: effective_timestamp_bits(&props, queue_props),
             timestamp_period: props.limits.timestamp_period,
             memory,
             available,
@@ -859,5 +901,280 @@ mod tests {
         });
         assert_eq!(reason, TerminationReason::Unsupported);
         assert!(diag.is_none());
+    }
+
+    #[test]
+    fn effective_timestamp_bits_honors_compute_queue_family_per_vulkan_1_1() {
+        let mut props = vk::PhysicalDeviceProperties::default();
+        props.limits.timestamp_period = 1.0;
+        props.limits.timestamp_compute_and_graphics = vk::FALSE;
+        let mut queue = vk::QueueFamilyProperties {
+            timestamp_valid_bits: 64,
+            ..Default::default()
+        };
+        // Vulkan 1.1 §17.5: queue-level timestamp_valid_bits > 0 works even when
+        // timestamp_compute_and_graphics is FALSE.
+        assert_eq!(effective_timestamp_bits(&props, &queue), 64);
+
+        queue.timestamp_valid_bits = 36;
+        props.limits.timestamp_period = 10.416_667;
+        assert_eq!(effective_timestamp_bits(&props, &queue), 36);
+
+        props.limits.timestamp_compute_and_graphics = vk::TRUE;
+        assert_eq!(effective_timestamp_bits(&props, &queue), 36);
+
+        // Zero or out-of-range valid bits disable timestamps even if the global flag is TRUE.
+        queue.timestamp_valid_bits = 0;
+        assert_eq!(effective_timestamp_bits(&props, &queue), 0);
+        queue.timestamp_valid_bits = 65;
+        assert_eq!(effective_timestamp_bits(&props, &queue), 0);
+
+        // Non-positive or non-finite periods disable timestamps.
+        queue.timestamp_valid_bits = 64;
+        for invalid_period in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            props.limits.timestamp_period = invalid_period;
+            assert_eq!(effective_timestamp_bits(&props, &queue), 0);
+        }
+    }
+
+    #[test]
+    fn drm_address_from_rejects_disabled_negative_and_missing_sysfs() {
+        let vk_disabled = vk::PhysicalDeviceDrmPropertiesEXT {
+            has_render: vk::FALSE,
+            render_major: 226,
+            render_minor: 128,
+            ..Default::default()
+        };
+        let node = DrmNode::from(&vk_disabled);
+        assert!(!node.has_render);
+        assert_eq!(node.render_major, 226);
+        assert_eq!(node.render_minor, 128);
+
+        let root = TempDir::new("drm-missing");
+        assert!(drm_address_from(root.path(), &node).is_none());
+
+        for bad in [
+            DrmNode {
+                has_render: false,
+                render_major: 226,
+                render_minor: 128,
+            },
+            DrmNode {
+                has_render: true,
+                render_major: -1,
+                render_minor: 128,
+            },
+            DrmNode {
+                has_render: true,
+                render_major: 226,
+                render_minor: -1,
+            },
+            DrmNode {
+                has_render: true,
+                render_major: 226,
+                render_minor: 128,
+            },
+        ] {
+            assert!(drm_address_from(root.path(), &bad).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drm_address_from_validates_fake_sysfs_symlinks_and_rejects_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new("drm-sysfs");
+        let sys = root.path().join("sys");
+        let char_dir = sys.join("dev/char");
+        let bus_pci = sys.join("bus/pci");
+        let bus_platform = sys.join("bus/platform");
+        fs::create_dir_all(&char_dir).unwrap();
+        fs::create_dir_all(&bus_pci).unwrap();
+        fs::create_dir_all(&bus_platform).unwrap();
+
+        // Valid PCI char symlink: /sys/dev/char/226:128 -> ../../devices/.../0000:01:00.0/drm/renderD128
+        let valid_pci = sys.join("devices/pci0000:00/0000:00:01.0/0000:01:00.0");
+        let valid_render = valid_pci.join("drm/renderD128");
+        fs::create_dir_all(&valid_render).unwrap();
+        symlink("../../../../bus/pci", valid_pci.join("subsystem")).unwrap();
+        symlink("../..", valid_render.join("device")).unwrap();
+        symlink(
+            "../../devices/pci0000:00/0000:00:01.0/0000:01:00.0/drm/renderD128",
+            char_dir.join("226:128"),
+        )
+        .unwrap();
+
+        let valid_node = DrmNode {
+            has_render: true,
+            render_major: 226,
+            render_minor: 128,
+        };
+        assert_eq!(
+            drm_address_from(&sys, &valid_node),
+            Some("0000:01:00.0".parse().unwrap())
+        );
+
+        // Symlinked sys_root must canonicalize symmetrically without false rejection.
+        let sys_link = root.path().join("sys-link");
+        symlink(&sys, &sys_link).unwrap();
+        assert_eq!(
+            drm_address_from(&sys_link, &valid_node),
+            Some("0000:01:00.0".parse().unwrap())
+        );
+
+        // Extended 8-hex-digit PCI domain works as well.
+        let ext_pci = sys.join("devices/pci00010000:02/00010000:02:00.0");
+        let ext_render = ext_pci.join("drm/renderD136");
+        fs::create_dir_all(&ext_render).unwrap();
+        symlink("../../../bus/pci", ext_pci.join("subsystem")).unwrap();
+        symlink("../..", ext_render.join("device")).unwrap();
+        symlink(
+            "../../devices/pci00010000:02/00010000:02:00.0/drm/renderD136",
+            char_dir.join("226:136"),
+        )
+        .unwrap();
+        assert_eq!(
+            drm_address_from(
+                &sys,
+                &DrmNode {
+                    has_render: true,
+                    render_major: 226,
+                    render_minor: 136,
+                }
+            ),
+            Some("00010000:02:00.0".parse().unwrap())
+        );
+
+        // Missing char entry.
+        assert!(drm_address_from(
+            &sys,
+            &DrmNode {
+                has_render: true,
+                render_major: 226,
+                render_minor: 129,
+            }
+        )
+        .is_none());
+
+        // Present char entry without a device symlink.
+        let no_dev_render = sys.join("devices/pci0000:00/0000:00:02.0/drm/renderD130");
+        fs::create_dir_all(&no_dev_render).unwrap();
+        symlink(
+            "../../devices/pci0000:00/0000:00:02.0/drm/renderD130",
+            char_dir.join("226:130"),
+        )
+        .unwrap();
+        assert!(drm_address_from(
+            &sys,
+            &DrmNode {
+                has_render: true,
+                render_major: 226,
+                render_minor: 130,
+            }
+        )
+        .is_none());
+
+        // Malformed PCI BDF basename under /sys/devices with valid PCI subsystem.
+        let malformed_pci = sys.join("devices/pci0000:00/not-a-bdf");
+        let malformed_render = malformed_pci.join("drm/renderD131");
+        fs::create_dir_all(&malformed_render).unwrap();
+        symlink("../../../bus/pci", malformed_pci.join("subsystem")).unwrap();
+        symlink("../..", malformed_render.join("device")).unwrap();
+        symlink(
+            "../../devices/pci0000:00/not-a-bdf/drm/renderD131",
+            char_dir.join("226:131"),
+        )
+        .unwrap();
+        assert!(drm_address_from(
+            &sys,
+            &DrmNode {
+                has_render: true,
+                render_major: 226,
+                render_minor: 131,
+            }
+        )
+        .is_none());
+
+        // Non-PCI subsystem (platform) even with a BDF-shaped directory name.
+        let platform_dev = sys.join("devices/platform/0000:02:00.0");
+        let platform_render = platform_dev.join("drm/renderD132");
+        fs::create_dir_all(&platform_render).unwrap();
+        symlink("../../../bus/platform", platform_dev.join("subsystem")).unwrap();
+        symlink("../..", platform_render.join("device")).unwrap();
+        symlink(
+            "../../devices/platform/0000:02:00.0/drm/renderD132",
+            char_dir.join("226:132"),
+        )
+        .unwrap();
+        assert!(drm_address_from(
+            &sys,
+            &DrmNode {
+                has_render: true,
+                render_major: 226,
+                render_minor: 132,
+            }
+        )
+        .is_none());
+
+        // Missing subsystem symlink on otherwise valid PCI device directory.
+        let no_sub_dev = sys.join("devices/pci0000:00/0000:03:00.0");
+        let no_sub_render = no_sub_dev.join("drm/renderD133");
+        fs::create_dir_all(&no_sub_render).unwrap();
+        symlink("../..", no_sub_render.join("device")).unwrap();
+        symlink(
+            "../../devices/pci0000:00/0000:03:00.0/drm/renderD133",
+            char_dir.join("226:133"),
+        )
+        .unwrap();
+        assert!(drm_address_from(
+            &sys,
+            &DrmNode {
+                has_render: true,
+                render_major: 226,
+                render_minor: 133,
+            }
+        )
+        .is_none());
+
+        // Escaping device symlink outside <sys>/devices even with real <sys>/bus/pci subsystem.
+        let outside_dev = root.path().join("outside/0000:04:00.0");
+        let outside_render = outside_dev.join("drm/renderD134");
+        fs::create_dir_all(&outside_render).unwrap();
+        symlink(&bus_pci, outside_dev.join("subsystem")).unwrap();
+        symlink("../..", outside_render.join("device")).unwrap();
+        symlink(&outside_render, char_dir.join("226:134")).unwrap();
+        assert!(drm_address_from(
+            &sys,
+            &DrmNode {
+                has_render: true,
+                render_major: 226,
+                render_minor: 134,
+            }
+        )
+        .is_none());
+
+        // Escaping subsystem symlink pointing to a rogue directory named "pci" outside <sys>/bus/pci.
+        let fake_pci_bus = root.path().join("outside/pci");
+        fs::create_dir_all(&fake_pci_bus).unwrap();
+        let spoof_dev = sys.join("devices/pci0000:00/0000:05:00.0");
+        let spoof_render = spoof_dev.join("drm/renderD135");
+        fs::create_dir_all(&spoof_render).unwrap();
+        symlink(&fake_pci_bus, spoof_dev.join("subsystem")).unwrap();
+        symlink("../..", spoof_render.join("device")).unwrap();
+        symlink(
+            "../../devices/pci0000:00/0000:05:00.0/drm/renderD135",
+            char_dir.join("226:135"),
+        )
+        .unwrap();
+        assert!(drm_address_from(
+            &sys,
+            &DrmNode {
+                has_render: true,
+                render_major: 226,
+                render_minor: 135,
+            }
+        )
+        .is_none());
     }
 }

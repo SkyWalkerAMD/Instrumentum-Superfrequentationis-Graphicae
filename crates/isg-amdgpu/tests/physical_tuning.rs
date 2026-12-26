@@ -396,3 +396,199 @@ fn denied_clock_table_leaves_fan_telemetry_available_on_an_unprivileged_runner()
         &[11.0, 21.0, 44.0, 62.0, 94.0],
     );
 }
+
+#[test]
+fn rdna3_and_rdna4_overdrive_mclk_sclk_offset_fan_temp_and_fan_ctrl_siblings() {
+    let mut card = Fixture::new();
+    let fan_ctrl = card.device.join("gpu_od/fan_ctrl");
+
+    // RDNA4-style pp_od_clk_voltage with OD_SCLK_OFFSET + OD_MCLK + indexed OD_VDDGFX_OFFSET,
+    // plus FAN_CURVE(temp) and all six read-only gpu_od/fan_ctrl/* siblings.
+    let rdna4_od = "OD_SCLK_OFFSET:\n0: +150 MHz\nOD_MCLK:\n0: 97 Mhz\n1: 1250 MHz\nOD_VDDGFX_OFFSET:\n0: -35 mv\nOD_RANGE:\nSCLK_OFFSET: -500MHz 1000MHz\nMCLK: 97Mhz 1500MHz\nVDDGFX_OFFSET: -200mV 0mV\n";
+    let rdna4_fan = "OD_FAN_CURVE:\n0: 30°C 20%\n1: 45 °C 35 %\n2: 60C 55%\n3: 75C 75%\n4: 90C 100%\nOD_RANGE:\nFAN_CURVE(temp): 25°C 100°C\nFAN_CURVE(fan speed): 15% 100%\n";
+    fs::write(card.device.join(OD_ATTR), rdna4_od).unwrap();
+    fs::write(card.device.join(FAN_ATTR), rdna4_fan).unwrap();
+    fs::write(
+        fan_ctrl.join("fan_zero_rpm_enable"),
+        "FAN_ZERO_RPM_ENABLE:\n1\nOD_RANGE:\nZERO_RPM_ENABLE: 0 1\n",
+    )
+    .unwrap();
+    fs::write(
+        fan_ctrl.join("fan_zero_rpm_stop_temperature"),
+        "FAN_ZERO_RPM_STOP_TEMPERATURE:\n50C\nOD_RANGE:\nZERO_RPM_STOP_TEMPERATURE: 40C 100C\n",
+    )
+    .unwrap();
+    fs::write(
+        fan_ctrl.join("fan_minimum_pwm"),
+        "FAN_MINIMUM_PWM:\n20\nOD_RANGE:\nMINIMUM_PWM: 15 100\n",
+    )
+    .unwrap();
+    fs::write(
+        fan_ctrl.join("fan_target_temperature"),
+        "FAN_TARGET_TEMPERATURE:\n85\nOD_RANGE:\nTARGET_TEMPERATURE: 60 105\n",
+    )
+    .unwrap();
+    fs::write(
+        fan_ctrl.join("acoustic_limit_rpm_threshold"),
+        "OD_ACOUSTIC_LIMIT:\n2800 RPM\nOD_RANGE:\nACOUSTIC_LIMIT: 500 RPM 3200 RPM\n",
+    )
+    .unwrap();
+    fs::write(
+        fan_ctrl.join("acoustic_target_rpm_threshold"),
+        "OD_ACOUSTIC_TARGET:\n2100\nOD_RANGE:\nACOUSTIC_TARGET: 500 3200\n",
+    )
+    .unwrap();
+
+    // Without absolute OD_SCLK, AmdTuningState stays Unsupported rather than fabricating endpoints.
+    assert_eq!(card.read().unwrap_err().kind, ErrorKind::Unsupported);
+    let batch = card.observe();
+    for (metric, unit, val) in [
+        ("configured_core_clock_offset", "MHz", 150.0),
+        ("core_clock_offset_range_min", "MHz", -500.0),
+        ("core_clock_offset_range_max", "MHz", 1000.0),
+        ("configured_memory_min_clock", "MHz", 97.0),
+        ("configured_memory_max_clock", "MHz", 1250.0),
+        ("memory_clock_range_min", "MHz", 97.0),
+        ("memory_clock_range_max", "MHz", 1500.0),
+        ("configured_voltage_offset", "mV", -35.0),
+        ("fan_temperature_range_min", "C", 25.0),
+        ("fan_temperature_range_max", "C", 100.0),
+        ("fan_zero_rpm_enable", "bool", 1.0),
+        ("fan_zero_rpm_stop_temperature", "C", 50.0),
+        ("fan_zero_rpm_stop_temperature_range_min", "C", 40.0),
+        ("fan_zero_rpm_stop_temperature_range_max", "C", 100.0),
+        ("fan_minimum_pwm", "%", 20.0),
+        ("fan_minimum_pwm_range_min", "%", 15.0),
+        ("fan_minimum_pwm_range_max", "%", 100.0),
+        ("fan_target_temperature", "C", 85.0),
+        ("fan_target_temperature_range_min", "C", 60.0),
+        ("fan_target_temperature_range_max", "C", 105.0),
+        ("acoustic_limit_rpm_threshold", "RPM", 2800.0),
+        ("acoustic_limit_rpm_threshold_range_min", "RPM", 500.0),
+        ("acoustic_limit_rpm_threshold_range_max", "RPM", 3200.0),
+        ("acoustic_target_rpm_threshold", "RPM", 2100.0),
+        ("acoustic_target_rpm_threshold_range_min", "RPM", 500.0),
+        ("acoustic_target_rpm_threshold_range_max", "RPM", 3200.0),
+    ] {
+        assert_values(&batch, metric, unit, &[val]);
+    }
+    assert!(batch.readings.iter().any(|r| {
+        r.key.metric == "fan_temperature_range_min"
+            && r.key.channel_id == "gpu_od/fan_ctrl/fan_curve#OD_RANGE/FAN_CURVE(temp)"
+    }));
+
+    // Per-file isolation on gpu_od/fan_ctrl/*: remove one, corrupt another, deny a third (if DAC active).
+    fs::remove_file(fan_ctrl.join("fan_zero_rpm_stop_temperature")).unwrap();
+    fs::write(fan_ctrl.join("fan_minimum_pwm"), "FAN_MINIMUM_PWM:\n105\n").unwrap();
+    let denied_path = fan_ctrl.join("fan_target_temperature");
+    fs::set_permissions(&denied_path, Permissions::from_mode(0o000)).unwrap();
+    let dac_enforced = File::open(&denied_path).is_err();
+    let partial = card.observe();
+    let status_of = |metric: &str| {
+        partial
+            .readings
+            .iter()
+            .find(|r| r.key.metric == metric)
+            .unwrap_or_else(|| panic!("missing {metric}"))
+            .status
+    };
+    assert_eq!(
+        status_of("fan_zero_rpm_stop_temperature"),
+        SampleStatus::Unsupported
+    );
+    assert_eq!(status_of("fan_minimum_pwm"), SampleStatus::Unavailable);
+    if dac_enforced {
+        assert_eq!(
+            status_of("fan_target_temperature"),
+            SampleStatus::PermissionDenied
+        );
+    }
+    assert_values(&partial, "fan_zero_rpm_enable", "bool", &[1.0]);
+    assert_values(&partial, "acoustic_limit_rpm_threshold", "RPM", &[2800.0]);
+    fs::set_permissions(&denied_path, Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn stock_rdna3_unprogrammed_all_zero_fan_curve_and_edge_cases() {
+    let mut card = Fixture::new();
+    let stock_zero_fan = "OD_FAN_CURVE:\n0: 0C 0%\n1: 0C 0%\n2: 0C 0%\n3: 0C 0%\n4: 0C 0%\nOD_RANGE:\nFAN_CURVE(hotspot temp): 25C 100C\nFAN_CURVE(fan speed): 20% 100%\n";
+    fs::write(card.device.join(FAN_ATTR), stock_zero_fan).unwrap();
+    assert_eq!(card.read().unwrap_err().kind, ErrorKind::Readback);
+    let batch = card.observe();
+    assert_values(&batch, "configured_core_min_clock", "MHz", &[500.0]);
+    assert_values(&batch, "configured_core_max_clock", "MHz", &[2400.0]);
+    assert_values(&batch, "configured_voltage_offset", "mV", &[-25.0]);
+    assert_values(&batch, "fan_temperature_range_min", "C", &[25.0]);
+    assert_values(&batch, "fan_temperature_range_max", "C", &[100.0]);
+    assert_values(&batch, "fan_duty_range_min", "%", &[20.0]);
+    assert_values(&batch, "fan_duty_range_max", "%", &[100.0]);
+    let count = batch
+        .readings
+        .iter()
+        .find(|r| r.key.metric == "fan_curve_point_count")
+        .unwrap();
+    assert_eq!(count.status, SampleStatus::Unavailable);
+    assert_eq!(count.value, None);
+    assert!(batch.readings.iter().all(|r| !matches!(
+        r.key.metric.as_str(),
+        "configured_fan_temperature" | "configured_fan_duty"
+    )));
+
+    // Malformed-table edge cases: trailing tokens, inverted/negative SCLK, >32 fan points, >100% duty,
+    // duplicate OD_RANGE sections/keys, and reversed range bounds.
+    let malformed_od = "OD_SCLK:\n0: 2500Mhz\n1: 500Mhz\nOD_MCLK:\n0: -50Mhz\n1: 1200Mhz\nOD_VDDGFX_OFFSET:\n+15mV extra\nOD_RANGE:\nSCLK: 2900Mhz 450Mhz\nMCLK: 100Mhz 200Mhz\nMCLK: 100Mhz 300Mhz\nOD_RANGE:\nVDDGFX_OFFSET: -100mV 0mV\n";
+    let mut thirty_three = String::from("OD_FAN_CURVE:\n");
+    for i in 0..33 {
+        thirty_three.push_str(&format!("{i}: {}C {}%\n", 20 + i, 10 + i));
+    }
+    fs::write(card.device.join(OD_ATTR), malformed_od).unwrap();
+    fs::write(card.device.join(FAN_ATTR), &thirty_three).unwrap();
+    assert!(card.read().is_err());
+    let edge = card.observe();
+    let status_of = |metric: &str| {
+        edge.readings
+            .iter()
+            .find(|r| r.key.metric == metric)
+            .unwrap_or_else(|| panic!("missing {metric}"))
+            .status
+    };
+    assert_eq!(
+        status_of("configured_core_min_clock"),
+        SampleStatus::Unavailable
+    );
+    assert_eq!(
+        status_of("configured_memory_min_clock"),
+        SampleStatus::Unavailable
+    );
+    assert_eq!(
+        status_of("configured_voltage_offset"),
+        SampleStatus::Unavailable
+    );
+    assert_eq!(status_of("core_clock_range_min"), SampleStatus::Unavailable);
+    assert_eq!(
+        status_of("memory_clock_range_min"),
+        SampleStatus::Unavailable
+    );
+    assert_eq!(
+        status_of("voltage_offset_range_min"),
+        SampleStatus::Unavailable
+    );
+    assert_eq!(
+        status_of("fan_curve_point_count"),
+        SampleStatus::Unsupported
+    );
+
+    // Duty > 100% and duplicate FAN_CURVE(temp) + FAN_CURVE(hotspot temp) both map to Unavailable.
+    let over_duty = "OD_FAN_CURVE:\n0: 30C 101%\nOD_RANGE:\nFAN_CURVE(temp): 20C 100C\nFAN_CURVE(hotspot temp): 20C 100C\n";
+    fs::write(card.device.join(FAN_ATTR), over_duty).unwrap();
+    let bad_fan = card.observe();
+    for metric in ["fan_curve_point_count", "fan_temperature_range_min"] {
+        let r = bad_fan
+            .readings
+            .iter()
+            .find(|r| r.key.metric == metric)
+            .unwrap();
+        assert_eq!(r.status, SampleStatus::Unavailable, "{metric}");
+        assert_eq!(r.value, None, "{metric}");
+    }
+}

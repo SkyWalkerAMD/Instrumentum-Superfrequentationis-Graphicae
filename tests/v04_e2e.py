@@ -3,9 +3,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
+import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
 
 from support import A, B, card, command, equal, rig, stop, suite, until
@@ -639,6 +642,271 @@ def sim_amdgpu_faults():
               "sim-amdgpu faults did not touch simulated NVIDIA hardware")
 
 
+def _monitor_ctl(s, *args, rc=0, timeout=60):
+    nobody = pwd.getpwnam("nobody")
+    if nobody.pw_uid == 0 or nobody.pw_gid == 0:
+        raise AssertionError("expected non-root nobody account for monitor check")
+    argv = [s.bin["isgctl"], "--socket", s.socket, "--json"] + list(args)
+    setpriv = shutil.which("setpriv")
+    if setpriv:
+        prefix = [
+            setpriv,
+            "--reuid", str(nobody.pw_uid),
+            "--regid", str(nobody.pw_gid),
+            "--clear-groups",
+            "--no-new-privs",
+            "--",
+        ]
+        return json.loads(command(prefix + argv, rc=rc, timeout=timeout))
+
+    def drop_privileges():
+        os.setgroups([])
+        os.setgid(nobody.pw_gid)
+        os.setuid(nobody.pw_uid)
+
+    proc = subprocess.run(
+        [str(v) for v in argv],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        timeout=timeout,
+        preexec_fn=drop_privileges,
+    )
+    if proc.returncode != rc:
+        raise AssertionError("{} returned {}, expected {}\n{}\n{}".format(
+            argv, proc.returncode, rc, proc.stdout[-4000:], proc.stderr[-4000:]))
+    return json.loads(proc.stdout.strip())
+
+
+def accept_amd_v04_and_monitor_readonly():
+    with rig() as s:
+        baseline = s.observe()["writes"]
+        inv = rpc(s, "gpu.inventory", {"require_sim": True})
+        private_ids = [A, B, AMD, "SIM-AMD-7E00", "/run", "/sys", "sim-amdgpu"]
+        for item in inv["devices"]:
+            if item["binding"].get("uuid"):
+                private_ids.append(item["binding"]["uuid"])
+
+        # Full 7-step amd_v04 acceptance on simulated AMD with --stress-timeout-ms:
+        # step 4 refuses a false pass ("simulated_amd_write_enabled") without writing,
+        # while steps 5-6 execute live stress_vram + stress_interconnect via --stdio-sim.
+        amd_full = s.ctl(
+            "accept", "--sim", "--device", AMD, "--stress-timeout-ms", "45000",
+            rc=1, timeout=90,
+        )
+        equal(amd_full["version"], 1, "amd_v04 report version")
+        equal(amd_full["mode"], "sim", "amd_v04 report mode")
+        equal(amd_full["profile"], "amd_v04", "amd_v04 profile")
+        equal(amd_full["reversible_trial_secs"], 0, "amd_v04 trial seconds")
+        equal(amd_full["passed"], False, "amd_v04 refuses false pass when sim AMD write enabled")
+        equal([step["step"] for step in amd_full["steps"]],
+              ["connection", "gpu_inventory", "gpu_observations",
+               "amd_tuning_read", "amd_write_rejection",
+               "stress_vram", "stress_interconnect"],
+              "amd_v04 seven-step layout")
+        equal([(step["outcome"], step["reason"]) for step in amd_full["steps"]],
+              [("passed", "mode_verified"),
+               ("passed", "device_binding_verified"),
+               ("passed", "telemetry_observed"),
+               ("passed", "tuning_read_verified"),
+               ("unsupported", "simulated_amd_write_enabled"),
+               ("passed", "vram_workload_verified"),
+               ("passed", "interconnect_workload_verified")],
+              "amd_v04 seven-step outcomes and reasons")
+        full_serialized = json.dumps(amd_full, sort_keys=True)
+        for private in private_ids:
+            if private in full_serialized:
+                raise AssertionError("amd_v04 acceptance leaked " + private)
+        equal(s.observe()["writes"], baseline, "amd_v04 acceptance made zero hardware writes")
+
+        # Non-admin monitor peer running accept --sim --readonly --device AMD:
+        # all 5 v04_readonly steps pass with monitor_write_denied (-32003).
+        os.chmod(str(s.base), 0o755)
+        if os.geteuid() == 0:
+            mon_who = _monitor_ctl(s, "whoami")
+            equal(mon_who, dict(effective_role="monitor", sim_mode=True, can_write=False),
+                  "unprivileged monitor peer identity")
+            mon_amd = _monitor_ctl(s, "accept", "--sim", "--readonly", "--device", AMD, rc=0)
+            equal(mon_amd["version"], 1, "monitor readonly AMD version")
+            equal(mon_amd["mode"], "sim", "monitor readonly AMD mode")
+            equal(mon_amd["profile"], "v04_readonly", "monitor readonly AMD profile")
+            equal(mon_amd["reversible_trial_secs"], 0, "monitor readonly AMD trial seconds")
+            equal(mon_amd["passed"], True, "monitor readonly AMD verdict")
+            equal([step["step"] for step in mon_amd["steps"]],
+                  ["connection", "gpu_inventory", "gpu_observations",
+                   "amd_tuning_read", "amd_write_rejection"],
+                  "monitor readonly AMD five-step layout")
+            equal([(step["outcome"], step["reason"]) for step in mon_amd["steps"]],
+                  [("passed", "mode_verified"),
+                   ("passed", "device_binding_verified"),
+                   ("passed", "telemetry_observed"),
+                   ("passed", "tuning_read_verified"),
+                   ("passed", "monitor_write_denied")],
+                  "monitor readonly AMD all five steps passed")
+            mon_serialized = json.dumps(mon_amd, sort_keys=True)
+            for private in private_ids:
+                if private in mon_serialized:
+                    raise AssertionError("monitor readonly AMD acceptance leaked " + private)
+        equal(s.observe()["writes"], baseline, "monitor readonly AMD acceptance made zero writes")
+
+
+def cli_v05_typed_sim_status_and_v2_export():
+    with rig() as s:
+        baseline = s.observe()["writes"]
+        # 1. telemetry gpu human table exposes TIME BASIS and SEQ columns.
+        amd_table = command([s.bin["isgctl"], "--socket", s.socket, "--sim",
+                             "telemetry", "gpu", "--device", AMD])
+        for token in ("TIME BASIS", "SEQ", "MONOTONIC ns", "TTL ns", "direct_read"):
+            if token not in amd_table:
+                raise AssertionError("telemetry gpu AMD table missing {}".format(token))
+        nv_table = command([s.bin["isgctl"], "--socket", s.socket, "--sim",
+                            "telemetry", "gpu", "--device", A])
+        for token in ("TIME BASIS", "SEQ"):
+            if token not in nv_table:
+                raise AssertionError("telemetry gpu NVIDIA table missing {}".format(token))
+
+        # 2. Typed sim-inject flags on simulated AMD (0000:7e:00.0).
+        initial_amd = s.ctl("--sim", "amd-tuning", "read", "--device", AMD)
+        equal(s.ctl("sim-inject", "--device", AMD, "--amd-scenario", "overdrive_clamp")["injected"],
+              True, "typed --amd-scenario overdrive_clamp")
+        clamped_amd = s.ctl("--sim", "amd-tuning", "read", "--device", AMD)
+        equal(clamped_amd["capabilities"]["core_max_mhz"]["max"], 2200,
+              "typed overdrive_clamp core_max_mhz")
+        equal(clamped_amd["capabilities"]["voltage_offset_mv"]["min"], -100,
+              "typed overdrive_clamp voltage_offset_mv")
+
+        equal(s.ctl("sim-inject", "--device", AMD, "--amd-scenario", "reset")["injected"],
+              True, "typed --amd-scenario reset")
+        equal(s.ctl("--sim", "amd-tuning", "read", "--device", AMD)["capabilities"],
+              initial_amd["capabilities"], "typed reset restored AMD capabilities")
+
+        equal(s.ctl("sim-inject", "--device", AMD, "--amd-write-fault", "unsupported")["injected"],
+              True, "typed --amd-write-fault unsupported")
+        write_err = s.ctl(
+            "--sim", "amd-tuning", "write", "--device", AMD,
+            "--tuning", json.dumps(initial_amd["tuning"]),
+            rc=1,
+        )
+        equal(write_err["error"]["code"], -32004, "typed --amd-write-fault rejects write -32004")
+
+        equal(s.ctl("sim-inject", "--device", AMD, "--clear-faults")["injected"],
+              True, "typed --clear-faults")
+        probe_tuning = dict(initial_amd["tuning"], voltage_offset_mv=-10)
+        equal(s.ctl("--sim", "amd-tuning", "write", "--device", AMD,
+                    "--tuning", json.dumps(probe_tuning))["tuning"],
+              probe_tuning, "typed --clear-faults restored AMD writeability")
+        equal(s.ctl("--sim", "amd-tuning", "write", "--device", AMD,
+                    "--tuning", json.dumps(initial_amd["tuning"]))["tuning"],
+              initial_amd["tuning"], "restored initial AMD tuning")
+        equal(s.observe()["writes"], baseline, "typed AMD sim-inject made zero NVIDIA writes")
+
+        # 3. isgctl watchdog-status --device A (JSON + text across idle/active/expired).
+        wd_idle = s.ctl("watchdog-status", "--device", A)
+        equal((wd_idle["device"], wd_idle["transaction"], wd_idle["remaining_ms"]),
+              (A, None, None), "idle watchdog-status")
+        wd_text = command([s.bin["isgctl"], "--socket", s.socket, "watchdog-status", "--device", A])
+        if A not in wd_text:
+            raise AssertionError("watchdog-status text missing device " + A)
+        trial = s.apply("v05-cli-wd", "--timeout-s", "10", "--power-mw", "220000")
+        equal(trial["pending_confirmation"], True, "watchdog-status test trial armed")
+        wd_active = s.ctl("watchdog-status", "--device", A)
+        equal((wd_active["device"], wd_active["transaction"], wd_active["phase"]),
+              (A, "v05-cli-wd", "pending"), "active watchdog-status")
+        if wd_active["remaining_ms"] is None or not 0 < wd_active["remaining_ms"] <= 10000:
+            raise AssertionError("unexpected watchdog remaining_ms: {!r}".format(wd_active))
+        s.inject("advance", ms=10000)
+        wd_after = s.ctl("watchdog-status", "--device", A)
+        equal((wd_after["transaction"], wd_after["remaining_ms"]),
+              (None, None), "expired watchdog-status cleared")
+
+        # 4. isgctl profile status --device A (JSON + text across maintenance toggle).
+        ps_idle = s.ctl("profile", "status", "--device", A)
+        equal((ps_idle["device"], ps_idle["startup_profile"],
+               ps_idle["maintenance"], ps_idle["pending_transaction"]),
+              (A, None, False, None), "idle profile status")
+        ps_text = command([s.bin["isgctl"], "--socket", s.socket, "profile", "status", "--device", A])
+        if A not in ps_text:
+            raise AssertionError("profile status text missing device " + A)
+        s.ctl("profile", "maintenance", "--device", A, "--enabled", "true")
+        equal(s.ctl("profile", "status", "--device", A)["maintenance"], True,
+              "profile status reflects maintenance enabled")
+        s.ctl("profile", "maintenance", "--device", A, "--enabled", "false")
+        equal(s.ctl("profile", "status", "--device", A)["maintenance"], False,
+              "profile status reflects maintenance disabled")
+
+        # Readonly accept rejects --stress-timeout-ms pre-IO (clap conflict exit 2).
+        command([s.bin["isgctl"], "--socket", s.socket,
+                 "accept", "--sim", "--readonly", "--stress-timeout-ms", "5000"], rc=2)
+
+        # 5. Live v2 recording + offline record replay --export json & --export prometheus.
+        rec = s.ctl("record", "start", "--format", "v2",
+                    "--max-duration-secs", "120", "--max-bytes", "4194304")
+        equal((rec["active"], rec["version"]), (True, 2), "v2 export recording started")
+        s.inject("advance", ms=10)
+        nv_job = stress(s, "start", "--device", A, "--workload", "vram",
+                        "--expected-min-work", "4097", "--timeout-ms", "30000", "--seed", "31")
+        nv_done = terminal(s, nv_job)
+        equal((nv_done["termination_reason"], nv_done["passed"], nv_done["data_errors"]),
+              ("completed", True, 0), "v2 export recorded VRAM stress")
+        path = s.base / "v2-export.jsonl"
+        receipt = s.ctl("record", "stop", "--output", str(path))
+        equal((receipt["active"], receipt["version"]), (False, 2), "v2 export recording stopped")
+
+        stop(s.daemon)
+        stop(s.sim)
+        equal(s.daemon.returncode, 0, "daemon clean shutdown before v2 export replay")
+        if s.sim.returncode not in (0, -signal.SIGTERM):
+            raise AssertionError("unexpected simulator exit code: {}".format(s.sim.returncode))
+
+        absent_sock = str(s.base / "v2-export-absent.sock")
+        exp_json = json.loads(command([
+            s.bin["isgctl"], "--socket", absent_sock, "record", "replay", str(path), "--export", "json",
+        ]))
+        equal(exp_json["version"], 2, "v2 export json version")
+        if exp_json["cursor_mono_ns"] is None:
+            raise AssertionError("v2 export json missing cursor_mono_ns")
+        if exp_json["frame"] is None:
+            raise AssertionError("v2 export json missing telemetry frame")
+        obs_exp = exp_json["gpu_observations"]
+        if not obs_exp or obs_exp["simulated"] is not True:
+            raise AssertionError("v2 export json missing simulated gpu_observations")
+        bdfs = {d["binding"]["bdf"]: d for d in obs_exp["devices"]}
+        if A not in bdfs or AMD not in bdfs:
+            raise AssertionError("v2 export json missing NVIDIA or AMD devices")
+        if not any("fresh" in r for r in bdfs[AMD]["readings"]):
+            raise AssertionError("v2 export json AMD readings missing fresh boolean")
+        runs_exp = {r["status"]["run_id"]: r for r in exp_json["stress_runs"]}
+        if nv_done["run_id"] not in runs_exp:
+            raise AssertionError("v2 export json missing recorded stress run")
+        equal(runs_exp[nv_done["run_id"]]["status"]["passed"], True, "v2 export json stress passed")
+
+        exp_prom = command([
+            s.bin["isgctl"], "--socket", absent_sock, "record", "replay", str(path), "--export", "prometheus",
+        ])
+        for metric in (
+            "isg_telemetry_fresh",
+            "isg_gpu_observation_fresh",
+            "isg_stress_passed",
+            "isg_stress_completed_work",
+            "isg_stress_expected_min_work",
+            "isg_stress_data_errors",
+            "isg_stress_gap_after",
+        ):
+            if metric not in exp_prom:
+                raise AssertionError("v2 export prometheus missing " + metric)
+        for bw_metric in ("isg_stress_vram_gib_s", "isg_stress_interconnect_gb_s"):
+            if bw_metric in exp_prom:
+                raise AssertionError("v2 export prometheus fabricated " + bw_metric)
+
+        exp_prom_json = json.loads(command([
+            s.bin["isgctl"], "--socket", absent_sock, "--json",
+            "record", "replay", str(path), "--export", "prometheus",
+        ]))
+        equal(exp_prom_json["format"], "prometheus", "v2 export prometheus JSON format")
+        equal(exp_prom_json["metrics"].strip(), exp_prom,
+              "v2 export prometheus JSON wrapper matches text output")
+
+
 def previous_client():
     image = Path(os.environ["ISG_V03_CTL"])
     expected = "30cd806af70aff7205fa0d8977c4eb50a93aeb2b394550916a85192cb564866c"
@@ -729,7 +997,9 @@ if __name__ == "__main__":
              ("bound-tuning-contracts", tuning),
              ("cli-v04-inventory-and-tuning", cli_inventory_and_tuning),
              ("v2-recording-and-offline-replay", v2_recording_and_offline_replay),
-             ("sim-amdgpu-faults", sim_amdgpu_faults)]
+             ("sim-amdgpu-faults", sim_amdgpu_faults),
+             ("accept-amd-v04-and-monitor-readonly", accept_amd_v04_and_monitor_readonly),
+             ("cli-v05-typed-sim-status-and-v2-export", cli_v05_typed_sim_status_and_v2_export)]
     if "ISG_V03_CTL" in os.environ:
         cases.append(("released-v03-client", previous_client))
     if "ISG_V04_CTL" in os.environ:

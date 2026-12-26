@@ -322,6 +322,11 @@ fn probe(api: &Api, d: Device, identity: DeviceIdentity, driver: &str) -> Device
         }
         .into(),
     );
+    let vbios = api.name(d, "nvmlDeviceGetVbiosVersion");
+    if let Ok(version) = &vbios {
+        props.insert("vbios.version".into(), version.clone());
+    }
+    record(&mut props, "vbios.read", vbios);
     props.insert(
         "memory.accounting".into(),
         if api.has("nvmlDeviceGetMemoryInfo_v2") {

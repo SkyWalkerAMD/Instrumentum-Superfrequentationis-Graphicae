@@ -71,6 +71,7 @@ install -Dm0644 -- "$root/packaging/desktop/isg-gui.desktop" "$gui/usr/share/app
 install -Dm0644 -- "$root/packaging/desktop/isg-gui.svg" "$gui/usr/share/icons/hicolor/scalable/apps/isg-gui.svg"
 appstream=io.github.skywalkeramd.isg.metainfo.xml
 install -Dm0644 -- "$root/packaging/desktop/$appstream" "$gui/usr/share/metainfo/$appstream"
+python3 -B "$root/packaging/desktop/check.py" --installed-root "$gui"
 install_copyright "$gui/usr/share/doc/isg-gui" "$root/licenses/GUI-NOTICES.txt"
 install -m0644 -- "$root/licenses/wayland-blur.xml" "$gui/usr/share/doc/isg-gui/"
 

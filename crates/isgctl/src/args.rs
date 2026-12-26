@@ -2,11 +2,12 @@ use crate::input::document;
 use crate::offline::{self, FanDraft, FanPreviewOptions, LocalResult};
 use crate::options::{clock_pstate, FanOptions, SafeguardOptions, Settings};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use isg_protocol::{
-    trial_seconds, ApplyParams, ConfirmParams, DeviceParams, EmptyParams, FanRequest, InjectParams,
-    PciBdf, ProfileRequest, Query, Request, SafeguardRequest, ScenarioParams, SimScenario,
-    VfPreviewParams, VfRequest, WatchParams, MAX_FRAME,
+    trial_seconds, AmdSimScenario, AmdTuningCaps, ApplyParams, ConfirmParams, DeviceParams,
+    EmptyParams, ErrorKind, FanRequest, InjectParams, PciBdf, ProfileRequest, Query, Request,
+    SafeguardRequest, ScenarioParams, SimFault, SimScenario, VfPreviewParams, VfRequest,
+    WatchParams, MAX_FRAME,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -60,6 +61,11 @@ pub enum Action {
         /// Limit the response to one full PCI address.
         #[arg(long, value_name = "BDF")]
         device: Option<PciBdf>,
+    },
+    /// Read pending trial, recovery phase and deadline state for one GPU.
+    WatchdogStatus {
+        #[arg(long, value_name = "BDF")]
+        device: PciBdf,
     },
     /// Read current settings, pending trials and telemetry.
     Status {
@@ -117,14 +123,8 @@ pub enum Action {
     /// Manage per-GPU profiles, startup selection and maintenance mode.
     #[command(subcommand)]
     Profile(Profile),
-    /// Submit a fault or time advance to a simulated device.
-    SimInject {
-        #[arg(long, value_name = "BDF")]
-        device: PciBdf,
-        /// SimFault as inline JSON, a file, @FILE, or - for stdin.
-        #[arg(long, value_name = "INPUT")]
-        fault: String,
-    },
+    /// Submit a fault, AMD simulator scenario or time advance to a simulated device.
+    SimInject(SimInjectArgs),
     /// Run a predefined scenario on the selected simulated GPU.
     SimScenario {
         #[arg(long, value_name = "BDF")]
@@ -137,6 +137,177 @@ pub enum Action {
         #[arg(value_enum)]
         shell: CompletionShell,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultKindArg {
+    None,
+    Error(ErrorKind),
+}
+
+impl FaultKindArg {
+    fn into_option(self) -> Option<ErrorKind> {
+        match self {
+            Self::None => None,
+            Self::Error(kind) => Some(kind),
+        }
+    }
+}
+
+#[derive(Args)]
+#[command(group(
+    ArgGroup::new("sim_fault_source")
+        .required(true)
+        .multiple(true)
+        .args([
+            "fault",
+            "amd_scenario",
+            "amd_read_fault",
+            "amd_write_fault",
+            "amd_tuning_caps",
+            "clear_faults",
+        ])
+))]
+pub struct SimInjectArgs {
+    #[arg(long, value_name = "BDF")]
+    pub device: PciBdf,
+    /// SimFault as inline JSON, a file, @FILE, or - for stdin.
+    #[arg(
+        long,
+        value_name = "INPUT",
+        conflicts_with_all = [
+            "amd_scenario",
+            "amd_read_fault",
+            "amd_write_fault",
+            "amd_tuning_caps",
+            "clear_faults"
+        ]
+    )]
+    pub fault: Option<String>,
+    /// Run a predefined AMD simulator scenario (`SimFault::AmdScenario`).
+    #[arg(
+        long,
+        value_name = "SCENARIO",
+        value_parser = amd_scenario_parser(),
+        conflicts_with_all = [
+            "fault",
+            "amd_read_fault",
+            "amd_write_fault",
+            "amd_tuning_caps",
+            "clear_faults"
+        ]
+    )]
+    pub amd_scenario: Option<AmdSimScenario>,
+    /// Inject or clear an AMD OverDrive read fault (`ErrorKind` or `none`).
+    #[arg(
+        long,
+        value_name = "ERROR_KIND|none",
+        value_parser = amd_fault_kind_parser(),
+        conflicts_with_all = [
+            "fault",
+            "amd_scenario",
+            "amd_tuning_caps",
+            "clear_faults"
+        ]
+    )]
+    pub amd_read_fault: Option<FaultKindArg>,
+    /// Inject or clear an AMD OverDrive write fault (`ErrorKind` or `none`).
+    #[arg(
+        long,
+        value_name = "ERROR_KIND|none",
+        value_parser = amd_fault_kind_parser(),
+        conflicts_with_all = [
+            "fault",
+            "amd_scenario",
+            "amd_tuning_caps",
+            "clear_faults"
+        ]
+    )]
+    pub amd_write_fault: Option<FaultKindArg>,
+    /// Replace simulated AMD OverDrive capabilities (`AmdTuningCaps` as JSON, file, @FILE, or -).
+    #[arg(
+        long,
+        value_name = "INPUT",
+        conflicts_with_all = [
+            "fault",
+            "amd_scenario",
+            "amd_read_fault",
+            "amd_write_fault",
+            "clear_faults"
+        ]
+    )]
+    pub amd_tuning_caps: Option<String>,
+    /// Clear all injected simulator faults on the target device (`SimFault::ClearFaults`).
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "fault",
+            "amd_scenario",
+            "amd_read_fault",
+            "amd_write_fault",
+            "amd_tuning_caps"
+        ]
+    )]
+    pub clear_faults: bool,
+}
+
+impl SimInjectArgs {
+    fn into_parts(self) -> Result<(PciBdf, SimFault), String> {
+        let fault = if let Some(input) = self.fault {
+            document(&input, "fault")?
+        } else if let Some(scenario) = self.amd_scenario {
+            SimFault::AmdScenario { scenario }
+        } else if let Some(input) = self.amd_tuning_caps {
+            let capabilities: AmdTuningCaps = document(&input, "AMD tuning capabilities")?;
+            SimFault::AmdTuningCaps { capabilities }
+        } else if self.clear_faults {
+            SimFault::ClearFaults
+        } else if self.amd_read_fault.is_some() || self.amd_write_fault.is_some() {
+            SimFault::AmdTuningFault {
+                read: self.amd_read_fault.and_then(FaultKindArg::into_option),
+                write: self.amd_write_fault.and_then(FaultKindArg::into_option),
+            }
+        } else {
+            return Err("sim-inject requires one fault specification".into());
+        };
+        Ok((self.device, fault))
+    }
+}
+
+fn amd_scenario_parser() -> impl TypedValueParser<Value = AmdSimScenario> {
+    PossibleValuesParser::new([
+        "overdrive_clamp",
+        "read_unsupported",
+        "write_unsupported",
+        "device_loss",
+        "generation_change",
+        "reset",
+    ])
+    .try_map(|name| serde_json::from_value(serde_json::Value::String(name)))
+}
+
+fn amd_fault_kind_parser() -> impl TypedValueParser<Value = FaultKindArg> {
+    PossibleValuesParser::new([
+        "none",
+        "invalid",
+        "unsupported",
+        "permission",
+        "unavailable",
+        "device_lost",
+        "conflict",
+        "timeout",
+        "stale",
+        "readback",
+        "io",
+        "internal",
+    ])
+    .try_map(|name| {
+        if name == "none" {
+            Ok(FaultKindArg::None)
+        } else {
+            serde_json::from_value(serde_json::Value::String(name)).map(FaultKindArg::Error)
+        }
+    })
 }
 
 fn scenario_parser() -> impl TypedValueParser<Value = SimScenario> {
@@ -301,6 +472,11 @@ pub enum Safeguard {
 
 #[derive(Subcommand)]
 pub enum Profile {
+    /// Read startup profile, maintenance, pending trial and boot-guard inhibition state for one GPU.
+    Status {
+        #[arg(long, value_name = "BDF")]
+        device: PciBdf,
+    },
     /// List profiles stored for one GPU.
     List {
         #[arg(long, value_name = "BDF")]
@@ -363,6 +539,8 @@ pub enum View {
     Plan,
     Preview,
     Whoami,
+    WatchdogStatus,
+    BootGuardStatus,
     GuardDetail,
     Scenario,
     FanPreview,
@@ -422,6 +600,11 @@ impl Action {
             Self::Record(record) => record.prepare(),
             Self::Whoami => Call::rpc("whoami", EmptyParams {}, View::Whoami),
             Self::ProbeCaps { device } => Call::rpc("probe-caps", Query { device }, View::Probe),
+            Self::WatchdogStatus { device } => Call::rpc(
+                "watchdog-status",
+                DeviceParams { device },
+                View::WatchdogStatus,
+            ),
             Self::Status { device } => Call::rpc("status", Query { device }, View::Status),
             Self::Watch {
                 device,
@@ -526,14 +709,10 @@ impl Action {
                 Call::rpc("safeguard", params, View::Fields)
             }
             Self::Profile(profile) => profile.call(),
-            Self::SimInject { device, fault } => Call::rpc(
-                "sim-inject",
-                InjectParams {
-                    device,
-                    fault: document(&fault, "fault")?,
-                },
-                View::Fields,
-            ),
+            Self::SimInject(args) => {
+                let (device, fault) = args.into_parts()?;
+                Call::rpc("sim-inject", InjectParams { device, fault }, View::Fields)
+            }
             Self::SimScenario { device, scenario } => Call::rpc(
                 "sim-scenario",
                 ScenarioParams { device, scenario },
@@ -636,6 +815,13 @@ impl Vf {
 impl Profile {
     fn call(self) -> Result<Task, String> {
         let params = match self {
+            Self::Status { device } => {
+                return Call::rpc(
+                    "bootguard-status",
+                    DeviceParams { device },
+                    View::BootGuardStatus,
+                );
+            }
             Self::List { device } => ProfileRequest::List { device },
             Self::Save { profile } => ProfileRequest::Save {
                 profile: document(&profile, "profile")?,
@@ -701,6 +887,201 @@ mod tests {
                 Cli::try_parse_from(std::iter::once("isgctl").chain(args.iter().copied())).is_err(),
                 "{args:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sim_inject_typed_flags_and_status_commands_build_expected_rpcs() {
+        Cli::command().debug_assert();
+        let bdf = "0000:7e:00.0";
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("isgctl").chain(args.iter().copied()))
+        };
+
+        // Typed AMD scenario
+        let cli = parse(&[
+            "sim-inject",
+            "--device",
+            bdf,
+            "--amd-scenario",
+            "overdrive_clamp",
+        ])
+        .unwrap();
+        let Task::Rpc(call) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected rpc task");
+        };
+        assert_eq!(call.request.method, "sim-inject");
+        assert_eq!(
+            call.request.params,
+            serde_json::json!({
+                "device": bdf,
+                "fault": {"kind": "amd_scenario", "scenario": "overdrive_clamp"}
+            })
+        );
+
+        // Read + write faults together and individually
+        for (args, expected_read, expected_write) in [
+            (
+                vec![
+                    "sim-inject",
+                    "--device",
+                    bdf,
+                    "--amd-read-fault",
+                    "unsupported",
+                ],
+                serde_json::json!("unsupported"),
+                serde_json::Value::Null,
+            ),
+            (
+                vec![
+                    "sim-inject",
+                    "--device",
+                    bdf,
+                    "--amd-write-fault",
+                    "permission",
+                ],
+                serde_json::Value::Null,
+                serde_json::json!("permission"),
+            ),
+            (
+                vec![
+                    "sim-inject",
+                    "--device",
+                    bdf,
+                    "--amd-read-fault",
+                    "timeout",
+                    "--amd-write-fault",
+                    "io",
+                ],
+                serde_json::json!("timeout"),
+                serde_json::json!("io"),
+            ),
+            (
+                vec![
+                    "sim-inject",
+                    "--device",
+                    bdf,
+                    "--amd-read-fault",
+                    "none",
+                    "--amd-write-fault",
+                    "none",
+                ],
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+            ),
+        ] {
+            let cli = parse(&args).unwrap();
+            let Task::Rpc(call) = cli.command.prepare(cli.sim).unwrap() else {
+                panic!("expected rpc task");
+            };
+            assert_eq!(
+                call.request.params,
+                serde_json::json!({
+                    "device": bdf,
+                    "fault": {
+                        "kind": "amd_tuning_fault",
+                        "read": expected_read,
+                        "write": expected_write
+                    }
+                })
+            );
+        }
+
+        // Typed AMD tuning caps
+        let caps_json = r#"{"core_max_mhz":{"min":500,"max":2200,"step":25,"step_origin":500}}"#;
+        let cli = parse(&[
+            "sim-inject",
+            "--device",
+            bdf,
+            "--amd-tuning-caps",
+            caps_json,
+        ])
+        .unwrap();
+        let Task::Rpc(call) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected rpc task");
+        };
+        assert_eq!(call.request.params["fault"]["kind"], "amd_tuning_caps");
+        assert_eq!(
+            call.request.params["fault"]["capabilities"]["core_max_mhz"]["max"],
+            2200
+        );
+
+        // Clear faults
+        let cli = parse(&["sim-inject", "--device", bdf, "--clear-faults"]).unwrap();
+        let Task::Rpc(call) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected rpc task");
+        };
+        assert_eq!(
+            call.request.params,
+            serde_json::json!({"device": bdf, "fault": {"kind": "clear_faults"}})
+        );
+
+        // Watchdog status & profile status
+        let cli = parse(&["watchdog-status", "--device", bdf]).unwrap();
+        let Task::Rpc(call) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected rpc task");
+        };
+        assert_eq!(call.request.method, "watchdog-status");
+        assert_eq!(call.request.params, serde_json::json!({"device": bdf}));
+        assert!(call.view == View::WatchdogStatus);
+
+        let cli = parse(&["profile", "status", "--device", bdf]).unwrap();
+        let Task::Rpc(call) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected rpc task");
+        };
+        assert_eq!(call.request.method, "bootguard-status");
+        assert_eq!(call.request.params, serde_json::json!({"device": bdf}));
+        assert!(call.view == View::BootGuardStatus);
+
+        // Mutual exclusivity & missing fault rejection
+        for bad in [
+            vec!["sim-inject", "--device", bdf],
+            vec![
+                "sim-inject",
+                "--device",
+                bdf,
+                "--fault",
+                r#"{"kind":"clear_faults"}"#,
+                "--clear-faults",
+            ],
+            vec![
+                "sim-inject",
+                "--device",
+                bdf,
+                "--amd-scenario",
+                "reset",
+                "--clear-faults",
+            ],
+            vec![
+                "sim-inject",
+                "--device",
+                bdf,
+                "--amd-scenario",
+                "reset",
+                "--amd-read-fault",
+                "unsupported",
+            ],
+            vec![
+                "sim-inject",
+                "--device",
+                bdf,
+                "--amd-read-fault",
+                "unsupported",
+                "--amd-tuning-caps",
+                "{}",
+            ],
+            vec![
+                "sim-inject",
+                "--device",
+                bdf,
+                "--amd-write-fault",
+                "permission",
+                "--clear-faults",
+            ],
+            vec!["sim-inject", "--device", bdf, "--amd-scenario", "unknown"],
+            vec!["sim-inject", "--device", bdf, "--amd-read-fault", "bogus"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
         }
     }
 }

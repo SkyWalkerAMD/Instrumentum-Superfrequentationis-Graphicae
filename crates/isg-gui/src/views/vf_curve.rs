@@ -870,8 +870,20 @@ pub struct VfEditor {
 }
 
 impl VfEditor {
+    pub fn is_exact_mode(&self) -> bool {
+        self.mode == VfMode::Exact
+    }
+
+    fn sync_exact_dirty(&self, store: &mut Store) {
+        let exact_dirty = store.sim_mode() && self.exact.has_staged();
+        if store.dirty("vf_exact") != exact_dirty {
+            store.set_dirty("vf_exact", exact_dirty);
+        }
+    }
+
     pub fn hidden(&mut self, store: &mut Store) {
         self.exact.hidden(store);
+        self.sync_exact_dirty(store);
     }
 
     pub fn scanner_draft(&mut self, store: &mut Store) -> Option<&VfCurve> {
@@ -909,6 +921,7 @@ impl VfEditor {
         draft.fit(None);
         self.mode = VfMode::Scalar;
         self.exact.hidden(store);
+        self.sync_exact_dirty(store);
         self.session = Session::default();
         store.set_dirty("vf", true);
         true
@@ -1038,6 +1051,7 @@ impl VfEditor {
             if !session.trial_feedback.is_empty() { ui.label(&session.trial_feedback); }
             scalar_key = key;
         });
+        self.sync_exact_dirty(store);
         if let Some(id) = &scalar_key {
             let (session, draft) = self.parts(Some(id));
             let dirty = draft.revision != draft.submitted;
@@ -1655,7 +1669,162 @@ mod tests {
             );
         }
         assert_eq!(editor.mode, VfMode::Scalar);
+        assert!(!editor.is_exact_mode());
         editor.toggle_lock(&mut store);
         assert_ne!(editor.drafts[&key].curve.lock, before_lock);
+    }
+
+    #[test]
+    fn exact_mode_accessor_and_dirty_flag_track_staged_edits() {
+        let ctx = egui::Context::default();
+        let mut store = simulator(false);
+        let mut editor = VfEditor::default();
+        assert!(!editor.is_exact_mode());
+        assert!(!store.dirty("vf_exact"));
+
+        let run = |editor: &mut VfEditor, store: &mut Store| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 900.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, store));
+            });
+        };
+
+        editor.mode = VfMode::Exact;
+        assert!(editor.is_exact_mode());
+        run(&mut editor, &mut store);
+        assert!(!store.dirty("vf_exact"));
+
+        editor.exact.stage_point_for_test(7, 30);
+        assert!(editor.exact.has_staged());
+        run(&mut editor, &mut store);
+        assert!(store.dirty("vf_exact"));
+
+        editor.exact.clear_staged_for_test();
+        assert!(!editor.exact.has_staged());
+        run(&mut editor, &mut store);
+        assert!(!store.dirty("vf_exact"));
+
+        editor.mode = VfMode::Scalar;
+        assert!(!editor.is_exact_mode());
+    }
+
+    #[test]
+    fn vf_exact_dirty_flag_clears_on_disconnect_hardware_reconnect_and_new_sim_epoch() {
+        let ctx = egui::Context::default();
+        let mut store = simulator(false);
+        let mut editor = VfEditor::default();
+        assert!(!editor.is_exact_mode());
+        let run = |editor: &mut VfEditor, store: &mut Store| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 900.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, store));
+            });
+        };
+
+        // Stage Exact V/F edit on sim epoch 1; switching to Scalar or hiding preserves it on the same session.
+        editor.mode = VfMode::Exact;
+        run(&mut editor, &mut store);
+        editor.exact.stage_point_for_test(7, 30);
+        run(&mut editor, &mut store);
+        assert!(store.dirty("vf_exact"));
+
+        editor.mode = VfMode::Scalar;
+        run(&mut editor, &mut store);
+        assert!(editor.exact.has_staged());
+        assert!(store.dirty("vf_exact"));
+
+        editor.hidden(&mut store);
+        assert!(editor.exact.has_staged());
+        assert!(store.dirty("vf_exact"));
+
+        // Disconnect while hidden must clear staged edits and never re-inject "vf_exact" dirty.
+        store.offline(1, "disconnected".into());
+        assert!(!store.dirty("vf_exact"));
+        editor.hidden(&mut store);
+        assert!(!editor.exact.has_staged());
+        assert!(!store.dirty("vf_exact"));
+
+        // Reconnect to hardware directly while in Scalar mode must clear sim epoch-2 staged edits.
+        store.online(
+            2,
+            Ok(WhoAmI {
+                effective_role: EffectiveRole::Administrator,
+                can_write: true,
+                sim_mode: true,
+            }),
+        );
+        editor.mode = VfMode::Exact;
+        run(&mut editor, &mut store);
+        editor.exact.stage_point_for_test(9, -15);
+        run(&mut editor, &mut store);
+        assert!(store.dirty("vf_exact"));
+        editor.mode = VfMode::Scalar;
+        run(&mut editor, &mut store);
+        assert!(store.dirty("vf_exact"));
+
+        store.offline(2, "lost".into());
+        store.online(
+            3,
+            Ok(WhoAmI {
+                effective_role: EffectiveRole::Administrator,
+                can_write: true,
+                sim_mode: false,
+            }),
+        );
+        run(&mut editor, &mut store);
+        assert!(!editor.exact.has_staged());
+        assert!(!store.dirty("vf_exact"));
+
+        // Direct sim epoch-4 -> sim epoch-5 reconnect while hidden must clear stale staged edits.
+        store.offline(3, "lost".into());
+        store.online(
+            4,
+            Ok(WhoAmI {
+                effective_role: EffectiveRole::Administrator,
+                can_write: true,
+                sim_mode: true,
+            }),
+        );
+        editor.mode = VfMode::Exact;
+        run(&mut editor, &mut store);
+        editor.exact.stage_point_for_test(11, 20);
+        run(&mut editor, &mut store);
+        assert!(store.dirty("vf_exact"));
+        editor.hidden(&mut store);
+        assert!(store.dirty("vf_exact"));
+
+        store.offline(4, "lost".into());
+        store.online(
+            5,
+            Ok(WhoAmI {
+                effective_role: EffectiveRole::Administrator,
+                can_write: true,
+                sim_mode: true,
+            }),
+        );
+        editor.hidden(&mut store);
+        assert!(!editor.exact.has_staged());
+        assert!(!store.dirty("vf_exact"));
+
+        // Disconnect while showing Scalar mode must also clear staged edits without re-injecting dirty.
+        editor.mode = VfMode::Exact;
+        run(&mut editor, &mut store);
+        editor.exact.stage_point_for_test(12, 10);
+        run(&mut editor, &mut store);
+        assert!(store.dirty("vf_exact"));
+        editor.mode = VfMode::Scalar;
+        run(&mut editor, &mut store);
+        assert!(store.dirty("vf_exact"));
+
+        store.offline(5, "lost".into());
+        run(&mut editor, &mut store);
+        assert!(!editor.exact.has_staged());
+        assert!(!store.dirty("vf_exact"));
     }
 }

@@ -12,7 +12,59 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const PROVIDER: &str = "sim-amdgpu";
 const DEFAULT_UUID: &str = "SIM-AMD-7E00";
 const DEFAULT_TEMPERATURE_C: f64 = 38.0;
+const HOTSPOT_DELTA_C: f64 = 8.0;
+const MEMORY_TEMP_DELTA_C: f64 = 4.0;
+const SIM_VRAM_USED_BYTES: f64 = 536_870_912.0; // 512 MiB
+const SIM_VRAM_TOTAL_BYTES: f64 = 17_179_869_184.0; // 16 GiB
+const SIM_POWER_INSTANT_W: f64 = 28.5;
+const SIM_POWER_AVERAGE_W: f64 = 28.0;
+const SIM_POWER_LIMIT_W: f64 = 300.0;
+const SIM_POWER_LIMIT_MIN_W: f64 = 220.0;
+const SIM_POWER_LIMIT_MAX_W: f64 = 345.0;
+const SIM_POWER_LIMIT_DEFAULT_W: f64 = 300.0;
+const SIM_PCIE_LINK_SPEED_GTS: f64 = 16.0;
+const SIM_PCIE_LINK_WIDTH_LANES: f64 = 16.0;
+const SIM_FAN_PWM: f64 = 0.0;
+const SIM_VOLTAGE_MV: f64 = 785.0;
 const TTL_NS: u64 = 1_000_000_000;
+
+/// Every live (non-Unsupported) metric emitted by `SimAmd::observe()`.
+/// `graphics_clock` and `fan_speed` remain permanently `Unsupported` per `docs/V04-AMD.md`.
+const STALEABLE_METRICS: &[&str] = &[
+    "gpu_utilization",
+    "memory_utilization",
+    "vram_used",
+    "vram_total",
+    "gpu_temperature",
+    "hotspot_temperature",
+    "memory_temperature",
+    "power_instant",
+    "power_average",
+    "power_limit",
+    "power_limit_min",
+    "power_limit_max",
+    "power_limit_default",
+    "pcie_current_link_speed",
+    "pcie_current_link_width",
+    "pcie_max_link_speed",
+    "pcie_max_link_width",
+    "fan_pwm_setting",
+    "voltage_input",
+    "configured_core_min_clock",
+    "configured_core_max_clock",
+    "configured_voltage_offset",
+    "core_clock_range_min",
+    "core_clock_range_max",
+    "voltage_offset_range_min",
+    "voltage_offset_range_max",
+    "fan_temperature_range_min",
+    "fan_temperature_range_max",
+    "fan_duty_range_min",
+    "fan_duty_range_max",
+    "fan_curve_point_count",
+    "configured_fan_temperature",
+    "configured_fan_duty",
+];
 
 /// Deterministic fault and scenario injections targeting only the in-memory AMD simulator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +182,21 @@ fn fault_sample_status(kind: ErrorKind) -> SampleStatus {
     }
 }
 
+fn capability_bound(
+    cap: Option<&AmdRange>,
+    read_fault: Option<SampleStatus>,
+    pick: impl FnOnce(&AmdRange) -> i32,
+) -> Result<f64, SampleStatus> {
+    if let Some(status) = read_fault {
+        return Err(status);
+    }
+    match cap {
+        None => Err(SampleStatus::Unsupported),
+        Some(bounds) if bounds.min > bounds.max => Err(SampleStatus::Unavailable),
+        Some(bounds) => Ok(f64::from(pick(bounds))),
+    }
+}
+
 impl SimAmd {
     /// Create the fixture for the daemon's nonzero device generation.
     pub fn new(generation: u64) -> Self {
@@ -233,15 +300,16 @@ impl SimAmd {
                 self.temperature_c = f64::from(c);
             }
             SimAmdFault::Stale { metric } => match metric.as_str() {
-                "gpu_temperature" | "temperature" => {
+                "temperature" => {
                     self.stale_metrics.insert("gpu_temperature".into());
-                }
-                "gpu_utilization" => {
-                    self.stale_metrics.insert("gpu_utilization".into());
                 }
                 "all" => {
-                    self.stale_metrics.insert("gpu_temperature".into());
-                    self.stale_metrics.insert("gpu_utilization".into());
+                    for &name in STALEABLE_METRICS {
+                        self.stale_metrics.insert(name.into());
+                    }
+                }
+                name if STALEABLE_METRICS.contains(&name) => {
+                    self.stale_metrics.insert(name.into());
                 }
                 _ => {
                     return Err(IsgError::invalid(format!(
@@ -310,11 +378,22 @@ impl SimAmd {
         Ok(())
     }
 
+    fn apply_stale(
+        &self,
+        metric: &str,
+        result: Result<f64, SampleStatus>,
+    ) -> Result<f64, SampleStatus> {
+        match result {
+            Ok(_) if self.stale_metrics.contains(metric) => Err(SampleStatus::Timeout),
+            other => other,
+        }
+    }
+
     pub fn observe(&self, bus_epoch: u64, now_ns: u64) -> GpuObservation {
         let sequence = self.next_sample.fetch_add(1, Ordering::Relaxed);
         let binding = self.binding();
         let provider_epoch = binding.generation.to_string();
-        let mut readings = Vec::new();
+        let mut readings = Vec::with_capacity(43);
         let mut add =
             |channel: &str, metric: &str, unit: &str, result: Result<f64, SampleStatus>| {
                 readings.push(Reading {
@@ -336,18 +415,66 @@ impl SimAmd {
                 });
             };
 
-        let util = if self.stale_metrics.contains("gpu_utilization") {
-            Err(SampleStatus::Timeout)
-        } else {
-            Ok(0.0)
-        };
-        let temp = if self.stale_metrics.contains("gpu_temperature") {
-            Err(SampleStatus::Timeout)
-        } else {
-            Ok(self.temperature_c)
-        };
-        add("idle", "gpu_utilization", "%", util);
-        add("edge", "gpu_temperature", "C", temp);
+        for (channel, metric, unit, val) in [
+            ("idle", "gpu_utilization", "%", 0.0),
+            ("memory", "memory_utilization", "%", 0.0),
+            ("memory", "vram_used", "bytes", SIM_VRAM_USED_BYTES),
+            ("memory", "vram_total", "bytes", SIM_VRAM_TOTAL_BYTES),
+            ("edge", "gpu_temperature", "C", self.temperature_c),
+            (
+                "junction",
+                "hotspot_temperature",
+                "C",
+                self.temperature_c + HOTSPOT_DELTA_C,
+            ),
+            (
+                "mem",
+                "memory_temperature",
+                "C",
+                self.temperature_c + MEMORY_TEMP_DELTA_C,
+            ),
+            ("power", "power_instant", "W", SIM_POWER_INSTANT_W),
+            ("power", "power_average", "W", SIM_POWER_AVERAGE_W),
+            ("power", "power_limit", "W", SIM_POWER_LIMIT_W),
+            ("power", "power_limit_min", "W", SIM_POWER_LIMIT_MIN_W),
+            ("power", "power_limit_max", "W", SIM_POWER_LIMIT_MAX_W),
+            (
+                "power",
+                "power_limit_default",
+                "W",
+                SIM_POWER_LIMIT_DEFAULT_W,
+            ),
+            (
+                "pcie",
+                "pcie_current_link_speed",
+                "GT/s",
+                SIM_PCIE_LINK_SPEED_GTS,
+            ),
+            (
+                "pcie",
+                "pcie_current_link_width",
+                "lanes",
+                SIM_PCIE_LINK_WIDTH_LANES,
+            ),
+            (
+                "pcie",
+                "pcie_max_link_speed",
+                "GT/s",
+                SIM_PCIE_LINK_SPEED_GTS,
+            ),
+            (
+                "pcie",
+                "pcie_max_link_width",
+                "lanes",
+                SIM_PCIE_LINK_WIDTH_LANES,
+            ),
+            ("fan", "fan_pwm_setting", "PWM", SIM_FAN_PWM),
+            ("voltage", "voltage_input", "mV", SIM_VOLTAGE_MV),
+        ] {
+            add(channel, metric, unit, self.apply_stale(metric, Ok(val)));
+        }
+
+        // Preserve unsupported sensor contract from docs/V04-AMD.md.
         add(
             "clock_sensor",
             "graphics_clock",
@@ -362,9 +489,12 @@ impl SimAmd {
         );
 
         let tuning_status = self.read_fault.map(fault_sample_status);
-        let tuning_val = |value: f64| match tuning_status {
-            Some(status) => Err(status),
-            None => Ok(value),
+        let tuning_val = |metric: &str, value: f64| {
+            let base = match tuning_status {
+                Some(status) => Err(status),
+                None => Ok(value),
+            };
+            self.apply_stale(metric, base)
         };
         let tuning = &self.state.tuning;
         for (metric, unit, value) in [
@@ -384,21 +514,77 @@ impl SimAmd {
                 f64::from(tuning.voltage_offset_mv),
             ),
         ] {
-            add("tuning", metric, unit, tuning_val(value));
+            add("tuning", metric, unit, tuning_val(metric, value));
         }
+
+        let caps = &self.state.capabilities;
+        for (metric, unit, bound) in [
+            (
+                "core_clock_range_min",
+                "MHz",
+                capability_bound(caps.core_min_mhz.as_ref(), tuning_status, |r| r.min),
+            ),
+            (
+                "core_clock_range_max",
+                "MHz",
+                capability_bound(caps.core_max_mhz.as_ref(), tuning_status, |r| r.max),
+            ),
+            (
+                "voltage_offset_range_min",
+                "mV",
+                capability_bound(caps.voltage_offset_mv.as_ref(), tuning_status, |r| r.min),
+            ),
+            (
+                "voltage_offset_range_max",
+                "mV",
+                capability_bound(caps.voltage_offset_mv.as_ref(), tuning_status, |r| r.max),
+            ),
+            (
+                "fan_temperature_range_min",
+                "C",
+                capability_bound(caps.fan_temperature_c.as_ref(), tuning_status, |r| r.min),
+            ),
+            (
+                "fan_temperature_range_max",
+                "C",
+                capability_bound(caps.fan_temperature_c.as_ref(), tuning_status, |r| r.max),
+            ),
+            (
+                "fan_duty_range_min",
+                "%",
+                capability_bound(caps.fan_duty_percent.as_ref(), tuning_status, |r| r.min),
+            ),
+            (
+                "fan_duty_range_max",
+                "%",
+                capability_bound(caps.fan_duty_percent.as_ref(), tuning_status, |r| r.max),
+            ),
+        ] {
+            add("tuning", metric, unit, self.apply_stale(metric, bound));
+        }
+
+        add(
+            "fan_curve",
+            "fan_curve_point_count",
+            "points",
+            tuning_val("fan_curve_point_count", tuning.fan_curve.len() as f64),
+        );
         for (index, anchor) in tuning.fan_curve.iter().enumerate() {
             let channel = format!("fan_curve/{index}");
             add(
                 &channel,
                 "configured_fan_temperature",
                 "C",
-                tuning_val(f64::from(anchor.temperature_c)),
+                tuning_val(
+                    "configured_fan_temperature",
+                    f64::from(anchor.temperature_c),
+                ),
             );
             add(
                 &channel,
                 "configured_fan_duty",
                 "%",
-                tuning_val(f64::from(anchor.duty_percent)),
+                tuning_val("configured_fan_duty", f64::from(anchor.duty_percent)),
             );
         }
         GpuObservation {

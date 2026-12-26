@@ -274,6 +274,12 @@ where
 enum Scope {
     Child(Child),
     Physical(Box<PhysicalScope>),
+    #[cfg(test)]
+    TestRelease {
+        exit_ok: bool,
+        release_started: Option<tokio::sync::oneshot::Sender<()>>,
+        release_finish: Option<tokio::sync::oneshot::Receiver<()>>,
+    },
 }
 
 impl Scope {
@@ -290,6 +296,8 @@ impl Scope {
                     .map(|status| status.success())
             }
             Self::Physical(scope) => exit_by_probe(until, |budget| scope.try_exit(budget)).await,
+            #[cfg(test)]
+            Self::TestRelease { exit_ok, .. } => Some(*exit_ok),
         }
     }
 
@@ -297,6 +305,28 @@ impl Scope {
         match self {
             Self::Child(child) => child.start_kill(),
             Self::Physical(scope) => scope.terminate().await,
+            #[cfg(test)]
+            Self::TestRelease { .. } => Ok(()),
+        }
+    }
+
+    async fn release(self) {
+        match self {
+            Self::Child(_) => {}
+            Self::Physical(scope) => scope.release().await,
+            #[cfg(test)]
+            Self::TestRelease {
+                release_started,
+                release_finish,
+                ..
+            } => {
+                if let Some(started) = release_started {
+                    let _ = started.send(());
+                }
+                if let Some(finish) = release_finish {
+                    let _ = finish.await;
+                }
+            }
         }
     }
 }
@@ -304,10 +334,9 @@ impl Scope {
 async fn reap(mut scope: Scope, run: &WorkerRun, mut until: Instant) {
     loop {
         if let Some(exit_ok) = scope.exit_by(until).await {
+            // Complete any systemd UnrefUnit release before waking stop_all() waiters.
+            scope.release().await;
             run.cleaned(exit_ok);
-            if let Scope::Physical(scope) = scope {
-                scope.release().await;
-            }
             return;
         }
         // A wait error may return early. Bound signal retries even if the
@@ -687,5 +716,71 @@ mod tests {
         })
         .await;
         assert_eq!(failed, Some(false));
+    }
+
+    #[tokio::test]
+    async fn reap_completes_scope_release_before_marking_run_cleaned() {
+        for exit_ok in [true, false] {
+            let plan = test_plan();
+            let (mut runs, lookup, run) = start_test_run(&plan);
+            run.event(WorkerEvent::Ready {
+                run_id: lookup.run_id,
+                binding: plan.binding.clone(),
+                backend: ComputeBackend::Simulator,
+            });
+            run.event(WorkerEvent::Final {
+                run_id: lookup.run_id,
+                binding: plan.binding.clone(),
+                completed_work: plan.expected_min_work,
+                data_errors: 0,
+                reason: TerminationReason::Completed,
+                measurement: None,
+            });
+
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+            let scope = Scope::TestRelease {
+                exit_ok,
+                release_started: Some(started_tx),
+                release_finish: Some(finish_rx),
+            };
+            let run_for_reap = run.clone();
+            let reaper = tokio::spawn(async move {
+                reap(
+                    scope,
+                    &run_for_reap,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await;
+            });
+
+            timeout(Duration::from_secs(2), started_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            // Yield to catch any premature run.cleaned() before release() finishes.
+            tokio::task::yield_now().await;
+            assert_eq!(runs.active_bindings(), vec![plan.binding.clone()]);
+            assert_eq!(runs.status(&lookup).unwrap().termination_reason, None);
+
+            finish_tx.send(()).unwrap();
+            timeout(Duration::from_secs(2), reaper)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(runs.active_bindings().is_empty());
+            let status = runs.status(&lookup).unwrap();
+            assert_eq!(
+                status.termination_reason,
+                Some(if exit_ok {
+                    TerminationReason::Completed
+                } else {
+                    TerminationReason::WorkerExit
+                })
+            );
+            assert_eq!(status.passed(), exit_ok);
+            runs.stop_all().unwrap();
+        }
     }
 }

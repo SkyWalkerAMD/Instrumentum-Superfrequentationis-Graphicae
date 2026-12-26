@@ -397,32 +397,34 @@ mod linux {
         Ok(value)
     }
 
-    pub(super) fn activated_stream() -> io::Result<UnixStream> {
-        let owner = std::env::var("LISTEN_PID")
-            .ok()
-            .and_then(|pid| pid.parse::<u32>().ok());
-        if owner != Some(std::process::id())
-            || std::env::var("LISTEN_FDS").ok().as_deref() != Some("1")
-        {
+    pub(super) fn validate_listen_env(
+        listen_pid: Option<&str>,
+        listen_fds: Option<&str>,
+        expected_pid: u32,
+    ) -> io::Result<()> {
+        let owner = listen_pid.and_then(|pid| pid.parse::<u32>().ok());
+        if owner != Some(expected_pid) || listen_fds != Some("1") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected one systemd descriptor for this process",
             ));
         }
-        if socket_integer(SYSTEMD_FD, libc::SO_DOMAIN)? != libc::AF_UNIX
-            || socket_integer(SYSTEMD_FD, libc::SO_TYPE)? != libc::SOCK_STREAM
+        Ok(())
+    }
+
+    pub(super) fn validate_socket_kind(fd: RawFd) -> io::Result<()> {
+        if socket_integer(fd, libc::SO_DOMAIN)? != libc::AF_UNIX
+            || socket_integer(fd, libc::SO_TYPE)? != libc::SOCK_STREAM
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected an accepted Unix stream",
             ));
         }
-        // The activation contract transfers ownership of the verified open descriptor to us.
-        let stream = unsafe { UnixStream::from_raw_fd(SYSTEMD_FD) };
-        stream.peer_addr()?;
-        if unsafe { libc::fcntl(SYSTEMD_FD, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        Ok(())
+    }
+
+    pub(super) fn peer_credentials(fd: RawFd) -> io::Result<libc::ucred> {
         let mut peer = libc::ucred {
             pid: 0,
             uid: !0,
@@ -432,7 +434,7 @@ mod linux {
         // SO_PEERCRED returns the kernel-captured credentials of the connected peer.
         if unsafe {
             libc::getsockopt(
-                SYSTEMD_FD,
+                fd,
                 libc::SOL_SOCKET,
                 libc::SO_PEERCRED,
                 (&mut peer as *mut libc::ucred).cast(),
@@ -442,13 +444,58 @@ mod linux {
         {
             return Err(io::Error::last_os_error());
         }
-        if length as usize != size_of_val(&peer) || peer.uid != 0 {
+        if length as usize != size_of_val(&peer) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "expected root broker peer",
             ));
         }
+        Ok(peer)
+    }
+
+    pub(super) fn validate_peer_uid(
+        peer: &libc::ucred,
+        expected_uid: libc::uid_t,
+    ) -> io::Result<()> {
+        if peer.uid != expected_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "expected root broker peer",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn activated_stream_with(
+        listen_pid: Option<&str>,
+        listen_fds: Option<&str>,
+        expected_pid: u32,
+        fd: RawFd,
+        expected_peer_uid: libc::uid_t,
+    ) -> io::Result<UnixStream> {
+        validate_listen_env(listen_pid, listen_fds, expected_pid)?;
+        validate_socket_kind(fd)?;
+        // The activation contract transfers ownership of the verified open descriptor to us.
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        stream.peer_addr()?;
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let peer = peer_credentials(fd)?;
+        validate_peer_uid(&peer, expected_peer_uid)?;
         Ok(stream)
+    }
+
+    pub(super) fn activated_stream() -> io::Result<UnixStream> {
+        let listen_pid = std::env::var("LISTEN_PID").ok();
+        let listen_fds = std::env::var("LISTEN_FDS").ok();
+        activated_stream_with(
+            listen_pid.as_deref(),
+            listen_fds.as_deref(),
+            std::process::id(),
+            SYSTEMD_FD,
+            0,
+        )
     }
 }
 
@@ -829,5 +876,184 @@ mod tests {
             other => panic!("unexpected reply after the Start deadline: {other:?}"),
         }
         trickle.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn activated_stream_validates_listen_pid_and_listen_fds() {
+        linux::validate_listen_env(Some("4242"), Some("1"), 4242).unwrap();
+        for (pid, fds) in [
+            (None, Some("1")),
+            (Some(""), Some("1")),
+            (Some("0"), Some("1")),
+            (Some("4243"), Some("1")),
+            (Some("not-a-pid"), Some("1")),
+            (Some(" 4242"), Some("1")),
+            (Some("4242"), None),
+            (Some("4242"), Some("")),
+            (Some("4242"), Some("0")),
+            (Some("4242"), Some("2")),
+            (Some("4242"), Some(" 1")),
+            (Some("4242"), Some("one")),
+        ] {
+            let err = linux::validate_listen_env(pid, fds, 4242).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{pid:?} {fds:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn activated_stream_validates_socket_domain_type_cloexec_and_peercred() {
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        let pid = std::process::id();
+        let pid_str = pid.to_string();
+        let euid = unsafe { libc::geteuid() };
+
+        // Connected AF_UNIX SOCK_STREAM passes socket kind validation.
+        let (stream_a, _stream_b) = UnixStream::pair().unwrap();
+        linux::validate_socket_kind(stream_a.as_raw_fd()).unwrap();
+
+        // AF_UNIX SOCK_DGRAM fails SO_TYPE check without closing the caller's fd.
+        let (dgram_a, _dgram_b) = UnixDatagram::pair().unwrap();
+        assert_eq!(
+            linux::validate_socket_kind(dgram_a.as_raw_fd())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            linux::activated_stream_with(Some(&pid_str), Some("1"), pid, dgram_a.as_raw_fd(), euid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_ne!(
+            unsafe { libc::fcntl(dgram_a.as_raw_fd(), libc::F_GETFD) },
+            -1
+        );
+
+        // AF_INET SOCK_STREAM fails SO_DOMAIN check.
+        let raw_inet =
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(raw_inet >= 0, "create AF_INET socket");
+        let inet_fd = unsafe { OwnedFd::from_raw_fd(raw_inet) };
+        assert_eq!(
+            linux::validate_socket_kind(inet_fd.as_raw_fd())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Non-socket pipe fd fails getsockopt with ENOTSOCK.
+        let mut pipe_fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pipe_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let _pipe_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+        assert_eq!(
+            linux::validate_socket_kind(pipe_read.as_raw_fd())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTSOCK)
+        );
+
+        // Invalid descriptor fails with EBADF.
+        assert_eq!(
+            linux::validate_socket_kind(-1).unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+
+        // Unconnected AF_UNIX SOCK_STREAM fails peer_addr() with ENOTCONN and closes the fd.
+        let raw_unconn =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(raw_unconn >= 0, "create unconnected AF_UNIX socket");
+        let err = linux::activated_stream_with(Some(&pid_str), Some("1"), pid, raw_unconn, euid)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN));
+
+        // LISTEN_PID / LISTEN_FDS mismatch rejects before taking ownership of fd.
+        let (keep_a, _keep_b) = UnixStream::pair().unwrap();
+        assert_eq!(
+            linux::activated_stream_with(
+                Some(&pid.wrapping_add(1).to_string()),
+                Some("1"),
+                pid,
+                keep_a.as_raw_fd(),
+                euid,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_ne!(
+            unsafe { libc::fcntl(keep_a.as_raw_fd(), libc::F_GETFD) },
+            -1
+        );
+
+        // Pure SO_PEERCRED UID helper check for root (0) vs non-root.
+        let root_cred = libc::ucred {
+            pid: 1,
+            uid: 0,
+            gid: 0,
+        };
+        linux::validate_peer_uid(&root_cred, 0).unwrap();
+        for bad_uid in [1000, u32::MAX] {
+            let bad_cred = libc::ucred {
+                pid: 1,
+                uid: bad_uid,
+                gid: bad_uid,
+            };
+            assert_eq!(
+                linux::validate_peer_uid(&bad_cred, 0).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+
+        // End-to-end connected stream: clears CLOEXEC first, verifies activated_stream_with
+        // restores FD_CLOEXEC, verifies SO_PEERCRED uid match, and passes data cleanly.
+        let (worker, mut broker) = UnixStream::pair().unwrap();
+        let worker_fd = worker.into_raw_fd();
+        assert_ne!(unsafe { libc::fcntl(worker_fd, libc::F_SETFD, 0) }, -1);
+        let mut accepted =
+            linux::activated_stream_with(Some(&pid_str), Some("1"), pid, worker_fd, euid)
+                .expect("accept connected stream matching peer uid");
+        let flags = unsafe { libc::fcntl(accepted.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && (flags & libc::FD_CLOEXEC) != 0);
+        broker.write_all(b"ok").unwrap();
+        let mut buf = [0u8; 2];
+        accepted.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ok");
+
+        // Mismatched SO_PEERCRED UID is rejected with PermissionDenied.
+        let (worker_bad, _broker_bad) = UnixStream::pair().unwrap();
+        assert_eq!(
+            linux::activated_stream_with(
+                Some(&pid_str),
+                Some("1"),
+                pid,
+                worker_bad.into_raw_fd(),
+                euid.wrapping_add(1),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        if euid != 0 {
+            let (worker_nonroot, _broker_nonroot) = UnixStream::pair().unwrap();
+            assert_eq!(
+                linux::activated_stream_with(
+                    Some(&pid_str),
+                    Some("1"),
+                    pid,
+                    worker_nonroot.into_raw_fd(),
+                    0,
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }

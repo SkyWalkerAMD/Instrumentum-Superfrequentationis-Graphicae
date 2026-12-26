@@ -200,6 +200,10 @@ pub(crate) async fn serve_stream(
 /// The sticky system temporary directory may contain a root-owned private
 /// subtree, but must never be the immediate parent of the file.
 pub(crate) fn trusted_file(path: &Path) -> io::Result<File> {
+    trusted_file_with(path, 0)
+}
+
+fn trusted_file_with(path: &Path, expected_uid: u32) -> io::Result<File> {
     if !path.is_absolute()
         || path
             .components()
@@ -211,7 +215,12 @@ pub(crate) fn trusted_file(path: &Path) -> io::Result<File> {
     for component in path.components() {
         prefix.push(component);
         let m = fs::symlink_metadata(&prefix)?;
-        if m.uid() != 0 || m.file_type().is_symlink() {
+        let allowed_owner = if prefix == path {
+            m.uid() == expected_uid
+        } else {
+            m.uid() == 0 || m.uid() == expected_uid
+        };
+        if !allowed_owner || m.file_type().is_symlink() {
             return Err(denied("provider data path must be root owned"));
         }
         if prefix == path {
@@ -227,7 +236,7 @@ pub(crate) fn trusted_file(path: &Path) -> io::Result<File> {
     }
     let file = read_only(path)?;
     let m = file.metadata()?;
-    if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+    if !m.is_file() || m.uid() != expected_uid || m.mode() & 0o022 != 0 {
         return Err(denied("invalid opened provider data file"));
     }
     Ok(file)
@@ -288,19 +297,34 @@ impl Binding {
         Ok(())
     }
 
-    fn check_node(&self, m: &Metadata) -> io::Result<()> {
-        if !m.file_type().is_char_device()
-            || m.uid() != 0
+    fn check_node_with(
+        &self,
+        m: &Metadata,
+        expected_uid: u32,
+        require_char_device: bool,
+    ) -> io::Result<()> {
+        let valid_type = if require_char_device {
+            m.file_type().is_char_device()
+                && major(m.rdev()) == u64::from(self.major)
+                && minor(m.rdev()) == u64::from(self.minor)
+        } else {
+            !m.file_type().is_symlink() && (m.is_file() || m.file_type().is_char_device())
+        };
+        if !valid_type
+            || m.uid() != expected_uid
             || m.mode() & 0o777 != 0o440
             || m.gid() != nix::unistd::getegid().as_raw()
-            || major(m.rdev()) != u64::from(self.major)
-            || minor(m.rdev()) != u64::from(self.minor)
         {
             return Err(denied(
                 "hidraw node disagrees with enrolled device or read-only permissions",
             ));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn check_node(&self, m: &Metadata) -> io::Result<()> {
+        self.check_node_with(m, 0, true)
     }
 
     fn check_identity(&self, bytes: &[u8]) -> io::Result<()> {
@@ -326,14 +350,32 @@ impl Binding {
     }
 }
 
-fn kernel_attribute(path: &Path, max: usize) -> io::Result<Vec<u8>> {
-    let file = trusted_file(path)?;
-    if fstatfs(&file)?.filesystem_type() != SYSFS_MAGIC {
+fn kernel_attribute_with(
+    path: &Path,
+    max: usize,
+    expected_uid: u32,
+    require_sysfs: bool,
+) -> io::Result<Vec<u8>> {
+    let file = trusted_file_with(path, expected_uid)?;
+    if require_sysfs && fstatfs(&file)?.filesystem_type() != SYSFS_MAGIC {
         return Err(denied(
             "HID identity requires a bound kernel sysfs attribute",
         ));
     }
     bounded(file, max)
+}
+
+#[cfg(test)]
+fn kernel_attribute(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    kernel_attribute_with(path, max, 0, true)
+}
+
+struct OpenEnv<F> {
+    dev_root: PathBuf,
+    expected_uid: u32,
+    require_sysfs: bool,
+    require_char_device: bool,
+    open_node: F,
 }
 
 /// One explicitly authorized physical reader. Its descriptor is never exposed
@@ -344,7 +386,30 @@ pub(crate) struct PassiveReader {
 
 impl PassiveReader {
     pub(crate) fn open(config: &Path, socket: &Path, device: &str) -> io::Result<Self> {
-        let data = bounded(trusted_file(config)?, 4096)?;
+        Self::open_with(
+            config,
+            socket,
+            device,
+            OpenEnv {
+                dev_root: PathBuf::from("/dev"),
+                expected_uid: 0,
+                require_sysfs: true,
+                require_char_device: true,
+                open_node: read_only,
+            },
+        )
+    }
+
+    fn open_with<F>(
+        config: &Path,
+        socket: &Path,
+        device: &str,
+        mut env: OpenEnv<F>,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(&Path) -> io::Result<File>,
+    {
+        let data = bounded(trusted_file_with(config, env.expected_uid)?, 4096)?;
         let binding: Binding = serde_json::from_value(parse_json(&data, 5)?)?;
         binding.validate(device)?;
         let directory = socket
@@ -353,8 +418,18 @@ impl PassiveReader {
         let identity = directory.join("hid-identity");
         let descriptor = directory.join("hid-descriptor");
         let verify = || -> io::Result<()> {
-            binding.check_identity(&kernel_attribute(&identity, 4096)?)?;
-            if !PassiveV1.accepts_descriptor(&kernel_attribute(&descriptor, 4096)?) {
+            binding.check_identity(&kernel_attribute_with(
+                &identity,
+                4096,
+                env.expected_uid,
+                env.require_sysfs,
+            )?)?;
+            if !PassiveV1.accepts_descriptor(&kernel_attribute_with(
+                &descriptor,
+                4096,
+                env.expected_uid,
+                env.require_sysfs,
+            )?) {
                 return Err(unsupported(
                     "device has no approved passive input report layout",
                 ));
@@ -362,12 +437,12 @@ impl PassiveReader {
             Ok(())
         };
         verify()?;
-        let node = PathBuf::from(format!("/dev/hidraw{}", binding.hidraw_index));
+        let node = env.dev_root.join(format!("hidraw{}", binding.hidraw_index));
         let before = fs::symlink_metadata(&node)?;
-        binding.check_node(&before)?;
-        let file = read_only(&node)?;
+        binding.check_node_with(&before, env.expected_uid, env.require_char_device)?;
+        let file = (env.open_node)(&node)?;
         let after = file.metadata()?;
-        binding.check_node(&after)?;
+        binding.check_node_with(&after, env.expected_uid, env.require_char_device)?;
         if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
             return Err(denied("hidraw node changed while opening"));
         }
@@ -623,5 +698,438 @@ mod tests {
         let link = dir.path().join("config-link");
         std::os::unix::fs::symlink(&regular, &link).unwrap();
         assert!(trusted_file(&link).is_err());
+    }
+
+    struct PassiveFixture {
+        _dir: tempfile::TempDir,
+        config: PathBuf,
+        socket: PathBuf,
+        identity: PathBuf,
+        descriptor: PathBuf,
+        dev_root: PathBuf,
+        node: PathBuf,
+    }
+
+    impl PassiveFixture {
+        fn new(report_bytes: &[u8]) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let config_dir = dir.path().join("etc");
+            let sock_dir = dir.path().join("run");
+            let dev_root = dir.path().join("dev");
+            for subdir in [&config_dir, &sock_dir, &dev_root] {
+                fs::create_dir(subdir).unwrap();
+                fs::set_permissions(subdir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+
+            let config = config_dir.join("binding.json");
+            let config_json = json!({
+                "device": "psu",
+                "decoder": "isg-passive-v1",
+                "hidraw_index": 0,
+                "major": 240,
+                "minor": 3,
+                "hid_id": "0003:00001234:00005678",
+                "hid_phys": "usb-fixture/input0",
+                "hid_uniq": "enrolled"
+            });
+            fs::write(&config, serde_json::to_vec(&config_json).unwrap()).unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let identity = sock_dir.join("hid-identity");
+            fs::write(
+                &identity,
+                b"HID_ID=0003:00001234:00005678\nHID_PHYS=usb-fixture/input0\nHID_UNIQ=enrolled\n",
+            )
+            .unwrap();
+            fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let descriptor = sock_dir.join("hid-descriptor");
+            fs::write(&descriptor, crate::PASSIVE_DESCRIPTOR).unwrap();
+            fs::set_permissions(&descriptor, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let node = dev_root.join("hidraw0");
+            fs::write(&node, report_bytes).unwrap();
+            fs::set_permissions(&node, fs::Permissions::from_mode(0o440)).unwrap();
+
+            Self {
+                _dir: dir,
+                config,
+                socket: sock_dir.join("provider.sock"),
+                identity,
+                descriptor,
+                dev_root,
+                node,
+            }
+        }
+    }
+
+    #[test]
+    fn passive_reader_open_rejects_toctou_inode_symlink_and_post_open_swaps() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let uid = nix::unistd::geteuid().as_raw();
+        let expected_input = HidInput::FirmwareAlarm {
+            connector: 1,
+            active: true,
+        };
+        let encoded = expected_input.encode().unwrap();
+
+        // 1. Clean open with matching inode decodes the passive report.
+        {
+            let fixture = PassiveFixture::new(&encoded);
+            let mut reader = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: read_only,
+                },
+            )
+            .unwrap();
+            let (_at, decoded) = reader.next_input().unwrap().unwrap();
+            assert_eq!(decoded, expected_input);
+        }
+
+        // 2. TOCTOU inode swap between symlink_metadata() and open() is rejected.
+        {
+            let fixture = PassiveFixture::new(&encoded);
+            let replacement = fixture.dev_root.join("replacement");
+            fs::write(&replacement, &encoded).unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o440)).unwrap();
+            let node_path = fixture.node.clone();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: move |path: &Path| {
+                        fs::rename(&replacement, &node_path)?;
+                        read_only(path)
+                    },
+                },
+            )
+            .err()
+            .expect("inode swap must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains("changed while opening"));
+        }
+
+        // 3. TOCTOU symlink swap between symlink_metadata() and open() fails O_NOFOLLOW.
+        {
+            let fixture = PassiveFixture::new(&encoded);
+            let decoy = fixture.dev_root.join("decoy");
+            fs::write(&decoy, &encoded).unwrap();
+            fs::set_permissions(&decoy, fs::Permissions::from_mode(0o440)).unwrap();
+            let node_path = fixture.node.clone();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: move |path: &Path| {
+                        fs::remove_file(&node_path)?;
+                        symlink(&decoy, &node_path)?;
+                        read_only(path)
+                    },
+                },
+            )
+            .err()
+            .expect("symlink swap must be rejected");
+            assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        }
+
+        // 4. Post-open descriptor mutation is caught by the second verify() pass.
+        {
+            let fixture = PassiveFixture::new(&encoded);
+            let descriptor = fixture.descriptor.clone();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: move |path: &Path| {
+                        let file = read_only(path)?;
+                        fs::write(&descriptor, b"corrupted")?;
+                        fs::set_permissions(&descriptor, fs::Permissions::from_mode(0o600))?;
+                        Ok(file)
+                    },
+                },
+            )
+            .err()
+            .expect("post-open descriptor change must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
+
+        // 5. Post-open identity mutation is caught by the second verify() pass.
+        {
+            let fixture = PassiveFixture::new(&encoded);
+            let identity = fixture.identity.clone();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: move |path: &Path| {
+                        let file = read_only(path)?;
+                        fs::write(
+                            &identity,
+                            b"HID_ID=0003:00001234:00009999\nHID_PHYS=usb-fixture/input0\nHID_UNIQ=enrolled\n",
+                        )?;
+                        fs::set_permissions(&identity, fs::Permissions::from_mode(0o600))?;
+                        Ok(file)
+                    },
+                },
+            )
+            .err()
+            .expect("post-open identity change must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn passive_reader_open_rejects_symlink_and_non_char_device_nodes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let uid = nix::unistd::geteuid().as_raw();
+
+        // 1. Regular file (even with 0o440 permissions) rejected when require_char_device is true.
+        {
+            let fixture = PassiveFixture::new(b"");
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: true,
+                    open_node: read_only,
+                },
+            )
+            .err()
+            .expect("regular file must be rejected as non-char-device");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // 2. Symlink node is rejected before open().
+        {
+            let fixture = PassiveFixture::new(b"");
+            let target = fixture.dev_root.join("real-target");
+            fs::write(&target, b"").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o440)).unwrap();
+            fs::remove_file(&fixture.node).unwrap();
+            symlink(&target, &fixture.node).unwrap();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: true,
+                    open_node: read_only,
+                },
+            )
+            .err()
+            .expect("symlink node must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // 3. Symlink to a real character device (/dev/null) is still rejected as symlink.
+        {
+            let fixture = PassiveFixture::new(b"");
+            fs::remove_file(&fixture.node).unwrap();
+            symlink(Path::new("/dev/null"), &fixture.node).unwrap();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: true,
+                    open_node: read_only,
+                },
+            )
+            .err()
+            .expect("symlink to char device must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // 4. FIFO node is rejected even when require_char_device is false.
+        {
+            let fixture = PassiveFixture::new(b"");
+            fs::remove_file(&fixture.node).unwrap();
+            nix::unistd::mkfifo(
+                &fixture.node,
+                nix::sys::stat::Mode::from_bits_truncate(0o440),
+            )
+            .unwrap();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: read_only,
+                },
+            )
+            .err()
+            .expect("FIFO node must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // 5. Writable mode 0o640 on node is rejected (must be strictly 0o440).
+        {
+            let fixture = PassiveFixture::new(b"");
+            fs::set_permissions(&fixture.node, fs::Permissions::from_mode(0o640)).unwrap();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: read_only,
+                },
+            )
+            .err()
+            .expect("mode 0o640 node must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn passive_reader_open_rejects_oversized_invalid_and_non_sysfs_descriptors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let uid = nix::unistd::geteuid().as_raw();
+
+        // 1. Oversized HID descriptor (>4096 bytes) -> InvalidData.
+        {
+            let fixture = PassiveFixture::new(b"");
+            fs::write(&fixture.descriptor, vec![0x00; 4097]).unwrap();
+            fs::set_permissions(&fixture.descriptor, fs::Permissions::from_mode(0o600)).unwrap();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: read_only,
+                },
+            )
+            .err()
+            .expect("oversized descriptor must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // 2. Invalid / modified HID descriptor -> Unsupported.
+        for bad in [
+            Vec::new(),
+            crate::PASSIVE_DESCRIPTOR[..crate::PASSIVE_DESCRIPTOR.len() - 1].to_vec(),
+            {
+                let mut mutated = crate::PASSIVE_DESCRIPTOR.to_vec();
+                mutated[0] ^= 0x01;
+                mutated
+            },
+        ] {
+            let fixture = PassiveFixture::new(b"");
+            fs::write(&fixture.descriptor, &bad).unwrap();
+            fs::set_permissions(&fixture.descriptor, fs::Permissions::from_mode(0o600)).unwrap();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: read_only,
+                },
+            )
+            .err()
+            .expect("invalid descriptor must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
+
+        // 3. Oversized HID identity (>4096 bytes) -> InvalidData.
+        {
+            let fixture = PassiveFixture::new(b"");
+            fs::write(&fixture.identity, vec![b'A'; 4097]).unwrap();
+            fs::set_permissions(&fixture.identity, fs::Permissions::from_mode(0o600)).unwrap();
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: false,
+                    require_char_device: false,
+                    open_node: read_only,
+                },
+            )
+            .err()
+            .expect("oversized identity must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // 4. require_sysfs == true rejects regular tmpfs/ext4 attributes.
+        {
+            let fixture = PassiveFixture::new(b"");
+            let err = PassiveReader::open_with(
+                &fixture.config,
+                &fixture.socket,
+                "psu",
+                OpenEnv {
+                    dev_root: fixture.dev_root.clone(),
+                    expected_uid: uid,
+                    require_sysfs: true,
+                    require_char_device: false,
+                    open_node: read_only,
+                },
+            )
+            .err()
+            .expect("non-sysfs identity must be rejected when require_sysfs is true");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 }

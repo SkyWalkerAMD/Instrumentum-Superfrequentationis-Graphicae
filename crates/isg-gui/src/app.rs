@@ -20,6 +20,7 @@ use isg_gui::{
     },
     widgets,
 };
+use isg_protocol::EffectiveRole;
 use std::{
     cell::Cell,
     num::NonZeroU32,
@@ -89,8 +90,10 @@ impl View {
     fn dirty(self, store: &Store) -> bool {
         match self {
             Self::Dashboard => store.dirty("dashboard"),
-            Self::Vf => store.dirty("vf"),
+            Self::AmdTuning => store.dirty("amd_tuning"),
+            Self::Vf => store.dirty("vf") || store.dirty("vf_exact"),
             Self::Fans => store.dirty("fan"),
+            Self::Profiles => store.dirty("profiles"),
             _ => false,
         }
     }
@@ -98,6 +101,7 @@ impl View {
 
 pub(crate) struct Desktop {
     client: Option<Client>,
+    offline_replay: bool,
     #[cfg(any(test, feature = "desktop-notifications"))]
     notifications: Option<Notifications>,
     store: Store,
@@ -136,6 +140,7 @@ impl Desktop {
         }
         Self {
             client: (!offline_replay).then(|| Client::new(options.socket.clone(), ctx.clone())),
+            offline_replay,
             #[cfg(any(test, feature = "desktop-notifications"))]
             notifications: (!offline_replay && !options.no_notifications)
                 .then(Notifications::desktop)
@@ -178,11 +183,12 @@ impl Desktop {
             if self.view == View::Simulator && !self.store.sim_mode() {
                 self.view = View::Dashboard;
             }
-            take_shortcuts(ctx, self.view)
+            take_shortcuts(ctx, self.view, self.vf.is_exact_mode())
         } else {
             Vec::new()
         };
         let input_view = self.view;
+        let input_vf_exact = self.vf.is_exact_mode();
         let input_epoch = self.store.selection_epoch();
         let p = Palette::for_theme(ctx.theme());
         if self.view != View::Replay {
@@ -201,12 +207,24 @@ impl Desktop {
                             } else {
                                 "Offline"
                             });
-                            if self.store.connected {
-                                ui.label(if self.store.can_write() {
-                                    "Administrator"
-                                } else {
-                                    "Read-only session"
+                            if let Some(id) = self
+                                .store
+                                .identity
+                                .as_ref()
+                                .filter(|_| self.store.connected)
+                            {
+                                ui.separator();
+                                ui.label(match id.effective_role {
+                                    EffectiveRole::Administrator => "Administrator",
+                                    EffectiveRole::Monitor => "Monitor",
                                 });
+                                ui.label(if id.sim_mode { "Simulator" } else { "Hardware" });
+                            } else if self.store.connected {
+                                ui.separator();
+                                ui.weak("Role and mode unknown");
+                            }
+                            if self.store.readonly {
+                                ui.label("Read-only session");
                             }
                         });
                     } else {
@@ -264,13 +282,18 @@ impl Desktop {
                     View::Profiles => self.profiles.show(ui, &mut self.store),
                     View::Plugins => self.plugins.show(ui, &mut self.store),
                     View::Accept => self.accept.show(ui, &mut self.store),
-                    View::Replay => self.replay.show(ui),
+                    View::Replay => {
+                        let live_store =
+                            (!self.offline_replay && self.client.is_some()).then_some(&mut self.store);
+                        self.replay.show(ui, live_store);
+                    }
                     View::Simulator => self.simulator.show(ui, &mut self.store),
                 });
             });
         // A click in this input batch may have focused a text field or switched devices.
         if !actions.is_empty()
             && input_view == self.view
+            && input_vf_exact == self.vf.is_exact_mode()
             && input_epoch == self.store.selection_epoch()
             && !editing_or_menu(ctx)
         {
@@ -290,7 +313,7 @@ impl Desktop {
             self.accept.hidden(&mut self.store);
         }
         if let Some(smoke) = &mut self.smoke {
-            smoke.frame(ctx, &self.store);
+            smoke.frame(ctx, &self.store, &self.replay);
         }
         if self.client.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -427,7 +450,9 @@ impl Desktop {
                     View::Fans => self.fans.apply(&mut self.store),
                     _ => {}
                 },
-                Shortcut::Reset if writable => {
+                Shortcut::Reset
+                    if writable && !(self.view == View::Vf && self.vf.is_exact_mode()) =>
+                {
                     self.dashboard.reset(&mut self.store);
                 }
                 _ => {}
@@ -613,8 +638,8 @@ fn editing_or_menu(ctx: &Context) -> bool {
         || egui::Popup::is_any_open(ctx)
 }
 
-fn take_shortcuts(ctx: &Context, view: View) -> Vec<Shortcut> {
-    if view.is_v04_scoped() {
+fn take_shortcuts(ctx: &Context, view: View, vf_exact: bool) -> Vec<Shortcut> {
+    if view.is_v04_scoped() || (view == View::Vf && vf_exact) {
         // egui also interprets Enter as activating the focused button. A legacy
         // shortcut or held activation key must never submit a standalone v0.4 command.
         ctx.input_mut(|input| {
@@ -696,7 +721,32 @@ impl Smoke {
         }
     }
 
-    fn frame(&mut self, ctx: &Context, store: &Store) {
+    fn report_json(
+        &self,
+        pixels: Option<[usize; 2]>,
+        store: &Store,
+        replay: &Replay,
+    ) -> serde_json::Value {
+        let (replay_version, replay_error) = replay.smoke_state();
+        serde_json::json!({
+            "event": "isg-gui-smoke",
+            "frames": self.observed.get(),
+            "backend": "Glow",
+            "renderer": self.renderer,
+            "pixels": pixels,
+            "connected": store.connected,
+            "identity": store.identity,
+            "device": store.selected,
+            "uuid": store.selected_caps().map(|caps| &caps.identity.uuid),
+            "can_write": store.can_write(),
+            "readonly": store.readonly,
+            "notice": store.notice,
+            "replay_version": replay_version,
+            "replay_error": replay_error,
+        })
+    }
+
+    fn frame(&mut self, ctx: &Context, store: &Store, replay: &Replay) {
         if ctx.current_pass_index() != 0 || self.observed.get() == self.target.get() || self.failed
         {
             return;
@@ -754,16 +804,7 @@ impl Smoke {
         if self.failed {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else if self.observed.get() == self.target.get() {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "event": "isg-gui-smoke", "frames": self.observed.get(), "backend": "Glow",
-                    "renderer": self.renderer, "pixels": pixels, "connected": store.connected,
-                    "identity": store.identity, "device": store.selected,
-                    "uuid": store.selected_caps().map(|caps| &caps.identity.uuid),
-                    "can_write": store.can_write(), "readonly": store.readonly, "notice": store.notice
-                })
-            );
+            println!("{}", self.report_json(pixels, store, replay));
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else {
             if self.issued < self.target.get() {
@@ -810,7 +851,7 @@ mod tests {
         };
         let _ = ctx.run(raw, |ctx| {
             assert_eq!(
-                take_shortcuts(ctx, View::Vf),
+                take_shortcuts(ctx, View::Vf, false),
                 [
                     Shortcut::Vf,
                     Shortcut::Apply,
@@ -818,7 +859,7 @@ mod tests {
                     Shortcut::Lock
                 ]
             );
-            assert!(take_shortcuts(ctx, View::Vf).is_empty());
+            assert!(take_shortcuts(ctx, View::Vf, false).is_empty());
             assert!(!ctx.input(|i| i.key_pressed(Key::Enter)));
         });
 
@@ -838,12 +879,53 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(raw, |ctx| {
-            assert!(take_shortcuts(ctx, View::Vf).is_empty());
+            assert!(take_shortcuts(ctx, View::Vf, false).is_empty());
             CentralPanel::default().show(ctx, |ui| {
                 ui.text_edit_singleline(&mut text);
             });
         });
         assert_eq!(text, "l");
+    }
+
+    #[test]
+    fn exact_vf_mode_suppresses_ctrl_r_and_legacy_shortcuts_while_scalar_keeps_them() {
+        let ctx = Context::default();
+        let raw = RawInput {
+            events: vec![
+                press(Key::R, Modifiers::CTRL),
+                press(Key::Enter, Modifiers::CTRL),
+                press(Key::F, Modifiers::CTRL),
+                press(Key::Space, Modifiers::ALT),
+                Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            assert!(take_shortcuts(ctx, View::Vf, true).is_empty());
+            assert!(!ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)));
+        });
+
+        let ctx = Context::default();
+        let raw = RawInput {
+            events: vec![
+                press(Key::R, Modifiers::CTRL),
+                press(Key::Enter, Modifiers::CTRL),
+                press(Key::L, Modifiers::NONE),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            assert_eq!(
+                take_shortcuts(ctx, View::Vf, false),
+                [Shortcut::Reset, Shortcut::Apply, Shortcut::Lock]
+            );
+        });
     }
 
     #[test]
@@ -859,7 +941,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(raw, |ctx| {
-            assert!(take_shortcuts(ctx, View::Gpu).is_empty());
+            assert!(take_shortcuts(ctx, View::Gpu, false).is_empty());
             assert!(!ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)));
         });
     }
@@ -1039,6 +1121,7 @@ mod tests {
             Rc::clone(&progress),
         );
         let store = Store::new(true);
+        let replay = Replay::default();
         let capture = |id| Event::Screenshot {
             viewport_id: ViewportId::ROOT,
             user_data: egui::UserData::new(SmokeFrame(id)),
@@ -1055,7 +1138,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| smoke.frame(ctx, &store),
+                |ctx| smoke.frame(ctx, &store, &replay),
             );
             assert_eq!(progress.get(), expected);
             let closes = output.viewport_output[&ViewportId::ROOT]
@@ -1064,6 +1147,11 @@ mod tests {
                 .any(|cmd| matches!(cmd, ViewportCommand::Close));
             assert_eq!(closes, expected == 2);
         }
+        let report = smoke.report_json(Some([2, 1]), &store, &replay);
+        assert_eq!(report["event"], "isg-gui-smoke");
+        assert_eq!(report["frames"], 2);
+        assert!(report["replay_version"].is_null());
+        assert_eq!(report["replay_error"], "");
     }
 
     #[test]
@@ -1076,9 +1164,10 @@ mod tests {
             Rc::clone(&progress),
         );
         let store = Store::new(true);
-        let _ = ctx.run(RawInput::default(), |ctx| smoke.frame(ctx, &store));
+        let replay = Replay::default();
+        let _ = ctx.run(RawInput::default(), |ctx| smoke.frame(ctx, &store, &replay));
         smoke.last_progress = Instant::now() - Duration::from_secs(61);
-        let output = ctx.run(RawInput::default(), |ctx| smoke.frame(ctx, &store));
+        let output = ctx.run(RawInput::default(), |ctx| smoke.frame(ctx, &store, &replay));
         assert_eq!(progress.get(), 0);
         assert!(smoke.failed);
         assert!(output.viewport_output[&ViewportId::ROOT]
@@ -1108,9 +1197,117 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(raw, |ctx| {
-                assert!(take_shortcuts(ctx, view).is_empty());
+                assert!(take_shortcuts(ctx, view, false).is_empty());
                 assert!(!ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)));
             });
+        }
+    }
+
+    #[test]
+    fn view_dirty_tracks_profiles_amd_tuning_and_vf_exact() {
+        let mut store = Store::new(false);
+        assert!(!View::Profiles.dirty(&store));
+        assert!(!View::AmdTuning.dirty(&store));
+        assert!(!View::Vf.dirty(&store));
+
+        // Standalone v0.4 sections show dirty dots even without an NVML DraftKey.
+        store.set_dirty("amd_tuning", true);
+        store.set_dirty("vf_exact", true);
+        assert!(View::AmdTuning.dirty(&store));
+        assert!(View::Vf.dirty(&store));
+
+        let bdf: isg_protocol::PciBdf = "0000:21:00.0".parse().unwrap();
+        store.devices.push(isg_protocol::DeviceCaps {
+            identity: isg_protocol::DeviceIdentity {
+                bdf: bdf.clone(),
+                uuid: "GPU-DIRTY-1".into(),
+                name: "Test GPU".into(),
+                generation: 1,
+            },
+            driver: "fixture".into(),
+            offsets: vec![],
+            power: None,
+            locked_clocks: None,
+            fans: vec![],
+            temperature_limit_c: None,
+            locked_clock_step_mhz: None,
+            locked_clock_readback: false,
+            capabilities: Default::default(),
+        });
+        store.select(&bdf);
+        store.set_dirty("profiles", true);
+        assert!(View::Profiles.dirty(&store));
+        store.set_dirty("profiles", false);
+        assert!(!View::Profiles.dirty(&store));
+    }
+
+    #[test]
+    fn v04_status_bar_displays_role_mode_and_readonly_badges() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        for (readonly, identity, expected, absent) in [
+            (
+                false,
+                Some(isg_protocol::WhoAmI {
+                    can_write: true,
+                    effective_role: EffectiveRole::Administrator,
+                    sim_mode: true,
+                }),
+                &["Connected", "Administrator", "Simulator"][..],
+                &["Hardware", "Monitor", "Read-only session"][..],
+            ),
+            (
+                false,
+                Some(isg_protocol::WhoAmI {
+                    can_write: false,
+                    effective_role: EffectiveRole::Monitor,
+                    sim_mode: false,
+                }),
+                &["Connected", "Monitor", "Hardware"][..],
+                &["Simulator", "Administrator", "Read-only session"][..],
+            ),
+            (
+                true,
+                Some(isg_protocol::WhoAmI {
+                    can_write: true,
+                    effective_role: EffectiveRole::Administrator,
+                    sim_mode: false,
+                }),
+                &[
+                    "Connected",
+                    "Administrator",
+                    "Hardware",
+                    "Read-only session",
+                ][..],
+                &["Simulator", "Monitor"][..],
+            ),
+        ] {
+            let options = Options {
+                socket: dir.path().join("absent.sock"),
+                readonly,
+                replay: None,
+                no_notifications: true,
+                theme: Appearance::System,
+                smoke_frames: None,
+            };
+            let mut desktop = Desktop::new(&ctx, options, theme::window_icon().into(), None);
+            desktop.client = None;
+            desktop.view = View::AmdTuning;
+            desktop.store.connected = true;
+            desktop.store.identity = identity;
+            let output = window(&ctx, &mut desktop, vec![]);
+            for marker in expected {
+                assert!(
+                    label_position(&output, marker).is_some(),
+                    "expected {marker} in v0.4 top bar"
+                );
+            }
+            for marker in absent {
+                assert!(
+                    label_position(&output, marker).is_none(),
+                    "did not expect {marker} in v0.4 top bar"
+                );
+            }
         }
     }
 

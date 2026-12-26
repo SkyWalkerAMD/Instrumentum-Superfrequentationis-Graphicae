@@ -48,7 +48,7 @@ isgctl --json probe-caps
 isgctl --json status
 ```
 
-核对 `sim_mode`、设备身份、已有配置槽位和设置回读与升级前一致。0.1／0.2／0.3 客户端可继续连接 0.4+ 守护进程使用既有功能；扫描、v2 插件和录制命令需要 0.3 及以上客户端，按设备绑定 GPU 遥测与独立压测命令需要 0.4 及以上客户端（`0.5.0` 新增的 `--binding`、`amd_v04` 与 `--readonly` 等参数需匹配 0.5 客户端）。安装与升级保留 `isg-admin` 组、专用计算系统账户及主组 `isg-compute`、设备数据 `/var/lib/isg` 和模拟设备数据 `/var/lib/isg-sim`。单独移除桌面使用 `sudo apt purge isg-gui` 或 `sudo dnf remove isg-gui`。[打包及状态目录说明](scripts/README.md)
+核对 `sim_mode`、设备身份、已有配置槽位和设置回读与升级前一致。0.1／0.2／0.3 客户端可继续连接 0.4+ 守护进程使用既有功能；扫描、v2 插件和录制命令需要 0.3 及以上客户端，按设备绑定 GPU 遥测与独立压测命令需要 0.4 及以上客户端（`0.5.0` 新增的 `telemetry inventory`、`vf read|write`、`amd-tuning read|write`、`record start --format v2`、`watchdog-status`、`profile status`、`sim-inject --amd-scenario`、`stress --binding`、`accept --readonly`/`--stress-work`/`--stress-timeout-ms` 等子命令与参数需匹配 0.5 客户端）。安装与升级保留 `isg-admin` 组、专用计算系统账户及主组 `isg-compute`、设备数据 `/var/lib/isg` 和模拟设备数据 `/var/lib/isg-sim`。单独移除桌面使用 `sudo apt purge isg-gui` 或 `sudo dnf remove isg-gui`。[打包及状态目录说明](scripts/README.md)
 
 ## 无卡体验
 
@@ -85,7 +85,7 @@ isgctl watch --live
 
 ## 从源码运行
 
-Linux 上安装 Rust GNU 工具链和原生链接器。只构建无头工具时指定四个包（包含独立的计算压测工作进程 `isg-compute-worker`）。构建桌面需要 X11、Wayland、XKB 与 GL 的开发库，可参照工作流中的 Ubuntu 或 Rocky 安装清单。
+Linux 上安装 Rust GNU 工具链和原生链接器（最低支持 Rust 版本 MSRV 为 **`1.89.0`**，CI 并行 `msrv` 作业对其进行编译校验；正式可复现发布在 Rocky 8 使用 Rust `1.100.1`）。只构建无头工具时指定四个包（包含独立的计算压测工作进程 `isg-compute-worker`）。构建桌面需要 X11、Wayland、XKB 与 GL 的开发库，可参照工作流中的 Ubuntu 或 Rocky 安装清单。
 
 ```sh
 cargo build --locked -p isgd -p isgctl -p isg-sim -p isg-compute-worker
@@ -94,7 +94,7 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
-[CLI、桌面与模拟演示](docs/USER-GUIDE.md) · [版本变更](CHANGELOG.md) · [控制协议](docs/SPEC.md) · [0.2 桌面协议](docs/V02-CLI-GUI-SPEC.md) · [0.3 扫描、插件和验机协议](docs/V03-SCANNER-PLUGINS-SPEC.md) · [RPM、DEB 与离线构建](scripts/README.md) · [黄金用例](docs/discovery/deep/13-golden-test-vectors.md)
+[CLI、桌面与模拟演示](docs/USER-GUIDE.md) · [版本变更](CHANGELOG.md) · [控制协议](docs/SPEC.md) · [0.2 桌面协议](docs/V02-CLI-GUI-SPEC.md) · [0.3 扫描、插件和验机协议](docs/V03-SCANNER-PLUGINS-SPEC.md) · [RPM、DEB 与离线构建](scripts/README.md) · [测试与静态门禁](tests/README.md) · [实体回执校验器](scripts/check-physical-gpu-receipt.py) · [黄金用例](docs/discovery/deep/13-golden-test-vectors.md)
 
 [0.4 GPU 与计算协议](docs/V04-GPU-COMPUTE-SPEC.md) · [0.4 守护进程](docs/V04-DAEMON.md) · [0.4 CLI](docs/V04-CLI.md) · [0.4 桌面](docs/V04-GUI.md) · [0.4 NVIDIA](docs/V04-NVIDIA.md) · [0.4 AMD](docs/V04-AMD.md) · [0.4 计算工作进程](docs/V04-COMPUTE-WORKER.md) · [0.4 打包与验收](docs/V04-PACKAGING.md) · [0.4 四机最终产物复验](docs/V04-FOUR-MACHINE-REVERIFICATION.md) · [0.4 实体 GPU 验收方案](docs/V04-PHYSICAL-GPU-ACCEPTANCE-PLAN.md) · [0.4 发布后整改设计](docs/V04-POST-RELEASE-REMEDIATION-DESIGN.md) · [0.4 交接与净室审计](docs/audits/10-v04-handoff-and-cleanroom-audit.md) · [0.5 预发布说明](docs/V05-PRERELEASE-NOTES.md)
 

@@ -4,10 +4,13 @@ use isg_protocol::v04::{
 };
 use isg_protocol::{
     ErrorKind, Reading, RecordReadParams, RecordStartParams, RecordedSample, RecordingEvent,
-    RecordingLine, Sample, SampleStatus, StreamKey, TelemetryFrame, TimeBasis,
-    RECORDING_VERSION_V1, RECORDING_VERSION_V2,
+    RecordingLine, Sample, SampleStatus, ScanLimits, ScanPhase, ScanProgress, StreamKey,
+    TelemetryFrame, TimeBasis, RECORDING_VERSION_V1, RECORDING_VERSION_V2,
 };
-use isg_telemetry_bus::{export_json, export_prometheus, Recorder, Replay, MAX_RECORD_BYTES};
+use isg_telemetry_bus::{
+    export_json, export_prometheus, export_v2_json, export_v2_prometheus, reading_is_fresh,
+    Recorder, Replay, ReplaySummary, MAX_RECORD_BYTES,
+};
 use std::fs::{self, File};
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -935,4 +938,644 @@ fn replay_handles_empty_file_and_same_timestamp_gap_ordering() {
     let runs = replay.stress_runs_at(0);
     assert_eq!(runs.len(), 1);
     assert!(!runs[0].gap_after);
+}
+
+fn hw_interconnect_stress(
+    run_id: u64,
+    completed_work: u64,
+    reason: Option<TerminationReason>,
+) -> StressStatus {
+    let bytes = StressWorkload::Interconnect
+        .bytes_for_work(completed_work)
+        .unwrap();
+    let sample = BandwidthSample {
+        bytes,
+        elapsed_ns: 2_000_000,
+        time_basis: BandwidthTimeBasis::HostRoundTrip,
+    };
+    StressStatus {
+        run_id,
+        binding: GpuBinding {
+            bdf: "0000:7e:00.0".parse().unwrap(),
+            uuid: Some("AMD-hw-7E00".into()),
+            generation: 2,
+            vendor: GpuVendor::Amd,
+        },
+        simulated: false,
+        workload: StressWorkload::Interconnect,
+        expected_min_work: 65_536,
+        completed_work,
+        data_errors: 0,
+        termination_reason: reason,
+        vram_gib_s: None,
+        interconnect_gb_s: sample.rate(StressWorkload::Interconnect),
+        backend: Some(ComputeBackend::VulkanHardware),
+        measurement: Some(sample),
+    }
+}
+
+#[test]
+fn reading_is_fresh_matches_sample_ttl_boundary_and_rejects_non_ok_or_future() {
+    let mut r = Reading {
+        key: StreamKey {
+            provider: "amdgpu-sysfs".into(),
+            device_id: "0000:7e:00.0".into(),
+            channel_id: "gpu".into(),
+            metric: "gpu_utilization".into(),
+            unit: "%".into(),
+        },
+        bus_epoch: 1,
+        provider_epoch: "1".into(),
+        sample_seq: Some(1),
+        value: Some(0.0),
+        collected_at_mono_ns: Some(1_000),
+        time_basis: TimeBasis::DirectRead,
+        status: SampleStatus::Ok,
+        ttl_ns: 500,
+    };
+
+    // Fresh across [collected, collected + ttl_ns), including genuine 0.0 and sample_seq: None.
+    assert!(reading_is_fresh(&r, 1_000));
+    assert!(reading_is_fresh(&r, 1_499));
+    assert!(!reading_is_fresh(&r, 1_500));
+    assert!(!reading_is_fresh(&r, 2_000));
+    // Future collection timestamp is rejected.
+    assert!(!reading_is_fresh(&r, 999));
+
+    // DRM-style readings with sample_seq: None remain fresh when timed and Ok.
+    let mut drm = r.clone();
+    drm.sample_seq = None;
+    assert!(reading_is_fresh(&drm, 1_200));
+
+    // Near u64::MAX arithmetic stays overflow-free.
+    let mut max_edge = r.clone();
+    max_edge.collected_at_mono_ns = Some(u64::MAX - 1);
+    max_edge.ttl_ns = 2;
+    assert!(reading_is_fresh(&max_edge, u64::MAX));
+    max_edge.ttl_ns = 1;
+    assert!(!reading_is_fresh(&max_edge, u64::MAX));
+
+    // Zero TTL, missing collection time, unknown time basis, and non-finite/missing values fail closed.
+    let mut zero_ttl = r.clone();
+    zero_ttl.ttl_ns = 0;
+    assert!(!reading_is_fresh(&zero_ttl, 1_000));
+
+    let mut no_time = r.clone();
+    no_time.collected_at_mono_ns = None;
+    assert!(!reading_is_fresh(&no_time, 1_000));
+
+    let mut unknown_basis = r.clone();
+    unknown_basis.time_basis = TimeBasis::Unknown;
+    assert!(!reading_is_fresh(&unknown_basis, 1_000));
+
+    for bad_value in [
+        None,
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+    ] {
+        let mut bad = r.clone();
+        bad.value = bad_value;
+        assert!(!reading_is_fresh(&bad, 1_000));
+    }
+
+    // Every non-Ok status fails closed even when value and timestamp are populated.
+    for status in [
+        SampleStatus::Pending,
+        SampleStatus::Timeout,
+        SampleStatus::Unavailable,
+        SampleStatus::Unsupported,
+        SampleStatus::PermissionDenied,
+        SampleStatus::UnknownTime,
+    ] {
+        r.status = status;
+        assert!(!reading_is_fresh(&r, 1_000), "{status:?}");
+    }
+}
+
+#[test]
+fn replay_summary_gap_positions_and_observations_freshness_at() {
+    let dir = private_fixture();
+
+    // Empty recording returns zeroed summary and empty gap positions.
+    let empty_path = dir.path().join("empty-summary.jsonl");
+    fs::write(&empty_path, b"").unwrap();
+    let empty = Replay::open(&empty_path).unwrap();
+    assert!(empty.gap_positions().is_empty());
+    assert_eq!(
+        empty.summary(),
+        ReplaySummary {
+            version: RECORDING_VERSION_V1,
+            entry_count: 0,
+            duration_ns: 0,
+            frame_count: 0,
+            observation_count: 0,
+            stress_event_count: 0,
+            gap_count: 0,
+            safeguard_count: 0,
+            scanner_count: 0,
+            devices: Vec::new(),
+        }
+    );
+    assert!(empty.observations_freshness_at(0).is_none());
+
+    // Build a rich v2 capture covering all 6 event variants, 2 gaps, and duplicate device bindings.
+    let scanner = RecordingLine {
+        version: RECORDING_VERSION_V2,
+        at_mono_ns: 11_000_000,
+        event: RecordingEvent::Scanner {
+            progress: Box::new(ScanProgress {
+                device: "0000:01:00.0".parse().unwrap(),
+                job_id: Some(1),
+                phase: ScanPhase::Probe,
+                limits: ScanLimits::default(),
+                anchor: Some(0),
+                voltage_mv: Some(950),
+                frequency_mhz: Some(2100),
+                quantum_mhz: Some(15),
+                anchors: Vec::new(),
+                confidence_pct: Some(50),
+                restored: false,
+                reason: None,
+                curve: None,
+            }),
+        },
+    };
+    let obs_initial = v2_observations(0.0, 12_000_000);
+    let stress_nv = hw_vram_stress(10, 65_536, Some(TerminationReason::Completed));
+    let stress_amd = hw_interconnect_stress(11, 65_536, Some(TerminationReason::Completed));
+    // Observation with a future collection timestamp relative to the recording line clock.
+    let mut future_obs = v2_observations(42.0, 4_000_000_000);
+    future_obs.devices[0].readings[0].collected_at_mono_ns = Some(5_000_000_000);
+
+    let lines = [
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 10_000_000,
+            event: RecordingEvent::Frame {
+                bus_epoch: 1,
+                frame_seq: 1,
+                samples: vec![RecordedSample {
+                    sample: sample(),
+                    ttl_ms: 10,
+                }],
+            },
+        },
+        scanner,
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 12_000_000,
+            event: RecordingEvent::GpuObservations {
+                observations: Box::new(obs_initial.clone()),
+            },
+        },
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 13_000_000,
+            event: RecordingEvent::StressStatus {
+                status: Box::new(stress_nv.clone()),
+            },
+        },
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 2_012_000_000,
+            event: RecordingEvent::Safeguard {
+                device: "0000:01:00.0".parse().unwrap(),
+                connector: "c1".into(),
+                ceiling_mw: Some(200_000),
+            },
+        },
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 2_100_000_000,
+            event: RecordingEvent::Gap { dropped: 4 },
+        },
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 2_200_000_000,
+            event: RecordingEvent::GpuObservations {
+                observations: Box::new(future_obs),
+            },
+        },
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 2_300_000_000,
+            event: RecordingEvent::StressStatus {
+                status: Box::new(stress_amd.clone()),
+            },
+        },
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 2_400_000_000,
+            event: RecordingEvent::Gap { dropped: 1 },
+        },
+    ];
+
+    let v2_path = dir.path().join("summary-v2.jsonl");
+    let mut raw = String::new();
+    for line in &lines {
+        raw.push_str(&serde_json::to_string(line).unwrap());
+        raw.push('\n');
+    }
+    fs::write(&v2_path, raw).unwrap();
+    let replay = Replay::open(&v2_path).unwrap();
+
+    // Gap positions are relative to start_mono_ns (10_000_000) in file order.
+    assert_eq!(
+        replay.gap_positions(),
+        vec![2_100_000_000 - 10_000_000, 2_400_000_000 - 10_000_000]
+    );
+
+    // Summary counts every variant and deduplicates/sorts observed GPU bindings.
+    let mut expected_devices = vec![
+        obs_initial.devices[0].binding.clone(),
+        obs_initial.devices[1].binding.clone(),
+        stress_nv.binding.clone(),
+        stress_amd.binding.clone(),
+    ];
+    expected_devices.sort();
+    expected_devices.dedup();
+    let summary = replay.summary();
+    assert_eq!(
+        summary,
+        ReplaySummary {
+            version: RECORDING_VERSION_V2,
+            entry_count: 9,
+            duration_ns: 2_400_000_000 - 10_000_000,
+            frame_count: 1,
+            observation_count: 2,
+            stress_event_count: 2,
+            gap_count: 2,
+            safeguard_count: 1,
+            scanner_count: 1,
+            devices: expected_devices,
+        }
+    );
+
+    // At 1 ns before TTL expiry (collected=12_000_000, ttl=2_000_000_000 -> cursor=2_011_999_999):
+    // reading stays Ok.
+    let fresh_pos = 2_011_999_999 - 10_000_000;
+    let fresh_obs = replay.observations_freshness_at(fresh_pos).unwrap();
+    assert_eq!(
+        fresh_obs.observations.devices[0].readings[0].status,
+        SampleStatus::Ok
+    );
+    assert_eq!(
+        fresh_obs.observations.devices[0].readings[0].value,
+        Some(0.0)
+    );
+    assert_eq!(
+        fresh_obs.observations.devices[1].readings[0].status,
+        SampleStatus::Unsupported
+    );
+
+    // At exact TTL expiry (cursor=2_012_000_000): raw observations_at remains backward-compatible
+    // (still Ok), while observations_freshness_at downgrades expired Ok -> Unavailable while
+    // keeping last value and passing protocol validation.
+    let expired_pos = 2_012_000_000 - 10_000_000;
+    let raw_obs = replay.observations_at(expired_pos).unwrap();
+    assert_eq!(
+        raw_obs.observations.devices[0].readings[0].status,
+        SampleStatus::Ok
+    );
+    let evaluated = replay.observations_freshness_at(expired_pos).unwrap();
+    assert!(evaluated.observations.validate().is_ok());
+    assert_eq!(
+        evaluated.observations.devices[0].readings[0].status,
+        SampleStatus::Unavailable
+    );
+    assert_eq!(
+        evaluated.observations.devices[0].readings[0].value,
+        Some(0.0)
+    );
+    assert_eq!(
+        evaluated.observations.devices[1].readings[0].status,
+        SampleStatus::Unsupported
+    );
+
+    // Gap invalidates observations_freshness_at.
+    assert!(replay
+        .observations_freshness_at(2_100_000_000 - 10_000_000)
+        .is_none());
+
+    // Future collected_at_mono_ns relative to cursor downgrades Ok -> UnknownTime.
+    let future_eval = replay
+        .observations_freshness_at(2_250_000_000 - 10_000_000)
+        .unwrap();
+    assert!(future_eval.observations.validate().is_ok());
+    assert_eq!(
+        future_eval.observations.devices[0].readings[0].status,
+        SampleStatus::UnknownTime
+    );
+    assert_eq!(
+        future_eval.observations.devices[0].readings[0].value,
+        Some(42.0)
+    );
+}
+
+#[test]
+fn v2_export_handles_amd_only_and_mixed_captures_preserving_zero_freshness_and_bandwidth_units() {
+    let dir = private_fixture();
+
+    // 1. V1 export_json and export_prometheus stay byte-identical.
+    let v1_frame = frame();
+    let v1_json = export_json(&v1_frame).unwrap();
+    assert_eq!(v1_json, serde_json::to_string(&v1_frame).unwrap());
+    let v1_prom = export_prometheus(&v1_frame);
+    assert_eq!(
+        v1_prom,
+        "# TYPE isg_telemetry_fresh gauge\n\
+         isg_telemetry_fresh{provider=\"external\",device=\"bench\",channel=\"p1\",metric=\"current\",unit=\"A\"} 1\n\
+         # TYPE isg_telemetry_value gauge\n\
+         isg_telemetry_value{provider=\"external\",device=\"bench\",channel=\"p1\",metric=\"current\",unit=\"A\"} 0\n"
+    );
+
+    // 2. AMD-only v2 recording (0 Frame events): frame_at() is None, observations + Interconnect stress exist.
+    let amd_binding = GpuBinding {
+        bdf: "0000:7e:00.0".parse().unwrap(),
+        uuid: Some("AMD-hw-7E00".into()),
+        generation: 2,
+        vendor: GpuVendor::Amd,
+    };
+    let amd_obs = GpuObservations {
+        simulated: false,
+        devices: vec![GpuObservation {
+            binding: amd_binding.clone(),
+            provider: "amdgpu-sysfs".into(),
+            readings: vec![
+                Reading {
+                    key: StreamKey {
+                        provider: "amdgpu-sysfs".into(),
+                        device_id: "0000:7e:00.0".into(),
+                        channel_id: "gpu".into(),
+                        metric: "gpu_utilization".into(),
+                        unit: "%".into(),
+                    },
+                    bus_epoch: 1,
+                    provider_epoch: "2".into(),
+                    sample_seq: Some(1),
+                    value: Some(0.0),
+                    collected_at_mono_ns: Some(10_000_000),
+                    time_basis: TimeBasis::DirectRead,
+                    status: SampleStatus::Ok,
+                    ttl_ns: 1_000_000_000,
+                },
+                Reading {
+                    key: StreamKey {
+                        provider: "amdgpu-sysfs".into(),
+                        device_id: "0000:7e:00.0".into(),
+                        channel_id: "c\"\\\n".into(),
+                        metric: "edge_temp".into(),
+                        unit: "C".into(),
+                    },
+                    bus_epoch: 1,
+                    provider_epoch: "2".into(),
+                    sample_seq: Some(2),
+                    value: Some(42.5),
+                    collected_at_mono_ns: Some(10_000_000),
+                    time_basis: TimeBasis::DirectRead,
+                    status: SampleStatus::Ok,
+                    ttl_ns: 1_000_000_000,
+                },
+                Reading {
+                    key: StreamKey {
+                        provider: "drm-sysfs".into(),
+                        device_id: "0000:7e:00.0".into(),
+                        channel_id: "card0-DP-1".into(),
+                        metric: "connector_connected".into(),
+                        unit: "bool".into(),
+                    },
+                    bus_epoch: 1,
+                    provider_epoch: "2".into(),
+                    sample_seq: None,
+                    value: Some(1.0),
+                    collected_at_mono_ns: Some(10_000_000),
+                    time_basis: TimeBasis::DirectRead,
+                    status: SampleStatus::Ok,
+                    ttl_ns: 1_000_000_000,
+                },
+                Reading {
+                    key: StreamKey {
+                        provider: "amdgpu-sysfs".into(),
+                        device_id: "0000:7e:00.0".into(),
+                        channel_id: "fan0".into(),
+                        metric: "speed".into(),
+                        unit: "RPM".into(),
+                    },
+                    bus_epoch: 1,
+                    provider_epoch: "2".into(),
+                    sample_seq: None,
+                    value: None,
+                    collected_at_mono_ns: None,
+                    time_basis: TimeBasis::Unknown,
+                    status: SampleStatus::Unsupported,
+                    ttl_ns: 1_000_000_000,
+                },
+            ],
+        }],
+    };
+    let amd_stress = hw_interconnect_stress(99, 65_536, Some(TerminationReason::Completed));
+    let amd_lines = [
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 10_000_000,
+            event: RecordingEvent::GpuObservations {
+                observations: Box::new(amd_obs),
+            },
+        },
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 20_000_000,
+            event: RecordingEvent::StressStatus {
+                status: Box::new(amd_stress.clone()),
+            },
+        },
+        RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 1_010_000_000,
+            event: RecordingEvent::Safeguard {
+                device: "0000:7e:00.0".parse().unwrap(),
+                connector: "c1".into(),
+                ceiling_mw: None,
+            },
+        },
+    ];
+    let amd_path = dir.path().join("amd-only-v2.jsonl");
+    let mut raw = String::new();
+    for line in &amd_lines {
+        raw.push_str(&serde_json::to_string(line).unwrap());
+        raw.push('\n');
+    }
+    fs::write(&amd_path, raw).unwrap();
+    let amd_replay = Replay::open(&amd_path).unwrap();
+
+    // Fresh cursor (t = 20_000_000, pos = 10_000_000): frame is None.
+    let fresh_pos = 10_000_000;
+    assert!(amd_replay.frame_at(fresh_pos).is_none());
+    let obs = amd_replay.observations_at(fresh_pos).unwrap();
+    let runs = amd_replay.stress_runs_at(fresh_pos);
+    let cursor = amd_replay.cursor_mono_ns(fresh_pos);
+    let json_text = export_v2_json(None, Some(&obs), &runs, cursor).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(parsed["version"], 2);
+    assert_eq!(parsed["cursor_mono_ns"], 20_000_000);
+    assert!(parsed["frame"].is_null());
+    assert_eq!(
+        parsed["gpu_observations"]["captured_at_mono_ns"],
+        10_000_000
+    );
+    assert_eq!(
+        parsed["gpu_observations"]["evaluated_at_mono_ns"],
+        20_000_000
+    );
+    let readings = parsed["gpu_observations"]["devices"][0]["readings"]
+        .as_array()
+        .unwrap();
+    // Genuine 0.0 is preserved as JSON number 0.0 (not null) with fresh=true.
+    assert_eq!(readings[0]["value"], serde_json::json!(0.0));
+    assert_eq!(readings[0]["fresh"], true);
+    // DRM reading with sample_seq: None is fresh=true.
+    assert_eq!(readings[2]["sample_seq"], serde_json::Value::Null);
+    assert_eq!(readings[2]["fresh"], true);
+    // Unsupported reading preserves value: null and fresh: false.
+    assert!(readings[3]["value"].is_null());
+    assert_eq!(readings[3]["fresh"], false);
+    // Stress run keeps interconnect_gb_s populated and vram_gib_s null.
+    let stress_json = &parsed["stress_runs"][0]["status"];
+    assert_eq!(stress_json["passed"], true);
+    assert!(stress_json["vram_gib_s"].is_null());
+    assert!(stress_json["interconnect_gb_s"]
+        .as_f64()
+        .is_some_and(|v| v > 0.0));
+
+    // Prometheus on AMD-only capture at fresh cursor.
+    let prom_fresh = export_v2_prometheus(None, Some(&obs), &runs, cursor);
+    assert!(!prom_fresh.contains("isg_telemetry_"));
+    assert!(prom_fresh.contains(r#"channel="c\"\\\n""#));
+    assert!(prom_fresh.lines().any(|l| {
+        l.starts_with("isg_gpu_observation_fresh{")
+            && l.contains(r#"metric="gpu_utilization""#)
+            && l.ends_with(" 1")
+    }));
+    assert!(prom_fresh.lines().any(|l| {
+        l.starts_with("isg_gpu_observation_value{")
+            && l.contains(r#"metric="gpu_utilization""#)
+            && l.ends_with(" 0")
+    }));
+    assert!(prom_fresh.lines().any(|l| {
+        l.starts_with("isg_gpu_observation_fresh{")
+            && l.contains(r#"metric="speed""#)
+            && l.contains(r#"status="unsupported""#)
+            && l.ends_with(" 0")
+    }));
+    assert!(!prom_fresh.lines().any(|l| {
+        l.starts_with("isg_gpu_observation_value{") && l.contains(r#"metric="speed""#)
+    }));
+    assert!(prom_fresh.contains("# TYPE isg_stress_interconnect_gb_s gauge\n"));
+    assert!(!prom_fresh.contains("isg_stress_vram_gib_s"));
+
+    // Expired cursor (t = 1_010_000_000, age == 1_000_000_000 == ttl_ns):
+    // JSON marks fresh=false while keeping 0.0; Prometheus sets fresh=0 and emits NO value series.
+    let exp_pos = 1_000_000_000;
+    let exp_cursor = amd_replay.cursor_mono_ns(exp_pos);
+    let exp_json: serde_json::Value =
+        serde_json::from_str(&export_v2_json(None, Some(&obs), &runs, exp_cursor).unwrap())
+            .unwrap();
+    assert_eq!(
+        exp_json["gpu_observations"]["devices"][0]["readings"][0]["fresh"],
+        false
+    );
+    assert_eq!(
+        exp_json["gpu_observations"]["devices"][0]["readings"][0]["value"],
+        serde_json::json!(0.0)
+    );
+    let prom_exp = export_v2_prometheus(None, Some(&obs), &runs, exp_cursor);
+    assert!(prom_exp
+        .lines()
+        .filter(|l| l.starts_with("isg_gpu_observation_fresh{"))
+        .all(|l| l.ends_with(" 0")));
+    assert!(!prom_exp
+        .lines()
+        .any(|l| l.starts_with("isg_gpu_observation_value{")));
+
+    // 3. Mixed NVIDIA + AMD v2 export with BOTH Frame, GpuObservations, VRAM stress, and Interconnect stress.
+    let mixed_obs = isg_protocol::RecordedObservations {
+        captured_at_mono_ns: 12_000_000,
+        observations: v2_observations(125.0, 12_000_000),
+    };
+    let nv_stress = hw_vram_stress(7, 65_536, Some(TerminationReason::Completed));
+    let mixed_runs = vec![
+        isg_protocol::ReplayedStressRun {
+            at_mono_ns: 13_000_000,
+            position_ns: 8_000_000,
+            status: nv_stress,
+            gap_after: false,
+        },
+        isg_protocol::ReplayedStressRun {
+            at_mono_ns: 14_000_000,
+            position_ns: 9_000_000,
+            status: amd_stress,
+            gap_after: false,
+        },
+    ];
+    let mixed_cursor = Some(14_000_000);
+    let mixed_json: serde_json::Value = serde_json::from_str(
+        &export_v2_json(Some(&v1_frame), Some(&mixed_obs), &mixed_runs, mixed_cursor).unwrap(),
+    )
+    .unwrap();
+    // v1_frame collected at 5_000_000 with ttl 10_000_000 -> fresh at 14_000_000.
+    assert_eq!(mixed_json["frame"]["samples"][0]["stale"], false);
+    assert_eq!(
+        mixed_json["gpu_observations"]["devices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(mixed_json["stress_runs"].as_array().unwrap().len(), 2);
+    assert!(mixed_json["stress_runs"][0]["status"]["vram_gib_s"].is_f64());
+    assert!(mixed_json["stress_runs"][0]["status"]["interconnect_gb_s"].is_null());
+    assert!(mixed_json["stress_runs"][1]["status"]["vram_gib_s"].is_null());
+    assert!(mixed_json["stress_runs"][1]["status"]["interconnect_gb_s"].is_f64());
+
+    let mixed_prom =
+        export_v2_prometheus(Some(&v1_frame), Some(&mixed_obs), &mixed_runs, mixed_cursor);
+    assert!(mixed_prom.contains("# TYPE isg_telemetry_fresh gauge\n"));
+    assert!(mixed_prom.contains("# TYPE isg_telemetry_value gauge\n"));
+    assert!(mixed_prom.contains("# TYPE isg_gpu_observation_fresh gauge\n"));
+    assert!(mixed_prom.contains("# TYPE isg_gpu_observation_value gauge\n"));
+    assert!(mixed_prom.contains("# TYPE isg_stress_vram_gib_s gauge\n"));
+    assert!(mixed_prom.contains("# TYPE isg_stress_interconnect_gb_s gauge\n"));
+    // Strict workload/metric separation: VRAM run only in isg_stress_vram_gib_s, Interconnect only in isg_stress_interconnect_gb_s.
+    let vram_series: Vec<&str> = mixed_prom
+        .lines()
+        .filter(|l| l.starts_with("isg_stress_vram_gib_s{"))
+        .collect();
+    assert_eq!(vram_series.len(), 1);
+    assert!(vram_series[0].contains(r#"run_id="7""#));
+    assert!(vram_series[0].contains(r#"workload="vram""#));
+    let ic_series: Vec<&str> = mixed_prom
+        .lines()
+        .filter(|l| l.starts_with("isg_stress_interconnect_gb_s{"))
+        .collect();
+    assert_eq!(ic_series.len(), 1);
+    assert!(ic_series[0].contains(r#"run_id="99""#));
+    assert!(ic_series[0].contains(r#"workload="interconnect""#));
+
+    // Every # TYPE header appears at most once in valid Prometheus exposition order.
+    let type_headers: Vec<&str> = mixed_prom
+        .lines()
+        .filter(|l| l.starts_with("# TYPE "))
+        .collect();
+    let unique_headers: std::collections::BTreeSet<&str> = type_headers.iter().copied().collect();
+    assert_eq!(type_headers.len(), unique_headers.len());
+
+    // 4. All-empty v2 export works cleanly.
+    let empty_json: serde_json::Value =
+        serde_json::from_str(&export_v2_json(None, None, &[], None).unwrap()).unwrap();
+    assert_eq!(empty_json["version"], 2);
+    assert!(empty_json["frame"].is_null());
+    assert!(empty_json["gpu_observations"].is_null());
+    assert_eq!(empty_json["stress_runs"], serde_json::json!([]));
+    assert!(export_v2_prometheus(None, None, &[], None).is_empty());
 }

@@ -1623,7 +1623,7 @@ mod tests {
             .contains("forward_readback=ClockOffset { domain: Graphics, pstate: 0, mhz: -15 }"));
     }
 
-    fn run_real_nvml_child() {
+    fn run_real_nvml_child(branch: u32) {
         let dir = tempfile::tempdir().unwrap();
         let store = ConfigStore::open(dir.path()).unwrap();
         let gpu = RealGpu::open().unwrap();
@@ -1638,6 +1638,16 @@ mod tests {
         let bdf = cap.identity.bdf.clone();
         assert_eq!(cap.power.as_ref().unwrap().step_mw, None);
         assert!(cap.offsets.iter().all(|o| o.step_mhz.is_none()));
+        let pstate = if branch == 535 {
+            isg_nvml_hal::LEGACY_GLOBAL_PSTATE
+        } else {
+            0
+        };
+        let gfx = |mhz| Setting::ClockOffset {
+            domain: ClockDomain::Graphics,
+            pstate,
+            mhz,
+        };
         // Drain the synthetic NVML fixture's one-shot startup XID 31 event before trials.
         svc.poll().unwrap();
 
@@ -1673,7 +1683,7 @@ mod tests {
                     device: bdf.clone(),
                     transaction: "real-quant-clock".into(),
                     timeout_s: 30,
-                    settings: vec![gfx_offset(-1)],
+                    settings: vec![gfx(-1)],
                 },
                 None,
                 None,
@@ -1682,15 +1692,15 @@ mod tests {
             .unwrap();
         assert_eq!(r_clock.outcome, ApplyOutcome::Restored);
         assert_eq!((r_clock.restored, r_clock.required), (1, 1));
-        assert!(r_clock.steps[0]
-            .detail
-            .contains("forward_readback=ClockOffset { domain: Graphics, pstate: 0, mhz: -15 }"));
+        let expected_readback = format!("forward_readback={:?}", gfx(-15));
+        assert!(
+            r_clock.steps[0].detail.contains(&expected_readback),
+            "branch {branch}: expected {expected_readback} in {}",
+            r_clock.steps[0].detail
+        );
         assert_eq!(
-            svc.gpu()
-                .unwrap()
-                .read(&bdf, &gfx_offset(0).field())
-                .unwrap(),
-            gfx_offset(0)
+            svc.gpu().unwrap().read(&bdf, &gfx(0).field()).unwrap(),
+            gfx(0)
         );
         assert!(svc.store.trials().unwrap().is_empty());
 
@@ -1701,7 +1711,7 @@ mod tests {
                     device: bdf.clone(),
                     transaction: "real-aligned".into(),
                     timeout_s: 30,
-                    settings: vec![Setting::PowerLimit { mw: 235_000 }, gfx_offset(-15)],
+                    settings: vec![Setting::PowerLimit { mw: 235_000 }, gfx(-15)],
                 },
                 None,
                 None,
@@ -1722,7 +1732,7 @@ mod tests {
                     device: bdf.clone(),
                     transaction: "real-reset".into(),
                     timeout_s: 30,
-                    settings: vec![Setting::PowerLimit { mw: 240_000 }, gfx_offset(0)],
+                    settings: vec![Setting::PowerLimit { mw: 240_000 }, gfx(0)],
                 },
                 None,
                 None,
@@ -1745,7 +1755,7 @@ mod tests {
                     device: bdf.clone(),
                     transaction: "real-ext-clock".into(),
                     timeout_s: 30,
-                    settings: vec![gfx_offset(-1)],
+                    settings: vec![gfx(-1)],
                 },
                 None,
                 None,
@@ -1755,11 +1765,8 @@ mod tests {
         assert_eq!(r_ext.outcome, ApplyOutcome::Partial);
         assert_eq!((r_ext.restored, r_ext.required), (0, 1));
         assert_eq!(
-            svc.gpu()
-                .unwrap()
-                .read(&bdf, &gfx_offset(0).field())
-                .unwrap(),
-            gfx_offset(-30)
+            svc.gpu().unwrap().read(&bdf, &gfx(0).field()).unwrap(),
+            gfx(-30)
         );
         env::remove_var("ISG_FIXTURE_EXTERNAL_CLOCK_MHZ");
         env::remove_var("ISG_FIXTURE_EXTERNAL_AFTER_READS");
@@ -1767,75 +1774,80 @@ mod tests {
 
     #[test]
     fn real_gpu_quantized_nvml_fixture_rolls_back_via_service() {
-        if env::var("ISG_TRIALS_REAL_NVML_CHILD").as_deref() == Ok("1") {
-            run_real_nvml_child();
+        if let Ok(branch) = env::var("ISG_TRIALS_REAL_NVML_CHILD") {
+            run_real_nvml_child(branch.parse().unwrap());
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("public_nvml.c");
-        let so = dir.path().join("libnvidia-ml.so.1");
+        let sources = tempfile::tempdir().unwrap();
+        let source = sources.path().join("public_nvml.c");
         fs::write(
             &source,
             include_bytes!("../../isg-nvml-hal/tests/fixtures/public_nvml.c"),
         )
         .unwrap();
-        let compile = Command::new("cc")
-            .args([
-                "-std=c11",
-                "-shared",
-                "-fPIC",
-                "-O0",
-                "-Wall",
-                "-Wextra",
-                "-DBRANCH=570",
-                "-DHIDE_MODERN_SETTER=0",
-            ])
-            .arg(&source)
-            .arg("-o")
-            .arg(&so)
-            .output()
-            .unwrap();
-        assert!(
-            compile.status.success(),
-            "{}",
-            String::from_utf8_lossy(&compile.stderr)
-        );
-        assert!(
-            compile.stderr.is_empty(),
-            "unexpected C compiler warnings: {}",
-            String::from_utf8_lossy(&compile.stderr)
-        );
+        for branch in [535_u32, 570, 620] {
+            let dir = tempfile::tempdir().unwrap();
+            let so = dir.path().join("libnvidia-ml.so.1");
+            let compile = Command::new("cc")
+                .args([
+                    "-std=c11",
+                    "-shared",
+                    "-fPIC",
+                    "-O0",
+                    "-Wall",
+                    "-Wextra",
+                    "-DHIDE_MODERN_SETTER=0",
+                ])
+                .arg(format!("-DBRANCH={branch}"))
+                .arg(&source)
+                .arg("-o")
+                .arg(&so)
+                .output()
+                .unwrap();
+            assert!(
+                compile.status.success(),
+                "branch {branch}: {}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            assert!(
+                compile.stderr.is_empty(),
+                "branch {branch} unexpected C compiler warnings: {}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
 
-        let mut cmd = Command::new(env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
-            "trials::tests::real_gpu_quantized_nvml_fixture_rolls_back_via_service",
-            "--nocapture",
-        ])
-        .env("LD_LIBRARY_PATH", dir.path())
-        .env("ISG_TRIALS_REAL_NVML_CHILD", "1")
-        .env("ISG_FIXTURE_CLOCK_STEP_MHZ", "15")
-        .env("ISG_FIXTURE_POWER_STEP_MW", "5000")
-        .env("ISG_FIXTURE_QUANTIZE_MODE", "floor")
-        .env("ISG_FIXTURE_ENFORCED_POWER_MW", "240000");
-        for key in [
-            "ISG_FIXTURE_REPLACED",
-            "ISG_FIXTURE_LOST",
-            "ISG_FIXTURE_P0_GET_DENIED",
-            "ISG_FIXTURE_P0_SET_DENIED",
-            "ISG_FIXTURE_READ_ONLY",
-            "ISG_FIXTURE_EXTERNAL_POWER_MW",
-            "ISG_FIXTURE_EXTERNAL_CLOCK_MHZ",
-            "ISG_FIXTURE_EXTERNAL_AFTER_READS",
-        ] {
-            cmd.env_remove(key);
+            let mut cmd = Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "trials::tests::real_gpu_quantized_nvml_fixture_rolls_back_via_service",
+                "--nocapture",
+            ])
+            .env("LD_LIBRARY_PATH", dir.path())
+            .env("ISG_TRIALS_REAL_NVML_CHILD", branch.to_string())
+            .env("ISG_FIXTURE_CLOCK_STEP_MHZ", "15")
+            .env("ISG_FIXTURE_POWER_STEP_MW", "5000")
+            .env("ISG_FIXTURE_QUANTIZE_MODE", "floor")
+            .env("ISG_FIXTURE_ENFORCED_POWER_MW", "240000");
+            for key in [
+                "ISG_FIXTURE_REPLACED",
+                "ISG_FIXTURE_LOST",
+                "ISG_FIXTURE_P0_GET_DENIED",
+                "ISG_FIXTURE_P0_SET_DENIED",
+                "ISG_FIXTURE_READ_ONLY",
+                "ISG_FIXTURE_EXTERNAL_POWER_MW",
+                "ISG_FIXTURE_EXTERNAL_CLOCK_MHZ",
+                "ISG_FIXTURE_EXTERNAL_AFTER_READS",
+                "ISG_MOCK_GPU_COUNT",
+                "ISG_MOCK_DISABLE_BY_UUID",
+            ] {
+                cmd.env_remove(key);
+            }
+            let child = cmd.output().unwrap();
+            assert!(
+                child.status.success(),
+                "real NVML fixture child failed on branch {branch}: {} {}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
         }
-        let child = cmd.output().unwrap();
-        assert!(
-            child.status.success(),
-            "real NVML fixture child failed: {} {}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
     }
 }

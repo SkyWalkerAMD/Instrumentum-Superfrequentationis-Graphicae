@@ -52,6 +52,7 @@ pub(crate) struct VfExactSection {
     pending_write_domain: Option<VfDomain>,
     pending_write_count: Option<usize>,
     write_feedback: Option<WriteFeedback>,
+    copy_notice: Option<String>,
     page: usize,
     displayed: Option<(u64, GpuBinding, VfDomain)>,
 }
@@ -81,6 +82,7 @@ impl Default for VfExactSection {
             pending_write_domain: None,
             pending_write_count: None,
             write_feedback: None,
+            copy_notice: None,
             page: 0,
             displayed: None,
         }
@@ -121,7 +123,34 @@ fn rpc_message(error: &RpcError) -> String {
 }
 
 impl VfExactSection {
+    pub(crate) fn has_staged(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_point_for_test(&mut self, index: u16, offset_mhz: i32) {
+        self.staged.insert(index, offset_mhz);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_staged_for_test(&mut self) {
+        self.staged.clear();
+    }
+
+    fn reconcile_connection(&mut self, store: &Store) {
+        let connection = store
+            .identity
+            .as_ref()
+            .filter(|_| store.connected && store.connection_epoch() > 0)
+            .map(|id| (store.connection_epoch(), id.sim_mode));
+        if self.connection != connection {
+            self.lose_connection();
+            self.connection = connection;
+        }
+    }
+
     pub(crate) fn hidden(&mut self, store: &mut Store) {
+        self.reconcile_connection(store);
         if self.displayed.take().is_some() {
             self.inventory_due = None;
             self.devices.clear();
@@ -145,6 +174,7 @@ impl VfExactSection {
         self.staged.clear();
         self.pending_write_count = None;
         self.write_feedback = None;
+        self.copy_notice = None;
         self.page = 0;
         self.displayed = None;
     }
@@ -239,16 +269,8 @@ impl VfExactSection {
     }
 
     fn sync(&mut self, store: &mut Store, now: Instant) {
-        let connection = store
-            .identity
-            .as_ref()
-            .filter(|_| store.connected && store.connection_epoch() > 0)
-            .map(|id| (store.connection_epoch(), id.sim_mode));
-        if self.connection != connection {
-            self.lose_connection();
-            self.connection = connection;
-        }
-        if connection.is_none() {
+        self.reconcile_connection(store);
+        if self.connection.is_none() {
             return;
         }
         if let Some(reply) = store.take_gpu_reply_in(GpuScope::VfExact, GpuMethod::Inventory) {
@@ -527,12 +549,46 @@ impl VfExactSection {
                         self.read_both_followup = true;
                         self.queue_read(store, &binding, VfTable::Base);
                     }
+                    let can_copy = self.active_result().is_some();
+                    if ui
+                        .add_enabled(can_copy, Button::new("Copy JSON"))
+                        .on_hover_text("Copy active VfResult as pretty JSON")
+                        .clicked()
+                    {
+                        let copy = self.active_result().map(|result| {
+                            (
+                                result.domain,
+                                result.table,
+                                serde_json::to_string_pretty(result),
+                            )
+                        });
+                        if let Some((domain, table, serialized)) = copy {
+                            match serialized {
+                                Ok(json) => {
+                                    ui.ctx().copy_text(json);
+                                    self.copy_notice = Some(format!(
+                                        "Copied {} / {} V/F JSON to clipboard.",
+                                        domain_label(domain),
+                                        table_label(table)
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.copy_notice =
+                                        Some(format!("Could not serialize V/F JSON: {err}"));
+                                }
+                            }
+                        }
+                    }
                 });
+
+                if let Some(notice) = &self.copy_notice {
+                    ui.colored_label(ui.visuals().hyperlink_color, notice);
+                }
 
                 if !store.sim_mode() {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        "Physical NVIDIA exact V/F table is read-only; exact V/F writes are unsupported on hardware.",
+                        "Physical NVIDIA exact V/F table is unsupported (-32004); exact V/F reads and writes are unavailable on hardware.",
                     );
                 }
 
@@ -747,6 +803,18 @@ impl VfExactSection {
             .labelled_by(off_label.id);
             if ui.button("Stage point").clicked() {
                 self.staged.insert(self.stage_index, self.stage_offset_mhz);
+                self.write_feedback = None;
+            }
+            if ui
+                .add_enabled(point_count > 0, Button::new("Reset all to Base (0 MHz)"))
+                .on_hover_text("Stage 0 MHz offset for all points in the loaded curve")
+                .clicked()
+            {
+                self.staged.clear();
+                let count = point_count.min(MAX_VF_POINTS);
+                for index in 0..count {
+                    self.staged.insert(index as u16, 0);
+                }
                 self.write_feedback = None;
             }
             if ui
@@ -1191,14 +1259,16 @@ mod tests {
         let frame = gui.snapshot();
         assert!(has_text(
             &frame,
-            "Physical NVIDIA exact V/F table is read-only"
+            "Physical NVIDIA exact V/F table is unsupported (-32004)"
         ));
+        assert!(!has_text(&frame, "read-only"));
         assert!(has_text(
             &frame,
             "Exact V/F table unsupported (-32004): exact V/F table read is unsupported on this hardware driver"
         ));
         assert!(!has_text(&frame, "Apply sparse write (vf.write)"));
         assert!(!has_text(&frame, "Stage point"));
+        assert!(!has_text(&frame, "Reset all to Base (0 MHz)"));
     }
 
     #[test]
@@ -1402,5 +1472,71 @@ mod tests {
         assert!(gui.section.unsupported_lockout.is_none());
         assert!(gui.section.write_feedback.is_none());
         assert!(gui.section.pending_write_domain.is_none());
+    }
+
+    #[test]
+    fn reset_all_to_base_stages_zero_offsets_and_copy_json_copies_vf_result() {
+        let mut gui = Harness::new(true, EffectiveRole::Administrator, false);
+        let binding = gui.binding.clone();
+        gui.deliver_inventory(binding.clone());
+        let _ = gui.frame(vec![]);
+        let initial = gui.take("vf.read");
+        let reply = vf_reply(&binding, true, VfTable::Current, None, 33_000, 45.0);
+        gui.reply(initial, &reply);
+        let _ = gui.snapshot();
+
+        assert!(!gui.section.has_staged());
+        gui.click("Reset all to Base (0 MHz)");
+        assert!(gui.section.has_staged());
+        assert_eq!(gui.section.staged.len(), MAX_VF_POINTS);
+        assert!(gui.section.staged.values().all(|&offset| offset == 0));
+
+        gui.click("Apply sparse write (vf.write)");
+        let write = gui.take("vf.write");
+        let req: VfWrite = serde_json::from_value(write.call.params.clone()).unwrap();
+        assert!(req.validate().is_ok());
+        assert_eq!(req.points.len(), MAX_VF_POINTS);
+        assert!(req.points.iter().all(|p| p.offset_mhz == 0));
+
+        let reset_reply = vf_reply(&binding, true, VfTable::Current, None, 34_000, 0.0);
+        gui.reply(write, &reset_reply);
+        let _ = gui.snapshot();
+        assert!(!gui.section.has_staged());
+
+        let pos = find_label(&gui.snapshot(), "Copy JSON").center();
+        let _ = gui.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let copied_frame = gui.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let copied = copied_frame
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("expected CopyText command");
+        let parsed: VfResult = serde_json::from_str(copied).unwrap();
+        assert_eq!(parsed, reset_reply);
+        let after = gui.snapshot();
+        assert!(has_text(
+            &after,
+            "Copied Graphics / Current V/F JSON to clipboard."
+        ));
     }
 }
