@@ -4198,7 +4198,7 @@ mod tests {
                         "devices": [peer_caps, primary_caps]
                     }))),
                     "status" => {
-                        if params.get("device").is_none() {
+                        if params.get("device").is_none_or(Value::is_null) {
                             assert!(select_device.is_none());
                             peer_status_checks += 1;
                             AcceptReply::Legacy(Ok(json!({
