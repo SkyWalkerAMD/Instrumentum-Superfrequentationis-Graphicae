@@ -3,8 +3,10 @@
 `isgctl telemetry gpu` retrieves GPU observations from the connected daemon. Use `--device` with a full PCI address to select one. Clients can discover current bindings through the lightweight `gpu.inventory` method, then request `gpu.observations` separately for each BDF on larger systems. The top-level `simulated` field identifies the daemon mode. `--sim` requires a simulator and the daemon enforces that requirement.
 
 ```sh
+isgctl --json telemetry inventory
 isgctl --json telemetry gpu
 isgctl --sim --json telemetry gpu --device 0000:7e:00.0
+isgctl --sim --json amd-tuning read --device 0000:7e:00.0
 ```
 
 ## Reading hardware telemetry
@@ -33,7 +35,7 @@ Each reading identifies the provider, full device address, source channel, metri
 
 ## Read current hardware tuning
 
-Use the AMD binding returned by `gpu.inventory` in `amd.tuning.read`, with `require_sim` set to `false` on a hardware daemon. A complete reply has `simulated: false`. The daemon checks the PCI and driver incarnation before and after reading and compares two consecutive complete snapshots. A change during readback requires a fresh query.
+Use `isgctl --json amd-tuning read --device "$BDF"` (or send `amd.tuning.read` with the AMD binding from `gpu.inventory` and `require_sim: false` on a hardware daemon). A complete reply has `simulated: false`. The daemon checks the PCI and driver incarnation before and after reading and compares two consecutive complete snapshots. A change during readback requires a fresh query.
 
 | Device attribute | Values recognized in v0.4 |
 | --- | --- |
@@ -46,7 +48,23 @@ A missing range stays null. A bounds-only range has null `step` and `step_origin
 
 The `sim-amdgpu` device at `0000:7e:00.0` exposes synthetic idle readings and in-memory settings. Its configured clocks, signed voltage offset and fan anchors have separate channels from the graphics clock and tachometer sensors. Those two sensors report `unsupported` in the simulator. Physical AMD devices expose read-only telemetry through `gpu.observations` and read-only tuning state via `amd.tuning.read` (returning `simulated: false` when the driver exposes complete OverDrive core clock, voltage-offset and five-point fan-curve attributes, or `unsupported` when those attributes are absent or incomplete, such as a legacy P-state table or a non-five-point fan curve). Physical `amd.tuning.write` is unconditionally `unsupported`.
 
-Use the local daemon's framed JSON-RPC methods for tuning. `amd.tuning.read` returns the binding, mode, capabilities and current settings. `amd.tuning.write` accepts a complete `tuning` object and returns the validated state. The daemon checks the Unix socket peer's credentials for writes (root or `isg-admin`, including supplementary membership) and matches all four binding fields. `isgctl whoami` shows the connection's effective permission. Sleep preparation and read-only maintenance also block writes.
+Use either the native `isgctl amd-tuning` subcommands (`isg-gui` also exposes an **AMD tuning** view) or the local daemon's framed JSON-RPC methods for tuning. `amd.tuning.read` returns the binding, mode, capabilities and current settings. `amd.tuning.write` accepts a complete `tuning` object and returns the validated state. The daemon checks the Unix socket peer's credentials for writes (root or `isg-admin`, including supplementary membership) and matches all four binding fields. `isgctl whoami` shows the connection's effective permission. Sleep preparation and read-only maintenance also block writes.
+
+```sh
+# Read current simulated AMD state and apply a signed voltage offset via CLI
+isgctl --sim --json amd-tuning read --device 0000:7e:00.0 > amd-state.json
+isgctl --sim --json amd-tuning write --device 0000:7e:00.0 \
+    --tuning @amd-state.json --voltage-offset-mv -25
+
+# Or supply all scalar fields and all 5 fan anchors explicitly
+isgctl --sim --json amd-tuning write --device 0000:7e:00.0 \
+    --core-min-mhz 600 --core-max-mhz 2500 --voltage-offset-mv -25 \
+    --fan-point 35=10 --fan-point 50=30 --fan-point 65=55 --fan-point 80=80 --fan-point 95=100
+
+# Explicit clamping on the simulator
+isgctl --sim --json amd-tuning write --device 0000:7e:00.0 \
+    --tuning @amd-state.json --voltage-offset-mv -153 --core-max-mhz 2413 --clamp
+```
 
 Set `core_min_mhz` at or below `core_max_mhz` and supply `voltage_offset_mv` as a signed integer. `fan_curve` takes exactly five `{temperature_c, duty_percent}` anchors in the supplied order. Temperatures must strictly increase and duties must be nondecreasing. With `clamp` omitted or `false`, every value must satisfy the device's inclusive bounds and declared step. Fan duty must be between 0 and 100 percent. An invalid request leaves the complete current state intact.
 
@@ -100,6 +118,27 @@ with socket.socket(socket.AF_UNIX) as sock:
                 or applied["tuning"] != candidate):
             raise ValueError("unexpected tuning readback")
         print(applied["tuning"])
+```
+
+### Simulated AMD fault and scenario injection
+
+On `isgd --sim`, administrators can deterministically inject faults against `0000:7e:00.0` via `isgctl sim-inject --device 0000:7e:00.0 --fault <JSON>`. Fault injection is strictly simulator-only (`-32004` on hardware daemons, `-32003` for non-admin sessions) and leaves the physical `amdgpu-sysfs` observer completely untouched and read-only. AMD fault injection also works when the NVML `isg-sim` process is offline.
+
+| `amd_scenario` value | Deterministic `sim-amdgpu` effect |
+| --- | --- |
+| `overdrive_clamp` | Tightens simulated capabilities (`core_min_mhz` 300–2000 step 50, `core_max_mhz` 500–2200 step 50, `voltage_offset_mv` −100–0 step 10) and snaps stored tuning into range for testing strict `-32602` rejection versus `--clamp`. |
+| `read_unsupported` | Causes `amd.tuning.read` to fail with `-32004` and marks OverDrive `configured_*` observation channels `unsupported` (`value: null`) while keeping `gpu_utilization` and `gpu_temperature` readable. |
+| `write_unsupported` | Restores `amd.tuning.read` while making `amd.tuning.write` fail atomically with `-32004`. |
+| `device_loss` | Marks `0000:7e:00.0` offline: omitted from `gpu.inventory`, scoped `gpu.inventory`/`gpu.observations`/`amd.tuning.*` return `-32005`, and any active simulated AMD stress run transitions to `device_lost`. |
+| `generation_change` | Brings `0000:7e:00.0` online with a strictly newer broker generation, causing stale bindings to fail with `-32010` while preserving tuning for fresh bindings. |
+| `reset` | Restores default capabilities, tuning, UUID (`SIM-AMD-7E00`), temperature, and fault-free online state (advancing generation if previously offline). |
+
+Fine-grained `SimFault` payloads are also supported for `0000:7e:00.0`: `amd_tuning_fault` (`read`/`write` `ErrorKind`), `amd_tuning_caps` (custom `AmdTuningCaps`), `lose_device`, `reconnect`, `replace_device` (`uuid`), `temperature` (`c` in −100..=250), `stale` (`gpu_temperature`, `temperature`, `gpu_utilization`, or `all`), and `clear_faults`.
+
+```sh
+isgctl --json sim-inject --device 0000:7e:00.0 --fault '{"kind":"amd_scenario","scenario":"overdrive_clamp"}'
+isgctl --json sim-inject --device 0000:7e:00.0 --fault '{"kind":"amd_scenario","scenario":"device_loss"}'
+isgctl --json sim-inject --device 0000:7e:00.0 --fault '{"kind":"amd_scenario","scenario":"reset"}'
 ```
 
 [Daemon operations](V04-DAEMON.md) · [v0.4 GPU protocol](V04-GPU-COMPUTE-SPEC.md) · [AMD sysfs observer](../crates/isg-amdgpu/src/sysfs.rs) · [Hardware acceptance](HARDWARE-ACCEPTANCE.md)

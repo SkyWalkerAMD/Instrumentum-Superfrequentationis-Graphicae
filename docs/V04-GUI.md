@@ -1,6 +1,6 @@
-# v0.4 桌面的 GPU 观测与独立压力测试
+# v0.4 桌面的 GPU 观测、调参、验机与独立压力测试
 
-在普通用户的 Linux 桌面启动 `isg-gui`，从左侧导航或窄窗口的 **View** 选择 **GPU stress**。这一页单独选卡，只读取观测数据和运行压力任务。**Dashboard** 的设置试用、**V/F curve** 的曲线草稿和 **OC Scanner** 的扫描任务各自在原页面操作。
+在普通用户的 Linux 桌面启动 `isg-gui`，从左侧导航或窄窗口的 **View** 可进入 **GPU stress**（独立观测与压测）、**V/F curve**（含 **Scalar planner (v0.3)** 与 **Exact V/F table (v0.4)** 模式切换）、**AMD tuning**（标题 **AMD OverDrive tuning**）、**Acceptance**（标题 **GPU acceptance**）与 **Replay**。各 v0.4 页面使用独立的状态通道与设备选择，互不干扰正在进行的压测查询，也不改变 **Dashboard** 的设置试用或 **OC Scanner** 的既有操作；**GPU stress**、**AMD tuning** 与 **Acceptance** 均刻意屏蔽旧版全局快捷键（`Ctrl+Enter`、`Ctrl+R`），防止误提交写操作。
 
 ## 连接并选卡
 
@@ -35,4 +35,35 @@
 
 ## 离线回放
 
-用 `isg-gui --replay session.jsonl` 直接打开本地 v1 录制，只显示 **Replay**，无需连接守护进程。也可在该页的 **Recording file** 输入路径并点击 **Open**。文件须为常规 JSONL，最大 64 MiB，每行最多 1 MiB，总计最多 131,072 行。用 **Position** 选择时刻，在 **Readings at cursor** 查看当时的遥测。录制可含遥测帧、保护事件、原有扫描事件及缺口。`gap` 后须等到下一帧才恢复读数。页上的 **Version 1 recording · standalone stress results unavailable** 表示这种格式没有独立压力任务的编号、计数、带宽或结论。
+用 `isg-gui --replay session.jsonl` 直接打开本地录制，只显示 **Replay**（隐藏实时控制、**AMD tuning**、**Acceptance** 等需连接守护进程的视图），无需连接守护进程。也可在该页的 **Recording file** 输入路径并点击 **Open**，或直接拖入文件。文件须为常规 JSONL，最大 64 MiB，每行最多 1 MiB，总计最多 131,072 行，且严禁在同一文件内混用 v1 与 v2 行。用 **Position** 选择时刻，在 **Readings at cursor** 查看当时的遥测。录制可含遥测帧、保护事件、原有扫描事件及缺口。`gap` 后须等到下一帧才恢复读数。
+
+- **v1 录制**：页上保留 **Version 1 recording · standalone stress results unavailable** 提示，保持原有布局，表明该格式不含独立压力任务的编号、计数、带宽或结论。
+- **v2 录制（由 `isgctl record start --format v2` 生成）**：页上显示 **Version 2 recording · GPU observations and standalone stress included**，时间轴底部叠加压测事件标记并提供 **Previous stress event**／**Next stress event** 跳转，**Events** 列表中的压测记录支持点击跳转至对应时刻。游标下额外展示两节只读视图：
+  - **Standalone stress runs at cursor**：按运行编号展示完整 64 位 `Run` 编号、进度条、**Verified u32 values**、**Data errors**、分列显示的 **VRAM bandwidth (GiB/s)** 或 **Interconnect bandwidth (GB/s)**、**Execution backend**、**Measurement** 以及终态判定（例如 **Completed · Passed**、**Cancelled · Did not pass**）。非终态任务之后若出现录制缺口，页面会提示后续进度或终态可能缺失；已确认的终态在后续缺口后保持显示。
+  - **GPU observations at cursor**：按设备展示厂商、BDF、代次、UUID 与提供者，保留 `0` 值与 **No value**（**Unavailable**／**Unsupported** 等 7 类状态）的区分，按游标时刻重算 TTL 标记 **Stale**，并在遇到 `gap` 后保持不可用直至下一条观测。
+
+## AMD OverDrive 调参（AMD tuning）
+
+在侧边栏打开 **AMD tuning**（页面标题 **AMD OverDrive tuning**），桌面通过独立通道调用只读 `gpu.inventory` 枚举 AMD 设备绑定（不从 v0.3 `DeviceCaps` 拼接），再用 `amd.tuning.read` 读取核心频率上下限、有符号电压偏移（mV）、5 锚点风扇曲线图／表及 **Declared OverDrive capabilities**（含范围、步长与起点或 `Range unreported`）。
+
+- **实体 AMD GPU**：页面强制保持只读，不提供任何调参编辑或应用控件，并明确提示物理 OverDrive 写入由守护进程拒绝。管理员会话可使用 **Verify physical write refusal** 按钮发送一条无破坏性的 `amd.tuning.write` 探测请求，核实守护进程返回 `-32004` 且随后的 `amd.tuning.read` 读回未发生变化；监控会话或 `--readonly` 在本地客户端传输前即拦截写入。
+- **模拟 AMD GPU（`sim-amdgpu`）**：管理员会话可编辑核心频率上下限、有符号电压偏移及 5 组 `(°C, %)` 风扇锚点，对比 **Apply (strict reject)**（`clamp: false`，越界或未对齐步长时整组拒绝并保留已应用状态）与 **Apply with clamp**（`clamp: true`，钳位生效后逐项展示请求值与实际生效值的差异）。
+
+## 精确 V/F 表（V/F curve → Exact V/F table (v0.4)）
+
+**V/F curve** 顶部保留默认选中的 **Scalar planner (v0.3)**（原有 256 点草稿、拖拽、预测线、`Ctrl+F`／`Ctrl+R` 与试用看门狗流程 100% 不变），同时提供切换至 **Exact V/F table (v0.4)** 的双模式栏。
+
+- 切换后页面通过独立通道的 `gpu.inventory` 选中 NVIDIA GPU，支持选择时钟域（`Graphics`、`Memory`、`Crossbar`、`System`、`Video`）并显式点击 **Read Current**、**Read Base** 或 **Read Base & Current** 调用 `vf.read`（不自动后台高频轮询，便于观察缓存命中）。
+- **Provenance** 区展示 `Source`、`Cache state`（`Cached` 或 `Fresh (uncached)`）、`Cache age`（ms）、`Sampled at`（ns）与 `Mode / Lock`，下方叠加 **Base curve**／**Current curve** 曲线图与分页 256 点明细表。
+- **实体 NVIDIA GPU**：明确标记精确 V/F 表在硬件上只读／不受支持（`-32004`），不显示稀疏写入控件。
+- **模拟 NVIDIA GPU**：管理员会话可通过 **Stage point**／**Clear staged** 暂存 1 至 256 个稀疏点偏移，点击 **Apply sparse write (vf.write)** 提交并核验未缓存回读（`cached == false`）；切换卡、时钟域或连接代次变化会自动清空暂存点。
+
+## 多厂商与只读验机（Acceptance）
+
+在侧边栏打开 **Acceptance**（页面标题 **GPU acceptance**），支持在线经 `isgd` RPC 驱动验机及离线查阅 `AcceptanceReport` JSON。在线模式**绝不自动启动**，仅在点击 **Run acceptance** 后按所选工作流执行，并可随时点击 **Cancel** 中止（运行 AMD 压测步骤时会发送 `stress.cancel`）：
+
+- **Read-only (v04_readonly)**：NVIDIA 5 步只读流程或 AMD 5 步只读流程（零硬件写入，监控与 `--readonly` 会话均可执行）。
+- **AMD v0.4 (amd_v04)**：7 步完整流程，覆盖只读遥测、OverDrive 回读、物理写拒绝与独立 `vram`／`interconnect` 压测（可调 `Stress work (u32)` 与 `Stress timeout (ms)`）。
+- **NVIDIA 6-step**：原有 6 步可逆试用、看门狗回滚与外部风扇所有权验证（可调 `Reversible trial (s)`）。
+
+下方 **Acceptance report summary & JSON** 区在离线或在线状态下均可使用：支持输入路径点击 **Load JSON**（或拖放最大 1 MiB 的常规 JSON 文件）、展开 **Import pasted JSON** 后点击 **Parse JSON** 导入 `isgctl --json accept` 报告，以分色步骤表呈现 `Passed`／`Failed`／`Unsupported`／`Skipped` 及原因码，并可点击 **Copy JSON** 复制不含 BDF、UUID 或主机名的脱敏报告。

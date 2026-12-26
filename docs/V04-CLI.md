@@ -21,12 +21,13 @@ bash docs/examples/sim-v04.sh
 ```sh
 export ISG_SOCKET="$run/control.sock"
 isgctl --socket "$ISG_SOCKET" --json whoami
+isgctl --sim telemetry inventory
 isgctl --sim telemetry gpu
 ```
 
-在运行下面的模拟压力测试前，确认 `whoami` 的 `sim_mode` 和 `can_write` 都为 `true`。遥测和压力测试命令带上 `--sim` 后只接受模拟服务，省略时使用所连接服务的实际模式。遥测的文本标题和 JSON 的 `simulated` 字段都标明模式。读取遥测、查询任务状态只需读权限，启动、取消任务则沿用控制服务现有的写授权，模拟模式也一样。
+在运行下面的模拟压力测试或调参命令前，确认 `whoami` 的 `sim_mode` 和 `can_write` 都为 `true`。遥测（`telemetry inventory`、`telemetry gpu`）、压力测试（`stress`）、精确 V/F 表（`vf read`、`vf write`）与 AMD 调参（`amd-tuning read`、`amd-tuning write`）命令带上 `--sim` 后只接受模拟服务，省略时使用所连接服务的实际模式；旧版标量 `vf edit|preview|import|export|plan|apply` 与 `reset` 仍拒绝 `--sim`。读取清单、遥测、调参状态及查询任务只需读权限，启动／取消任务与模拟写入沿用控制服务现有的写授权，模拟模式也一样。
 
-不带 `--device` 时列出全部 GPU。若多卡遥测超过单个回复的 64 KiB 上限，CLI 会在同一连接上获取设备清单，再按 PCI 地址逐卡读取。全部设备身份和模式核对成功后才输出结果。各条读数保留自己的采样时间。下例从模拟设备列表中选取第一块 NVIDIA 卡的完整 PCI 地址（BDF），再读取该卡。
+`isgctl [--sim] telemetry inventory [--device <BDF>]` 通过轻量 `gpu.inventory` 仅返回各卡已核验的 `binding`、`provider` 与空的 `readings: []`，不读取传感器或 DRM 连接器；不带 `--device` 时列出全部可见 GPU。`telemetry gpu` 在多卡遥测超过单个回复的 64 KiB 上限时，也会在同一连接上先取设备清单，再按 PCI 地址逐卡读取，全部设备身份和模式核对成功后才输出结果。各条读数保留自己的采样时间。下例从模拟设备列表中选取第一块 NVIDIA 卡的完整 PCI 地址（BDF），再读取该卡。
 
 ```sh
 gpu=$(isgctl --sim --json telemetry gpu | python3 -c '
@@ -57,6 +58,53 @@ isgctl --sim --json stress status --device "$gpu" --run-id "$run_id"
 isgctl --sim --json stress cancel --device "$gpu" --run-id "$run_id"
 isgctl --sim --json stress status --device "$gpu" --run-id "$run_id"
 ```
+
+若目标 GPU 在运行期间掉线（`-32005`）或同 BDF 换卡，`stress status` 与 `stress cancel` 支持附加 `--binding <JSON|@FILE|->`（例如传入 `stress start` 保存的 `@job.json`），通过 `whoami` 核对模式后直接按原绑定检索已保留的终态证据与部分已完成工作量。
+
+## 读写 NVIDIA 精确 V/F 表与 AMD 调参
+
+`isgctl` 为 `vf.read`、`vf.write`、`amd.tuning.read` 与 `amd.tuning.write` 提供原生子命令；默认先通过同连接 `gpu.inventory` 解析目标 BDF 的完整绑定并在发包前核对厂商，也支持 `--binding <INPUT>`（内联 JSON、文件路径、`@FILE` 或标准输入 `-`，接受 `GpuBinding`、`GpuObservation`、`GpuObservations` 以及对应命令的 `VfResult`／`AmdTuningState`）固定既有绑定并经 `whoami` 核对模式。命令不可同时对 `--binding` 与 `--points` 或 `--tuning` 传入 `-`；`--json` 按线缆结构单行输出，默认文本输出会对 `provider`、`uuid` 与 `source` 执行控制字符净化。
+
+```sh
+# 1. NVIDIA 精确 V/F 表（实体 NVML 返回 -32004 unsupported；模拟器支持 graphics 域读写）
+isgctl --sim vf read --device "$gpu" --domain graphics --table base
+isgctl --sim --json vf read --device "$gpu" --domain graphics --table current > vf-before.json
+isgctl --sim --json vf write --device "$gpu" --domain graphics --point 128=-15
+isgctl --sim --json vf write --device "$gpu" --points '[{"index":128,"offset_mhz":0}]'
+
+# 2. AMD OverDrive 调参（实体 amdgpu 仅支持只读 amd-tuning read；写操作仅限模拟器）
+isgctl --sim --json amd-tuning read --device 0000:7e:00.0 > amd-state.json
+isgctl --sim --json amd-tuning write --device 0000:7e:00.0 \
+    --core-min-mhz 600 --core-max-mhz 2500 --voltage-offset-mv -25 \
+    --fan-point 35=10 --fan-point 50=30 --fan-point 65=55 --fan-point 80=80 --fan-point 95=100
+isgctl --sim --json amd-tuning write --device 0000:7e:00.0 \
+    --tuning @amd-state.json --voltage-offset-mv -15
+isgctl --sim --json amd-tuning write --device 0000:7e:00.0 \
+    --tuning @amd-state.json --voltage-offset-mv -200 --clamp
+```
+
+- **`vf read`**：`isgctl [--sim] vf read --device <BDF> [--domain <graphics|memory|crossbar|system|video>] [--table <current|base>] [--binding <INPUT>]`（默认 `graphics` 与 `current`）。
+- **`vf write`**：`isgctl [--sim] vf write --device <BDF> [--domain <graphics|memory|crossbar|system|video>] (--point <INDEX=OFFSET_MHZ>... | --points <INPUT>) [--binding <INPUT>]`；`--point` 与 `--points` 互斥，接受 1 至 256 个不重复的 `0..=255` 索引，CLI 强制核验回包 `cached == false` 且每个已写索引的偏移与请求一致。
+- **`amd-tuning read`**：`isgctl [--sim] amd-tuning read --device <BDF> [--binding <INPUT>]`。
+- **`amd-tuning write`**：`isgctl [--sim] amd-tuning write --device <BDF> [--tuning <INPUT>] [--core-min-mhz <U32>] [--core-max-mhz <U32>] [--voltage-offset-mv <I32>] [--fan-point <TEMP_C=DUTY_PERCENT>]... [--clamp] [--binding <INPUT>]`。不传 `--tuning` 时四类参数必填且须提供恰好 5 个 `--fan-point`；传入 `--tuning`（`AmdTuning` 或 `AmdTuningState`）时各标量参数仅覆盖对应字段，若同时传 `--fan-point` 仍须给出全部 5 个锚点。默认严格拒绝越界或非步长对齐请求（`-32602`）并核对回包与请求完全一致；显式传 `--clamp` 时由模拟器按设备范围与步长钳位并返回实际生效设置。
+- **模拟 AMD 故障注入（仅 `--sim`）**：使用既有 `isgctl sim-inject --device 0000:7e:00.0 --fault <JSON>` 可在内存中注入 `amd_scenario`（`overdrive_clamp`、`read_unsupported`、`write_unsupported`、`device_loss`、`generation_change`、`reset`）、`amd_tuning_fault`、`amd_tuning_caps`、`temperature`、`stale` 与 `clear_faults` 等场景，完全独立于实体只读 `amdgpu-sysfs`。[AMD 模拟控制与故障注入](V04-AMD.md#simulated-controls) · [NVIDIA 精确 V/F 表](V04-NVIDIA.md)
+
+## v2 录制与离线回放
+
+`isgctl record start` 默认沿用 `--format v1`（线上省略 `"version"` 字段，与 v0.3／v0.4 守护进程和客户端完全向后兼容）。需在同一 JSONL 时间线中记录多厂商 `gpu_observations` 与独立 `stress_status` 时，显式指定 `--format v2`：
+
+```sh
+isgctl --json record start --format v2 --max-duration-secs 120 --max-bytes 4194304
+# 在录制期间执行一次或多次独立压测后停止并原子下载
+isgctl --json record stop --output "$run/v2-session.jsonl"
+# 无需守护进程即可离线查看全时间线或按游标定位
+isgctl --json record replay "$run/v2-session.jsonl"
+isgctl --json record replay "$run/v2-session.jsonl" --position-ns 0
+isgctl --json record replay "$run/v2-session.jsonl" --seek-ms 500
+```
+
+- 请求 `--format v2` 时，CLI 要求守护进程回执确认 `version == 2`（旧版守护进程拒绝未知字段并返回 `-32602`）；`record stop --output` 与 `record download` 在原子落盘前完整校验 JSONL 与版本一致性。
+- 离线 `record replay` 对 v1 文件保持原有 4 字段／6 字段 JSON 格式；对 v2 文件输出 `version: 2`、游标处的 `gpu_observations`（`captured_at_mono_ns` 与多厂商 `observations`，遇 `gap` 失效）与 `stress_runs`（每条含 `at_mono_ns`、`position_ns`、完整 `status` 与 `gap_after`，终态在后续 `gap` 后保留，非终态标记 `gap_after: true`），并在人类可读表格中分列 `VRAM (GiB/s)` 与 `INTERCONNECT (GB/s)`。[录制协议与时间线](V04-GPU-COMPUTE-SPEC.md) · [桌面离线回放](V04-GUI.md#离线回放)
 
 CLI 退出码为 0 表示本次请求收到有效响应。`termination_reason` 为 `null` 表示任务尚未结束，此时 `passed` 为 `false`。在 Vulkan 上，工作进程等待 fence 完成，读回结果并逐个与 CPU 独立计算的参考值比对。`completed_work` 统计已比对的 `u32` 数量，`data_errors` 统计其中的不匹配数。只有终止原因为 `completed`、`completed_work` 达到正数 `expected_min_work` 且 `data_errors` 为零，`passed` 才为 `true`。`cancelled`、`timed_out`、`data_mismatch` 等终态也会保留已比对的数据量。
 

@@ -250,6 +250,22 @@ pub async fn serve(socket: Option<&Path>, args: Serve) -> Result<bool, Error> {
     Ok(true)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum RecordFormat {
+    #[default]
+    V1,
+    V2,
+}
+
+impl RecordFormat {
+    fn version(self) -> u32 {
+        match self {
+            Self::V1 => RECORDING_VERSION_V1,
+            Self::V2 => RECORDING_VERSION_V2,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Record {
     /// Start a bounded JSONL recording in the daemon's private storage.
@@ -258,6 +274,9 @@ pub enum Record {
         max_duration_secs: u32,
         #[arg(long, default_value_t = RecordStartParams::default().max_bytes, value_parser = clap::value_parser!(u64).range(1..))]
         max_bytes: u64,
+        /// Recording format version (`v1` legacy default; `v2` adds GPU observations and standalone stress).
+        #[arg(long, value_enum, default_value = "v1")]
+        format: RecordFormat,
     },
     /// Stop recording and optionally download its complete JSONL to a local file.
     Stop {
@@ -293,11 +312,13 @@ impl Record {
             Self::Start {
                 max_duration_secs,
                 max_bytes,
+                format,
             } => Call::rpc(
                 "record-start",
                 RecordStartParams {
                     max_duration_secs,
                     max_bytes,
+                    version: format.version(),
                 },
                 View::Fields,
             ),
@@ -378,6 +399,32 @@ pub(crate) fn validate_reply(request: &Request, result: &Value) -> Result<(), Er
                 || (request.method == "record-stop" && r.active)
             {
                 return Err(invalid("invalid recording status"));
+            }
+            if r.version
+                .is_some_and(|v| v != RECORDING_VERSION_V1 && v != RECORDING_VERSION_V2)
+            {
+                return Err(invalid("unsupported recording format version"));
+            }
+            if request.method == "record-start" {
+                let requested = request
+                    .params
+                    .get("version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::from(RECORDING_VERSION_V1));
+                if requested == u64::from(RECORDING_VERSION_V2)
+                    && r.version != Some(RECORDING_VERSION_V2)
+                {
+                    return Err(invalid(
+                        "daemon did not confirm requested v2 recording format",
+                    ));
+                }
+                if requested == u64::from(RECORDING_VERSION_V1)
+                    && r.version.is_some_and(|v| v != RECORDING_VERSION_V1)
+                {
+                    return Err(invalid(
+                        "daemon returned unexpected recording format version",
+                    ));
+                }
             }
         }
         _ => {}
@@ -469,6 +516,145 @@ mod tests {
             vec!["accept", "--sim", "--reversible-trial-secs", "0"],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn record_start_format_defaults_to_wire_omitted_v1_and_supports_v2() {
+        for args in [
+            vec![
+                "record",
+                "start",
+                "--max-bytes",
+                "8192",
+                "--max-duration-secs",
+                "3",
+            ],
+            vec![
+                "record",
+                "start",
+                "--format",
+                "v1",
+                "--max-bytes",
+                "8192",
+                "--max-duration-secs",
+                "3",
+            ],
+        ] {
+            let cli = parse(&args).unwrap();
+            let Task::Rpc(call) = cli.command.prepare(cli.sim).unwrap() else {
+                panic!("expected rpc task");
+            };
+            assert_eq!(call.request.method, "record-start");
+            assert_eq!(
+                call.request.params,
+                serde_json::json!({"max_bytes": 8192, "max_duration_secs": 3})
+            );
+            assert!(call.request.params.get("version").is_none());
+        }
+
+        let cli = parse(&[
+            "record",
+            "start",
+            "--format",
+            "v2",
+            "--max-bytes",
+            "8192",
+            "--max-duration-secs",
+            "3",
+        ])
+        .unwrap();
+        let Task::Rpc(call) = cli.command.prepare(cli.sim).unwrap() else {
+            panic!("expected rpc task");
+        };
+        assert_eq!(call.request.method, "record-start");
+        assert_eq!(
+            call.request.params,
+            serde_json::json!({"max_bytes": 8192, "max_duration_secs": 3, "version": 2})
+        );
+
+        for invalid in ["v0", "v3", "1", "2", "json"] {
+            assert!(
+                parse(&["record", "start", "--format", invalid]).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn record_reply_validation_enforces_v2_confirmation_and_rejects_unknown_versions() {
+        let req = |method: &str, params: Value| Request {
+            jsonrpc: "2.0".into(),
+            id: 1,
+            method: method.into(),
+            params,
+        };
+        let v1_start = req("record-start", serde_json::json!({"max_bytes": 8192}));
+        let v2_start = req(
+            "record-start",
+            serde_json::json!({"max_bytes": 8192, "version": 2}),
+        );
+        let stop = req("record-stop", serde_json::json!({}));
+        let status = req("record-status", serde_json::json!({}));
+
+        assert!(validate_reply(
+            &v1_start,
+            &serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0})
+        )
+        .is_ok());
+        assert!(validate_reply(
+            &v1_start,
+            &serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0, "version": 1})
+        )
+        .is_ok());
+        for bad in [
+            serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0, "version": 2}),
+            serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0, "version": 0}),
+            serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0, "version": 3}),
+        ] {
+            assert!(matches!(
+                validate_reply(&v1_start, &bad),
+                Err(Error::Protocol(_))
+            ));
+        }
+
+        assert!(validate_reply(
+            &v2_start,
+            &serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0, "version": 2})
+        )
+        .is_ok());
+        for bad in [
+            serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0}),
+            serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0, "version": 1}),
+            serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0, "version": 0}),
+            serde_json::json!({"recording_id": 7, "active": true, "bytes": 0, "dropped": 0, "version": 3}),
+        ] {
+            assert!(matches!(
+                validate_reply(&v2_start, &bad),
+                Err(Error::Protocol(_))
+            ));
+        }
+
+        for r in [&stop, &status] {
+            assert!(validate_reply(
+                r,
+                &serde_json::json!({"recording_id": 7, "active": false, "bytes": 128, "dropped": 0})
+            )
+            .is_ok());
+            assert!(validate_reply(
+                r,
+                &serde_json::json!({"recording_id": 7, "active": false, "bytes": 128, "dropped": 0, "version": 2})
+            )
+            .is_ok());
+            for bad_version in [0_u32, 3_u32] {
+                assert!(matches!(
+                    validate_reply(
+                        r,
+                        &serde_json::json!({"recording_id": 7, "active": false, "bytes": 128, "dropped": 0, "version": bad_version})
+                    ),
+                    Err(Error::Protocol(_))
+                ));
+            }
         }
     }
 }

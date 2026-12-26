@@ -14,7 +14,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
-pub(crate) use gpu::{GpuDispatch, GpuMethod, GpuRequest, GpuResponse, GpuRoute};
+pub(crate) use gpu::{GpuDispatch, GpuMethod, GpuRequest, GpuResponse, GpuRoute, GpuScope};
 pub(crate) use monitor::Poll;
 use monitor::{Clock, Polls};
 pub use request::RpcCall;
@@ -76,7 +76,7 @@ pub struct Store {
     pending: BTreeMap<String, Pending>,
     dirty: BTreeMap<DraftKey, BTreeSet<String>>,
     outgoing: VecDeque<Queued>,
-    gpu: gpu::GpuIo,
+    gpu_lanes: [gpu::GpuIo; GpuScope::ALL.len()],
     polls: Polls,
     clock: Option<Clock>,
     virtual_clock: bool,
@@ -163,7 +163,9 @@ impl Store {
             return;
         }
         self.clear_selection();
-        self.gpu.reset_connection();
+        for lane in &mut self.gpu_lanes {
+            lane.reset_connection();
+        }
         self.devices.clear();
         self.polls = Polls::default();
         self.connection = connection;
@@ -202,19 +204,30 @@ impl Store {
                     "Connection lost. Check {target} for the outcome of pending changes."
                 ));
             }
-            if self.gpu.has_sent_write() {
-                if let Some(binding) = &self.gpu.binding {
-                    uncertain.push(format!(
-                        "The stress request for {} has an unconfirmed outcome.",
-                        binding.bdf
-                    ));
+            for scope in GpuScope::ALL {
+                let lane = &self.gpu_lanes[scope.index()];
+                if lane.has_sent_write() {
+                    if let Some(binding) = &lane.binding {
+                        let kind = match scope {
+                            GpuScope::Stress => "stress",
+                            GpuScope::AmdTuning => "AMD tuning",
+                            GpuScope::VfExact => "V/F",
+                            GpuScope::Accept => "GPU acceptance",
+                        };
+                        uncertain.push(format!(
+                            "The {kind} request for {} has an unconfirmed outcome.",
+                            binding.bdf
+                        ));
+                    }
                 }
             }
             if !uncertain.is_empty() {
                 self.uncertain_write = Some(uncertain.join(" "));
             }
             self.clear_selection();
-            self.gpu.reset_connection();
+            for lane in &mut self.gpu_lanes {
+                lane.reset_connection();
+            }
             self.devices.clear();
             self.identity = None;
             self.peer = None;
@@ -321,12 +334,10 @@ impl Store {
         if !self.connected {
             return None;
         }
-        if let Some(mut user) = self
-            .gpu
-            .outgoing
-            .pop_front()
-            .or_else(|| self.outgoing.pop_front())
-        {
+        let gpu_call = GpuScope::ALL
+            .into_iter()
+            .find_map(|scope| self.gpu_lanes[scope.index()].outgoing.pop_front());
+        if let Some(mut user) = gpu_call.or_else(|| self.outgoing.pop_front()) {
             user.readonly |= self.readonly || self.readonly_at_start;
             return Some(user);
         }
@@ -344,7 +355,9 @@ impl Store {
             return;
         }
         match work.route {
-            Route::Gpu(route) => self.gpu.complete(work.selection, *route, result, at),
+            Route::Gpu(route) => {
+                self.gpu_lanes[route.scope.index()].complete(work.selection, *route, result, at);
+            }
             _ if work.selection != self.selection => {}
             Route::Poll(poll, base) => {
                 self.poll_result(poll, base, result, at);

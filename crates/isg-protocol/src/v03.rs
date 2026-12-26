@@ -1,8 +1,20 @@
 //! Additive daemon methods and telemetry provider version 2.
 use crate::{
-    DeviceParams, EmptyParams, PciBdf, PluginStatus, Request, RpcError, Sample, TimeBasis, VfCurve,
+    DeviceParams, EmptyParams, IsgError, IsgResult, PciBdf, PluginStatus, Request, RpcError,
+    Sample, TimeBasis, VfCurve,
 };
 use serde::{Deserialize, Serialize};
+
+pub const RECORDING_VERSION_V1: u32 = 1;
+pub const RECORDING_VERSION_V2: u32 = 2;
+
+fn default_recording_version() -> u32 {
+    RECORDING_VERSION_V1
+}
+
+fn is_recording_v1(version: &u32) -> bool {
+    *version == RECORDING_VERSION_V1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -123,11 +135,16 @@ pub struct PluginPollV2 {
     pub samples: Vec<PluginSampleV2>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RecordStartParams {
     pub max_duration_secs: u32,
     pub max_bytes: u64,
+    #[serde(
+        default = "default_recording_version",
+        skip_serializing_if = "is_recording_v1"
+    )]
+    pub version: u32,
 }
 
 impl Default for RecordStartParams {
@@ -135,16 +152,19 @@ impl Default for RecordStartParams {
         Self {
             max_duration_secs: 300,
             max_bytes: 8 * 1024 * 1024,
+            version: RECORDING_VERSION_V1,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordStatus {
     pub recording_id: u64,
     pub active: bool,
     pub bytes: u64,
     pub dropped: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +225,70 @@ pub enum RecordingEvent {
     Gap {
         dropped: u64,
     },
+    GpuObservations {
+        observations: Box<crate::v04::GpuObservations>,
+    },
+    StressStatus {
+        status: Box<crate::v04::StressStatus>,
+    },
+}
+
+impl RecordingEvent {
+    pub fn min_version(&self) -> u32 {
+        match self {
+            Self::Frame { .. }
+            | Self::Safeguard { .. }
+            | Self::Scanner { .. }
+            | Self::Gap { .. } => RECORDING_VERSION_V1,
+            Self::GpuObservations { .. } | Self::StressStatus { .. } => RECORDING_VERSION_V2,
+        }
+    }
+
+    pub fn validate(&self) -> IsgResult<()> {
+        match self {
+            Self::Frame { .. } | Self::Safeguard { .. } | Self::Scanner { .. } => Ok(()),
+            Self::Gap { dropped } => {
+                if *dropped == 0 {
+                    return Err(IsgError::invalid(
+                        "recording gap must account for at least one dropped entry",
+                    ));
+                }
+                Ok(())
+            }
+            Self::GpuObservations { observations } => observations.validate(),
+            Self::StressStatus { status } => status.validate(),
+        }
+    }
+}
+
+impl RecordingLine {
+    pub fn validate(&self) -> IsgResult<()> {
+        if !matches!(self.version, RECORDING_VERSION_V1 | RECORDING_VERSION_V2) {
+            return Err(IsgError::invalid("recording version must be 1 or 2"));
+        }
+        if self.event.min_version() > self.version {
+            return Err(IsgError::invalid(
+                "recording event requires a newer recording version",
+            ));
+        }
+        self.event.validate()
+    }
+}
+
+/// Recorded GPU observations snapshot returned by offline replay queries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordedObservations {
+    pub captured_at_mono_ns: u64,
+    pub observations: crate::v04::GpuObservations,
+}
+
+/// Standalone stress run projection at an offline replay playhead position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplayedStressRun {
+    pub at_mono_ns: u64,
+    pub position_ns: u64,
+    pub status: crate::v04::StressStatus,
+    pub gap_after: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,7 +371,12 @@ impl V03Command {
             "plugin-list" => params(request).map(Self::PluginList),
             "plugin-status" => params(request).map(Self::PluginStatus),
             "plugin-register" => params(request).map(Self::PluginRegister),
-            "record-start" => params(request).map(Self::RecordStart),
+            "record-start" => params::<RecordStartParams>(request).and_then(|p| {
+                if !matches!(p.version, RECORDING_VERSION_V1 | RECORDING_VERSION_V2) {
+                    return Err(RpcError::new(-32602, "recording version must be 1 or 2"));
+                }
+                Ok(Self::RecordStart(p))
+            }),
             "record-stop" => params(request).map(Self::RecordStop),
             "record-status" => params(request).map(Self::RecordStatus),
             "record-read" => params(request).map(Self::RecordRead),

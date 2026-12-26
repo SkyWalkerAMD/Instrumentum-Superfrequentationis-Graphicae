@@ -21,6 +21,7 @@ defaults:
 
 env:
   RUST_VERSION: "1.100.1"
+  MSRV_VERSION: "1.89.0"
 
 jobs:
   rust:
@@ -58,6 +59,7 @@ jobs:
           python3 -B scripts/check-udev-rules.py packaging/udev/70-isg.rules
           python3 -B tests/test_check_udev_rules.py
           udevadm verify packaging/udev/70-isg.rules
+          python3 -B tests/test_check_physical_gpu_receipt.py
           python3 -B scripts/test-package-audit-rejections.py
           python3 -B tests/test_rehearse_release.py
       - name: Test daemon, protocol, simulator and CLI
@@ -118,6 +120,30 @@ jobs:
         run: env -u DISPLAY -u WAYLAND_DISPLAY cargo "+$RUST_VERSION" test --locked --offline -p isg-gui
       - name: Lint all targets and features
         run: cargo "+$RUST_VERSION" clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+
+  msrv:
+    name: Check MSRV 1.89.0 compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, node24
+        with:
+          persist-credentials: false
+      - name: Prepare minimal GUI build dependencies and locked crates for MSRV
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get -y install pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libgl-dev
+          rustup toolchain install "$MSRV_VERSION" --profile minimal
+          cargo "+$MSRV_VERSION" fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Check headless workspace targets with MSRV
+        run: cargo "+$MSRV_VERSION" check --locked --offline --workspace --exclude isg-gui --all-targets
+      - name: Check isg-gui targets and features with MSRV
+        run: cargo "+$MSRV_VERSION" check --locked --offline -p isg-gui --all-targets --all-features
 
   upgrade-baseline:
     name: Verify published v0.3.0/v0.4.0 packages and historical clients
@@ -528,7 +554,7 @@ jobs:
 
   assets:
     name: Verify release assets and checksums
-    needs: [rust, rocky-build, distro, gui-smoke, simulator]
+    needs: [rust, msrv, rocky-build, distro, gui-smoke, simulator]
     runs-on: ubuntu-24.04
     permissions:
       actions: read

@@ -6,16 +6,17 @@ use crate::{
 };
 use egui::{
     vec2, Align, Align2, Button, CentralPanel, Color32, ComboBox, Context, Event, FontId, Frame,
-    Key, Layout, Margin, Modifiers, Painter, Pos2, Rect, RichText, Sense, SidePanel, Stroke,
-    StrokeKind, TopBottomPanel, Ui, ViewportCommand,
+    Key, Layout, Margin, Modifiers, Painter, Pos2, Rect, RichText, ScrollArea, Sense, SidePanel,
+    Stroke, StrokeKind, TopBottomPanel, Ui, ViewportCommand,
 };
 use isg_gui::{
     client::Client,
     state::Store,
     views::{
-        dashboard::Dashboard, fan_curve::FanEditor, gpu_stress::GpuPanel, plugins::Plugins,
-        profiles::Profiles, replay::Replay, safeguard::Safeguard, scanner::ScannerView,
-        sim_panel::SimPanel, vf_curve::VfEditor,
+        accept::AcceptPanel, amd_tuning::AmdTuningPanel, dashboard::Dashboard,
+        fan_curve::FanEditor, gpu_stress::GpuPanel, plugins::Plugins, profiles::Profiles,
+        replay::Replay, safeguard::Safeguard, scanner::ScannerView, sim_panel::SimPanel,
+        vf_curve::VfEditor,
     },
     widgets,
 };
@@ -32,12 +33,14 @@ enum View {
     #[default]
     Dashboard,
     Gpu,
+    AmdTuning,
     Vf,
     Scanner,
     Fans,
     Safeguard,
     Profiles,
     Plugins,
+    Accept,
     Replay,
     Simulator,
 }
@@ -47,12 +50,14 @@ impl View {
         [
             Self::Dashboard,
             Self::Gpu,
+            Self::AmdTuning,
             Self::Vf,
             Self::Scanner,
             Self::Fans,
             Self::Safeguard,
             Self::Profiles,
             Self::Plugins,
+            Self::Accept,
             Self::Replay,
         ]
         .into_iter()
@@ -64,15 +69,21 @@ impl View {
         match self {
             Self::Dashboard => "Dashboard",
             Self::Gpu => "GPU stress",
+            Self::AmdTuning => "AMD tuning",
             Self::Vf => "V/F curve",
             Self::Scanner => "OC Scanner",
             Self::Fans => "Fan curves",
             Self::Safeguard => "Safeguard",
             Self::Profiles => "Profiles",
             Self::Plugins => "Plugins",
+            Self::Accept => "Acceptance",
             Self::Replay => "Replay",
             Self::Simulator => "Simulator",
         }
+    }
+
+    fn is_v04_scoped(self) -> bool {
+        matches!(self, Self::Gpu | Self::AmdTuning | Self::Accept)
     }
 
     fn dirty(self, store: &Store) -> bool {
@@ -97,12 +108,14 @@ pub(crate) struct Desktop {
     displayed_epoch: Option<u64>,
     dashboard: Dashboard,
     gpu: GpuPanel,
+    amd_tuning: AmdTuningPanel,
     vf: VfEditor,
     scanner: ScannerView,
     fans: FanEditor,
     safeguard: Safeguard,
     profiles: Profiles,
     plugins: Plugins,
+    accept: AcceptPanel,
     replay: Replay,
     simulator: SimPanel,
     smoke: Option<Smoke>,
@@ -139,12 +152,14 @@ impl Desktop {
             displayed_epoch: None,
             dashboard: Dashboard::default(),
             gpu: GpuPanel::default(),
+            amd_tuning: AmdTuningPanel::default(),
             vf: VfEditor::default(),
             scanner: ScannerView::default(),
             fans: FanEditor::default(),
             safeguard: Safeguard::default(),
             profiles: Profiles::default(),
             plugins: Plugins::default(),
+            accept: AcceptPanel::default(),
             replay,
             simulator: SimPanel::default(),
             smoke,
@@ -179,7 +194,7 @@ impl Desktop {
                 )
                 .show_separator_line(true)
                 .show(ctx, |ui| {
-                    if self.view == View::Gpu {
+                    if self.view.is_v04_scoped() {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(if self.store.connected {
                                 "Connected"
@@ -222,15 +237,22 @@ impl Desktop {
                         ui.weak("Check that isgd is running and that your account can open this socket. The desktop retries automatically.");
                     });
                     ui.add_space(4.0);
-                } else if live_view && self.view != View::Gpu && !self.store.notice.is_empty() {
+                } else if live_view && !self.view.is_v04_scoped() && !self.store.notice.is_empty()
+                {
                     ui.colored_label(p.warning, &self.store.notice);
                 }
                 // An input field or drag from the previous GPU must not carry into the new view.
-                let epoch = if self.view == View::Gpu { self.store.connection_epoch() }
-                    else if live_view { self.store.selection_epoch() } else { 0 };
+                let epoch = if self.view.is_v04_scoped() {
+                    self.store.connection_epoch()
+                } else if live_view {
+                    self.store.selection_epoch()
+                } else {
+                    0
+                };
                 ui.push_id((self.view.label(), epoch), |ui| match self.view {
                     View::Dashboard => self.dashboard.show(ui, &mut self.store),
                     View::Gpu => self.gpu.show(ui, &mut self.store),
+                    View::AmdTuning => self.amd_tuning.show(ui, &mut self.store),
                     View::Vf => self.vf.show(ui, &mut self.store),
                     View::Scanner => {
                         if self.scanner.show(ui, &mut self.store, &mut self.vf) {
@@ -241,6 +263,7 @@ impl Desktop {
                     View::Safeguard => self.safeguard.show(ui, &mut self.store),
                     View::Profiles => self.profiles.show(ui, &mut self.store),
                     View::Plugins => self.plugins.show(ui, &mut self.store),
+                    View::Accept => self.accept.show(ui, &mut self.store),
                     View::Replay => self.replay.show(ui),
                     View::Simulator => self.simulator.show(ui, &mut self.store),
                 });
@@ -256,6 +279,15 @@ impl Desktop {
         self.displayed_epoch = Some(self.store.selection_epoch());
         if self.view != View::Gpu {
             self.gpu.hidden();
+        }
+        if self.view != View::AmdTuning {
+            self.amd_tuning.hidden(&mut self.store);
+        }
+        if self.view != View::Vf {
+            self.vf.hidden(&mut self.store);
+        }
+        if self.view != View::Accept {
+            self.accept.hidden(&mut self.store);
         }
         if let Some(smoke) = &mut self.smoke {
             smoke.frame(ctx, &self.store);
@@ -302,11 +334,26 @@ impl Desktop {
                     ui.label(RichText::new("ISG").size(21.0).strong());
                 });
                 ui.add_space(10.0);
-                for view in View::destinations(self.store.sim_mode(), self.client.is_none()) {
-                    if navigation_row(ui, p, view, view == self.view, view.dirty(&self.store)) {
-                        self.view = view;
-                    }
-                }
+                let footer_height =
+                    ui.spacing().interact_size.y * 2.0 + ui.spacing().item_spacing.y * 2.0;
+                ScrollArea::vertical()
+                    .id_salt("isg-navigation-list")
+                    .max_height((ui.available_height() - footer_height).max(0.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for view in View::destinations(self.store.sim_mode(), self.client.is_none())
+                        {
+                            if navigation_row(
+                                ui,
+                                p,
+                                view,
+                                view == self.view,
+                                view.dirty(&self.store),
+                            ) {
+                                self.view = view;
+                            }
+                        }
+                    });
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     let menu = self.theme_menu(ui);
                     let label = ui.label(RichText::new("Appearance").small().color(p.muted));
@@ -462,6 +509,12 @@ fn nav_symbol(painter: &Painter, view: View, center: Pos2, color: Color32) {
                 line(&[(x, 5.), (x, 7.)]);
             }
         }
+        View::AmdTuning => {
+            painter.circle_stroke(center, 7.0, pen);
+            line(&[(0., 0.), (4., -4.)]);
+            painter.circle_filled(center, 1.8, color);
+            line(&[(-4., 4.), (4., 4.)]);
+        }
         View::Vf => {
             line(&[(-7., 6.), (-3., 2.), (0., 3.), (4., -4.), (8., -4.)]);
             painter.circle_filled(point(4., -4.), 2.0, color);
@@ -520,6 +573,15 @@ fn nav_symbol(painter: &Painter, view: View, center: Pos2, color: Color32) {
             ]);
             line(&[(0., 4.), (0., 8.)]);
         }
+        View::Accept => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(14., 14.)),
+                2,
+                pen,
+                StrokeKind::Middle,
+            );
+            line(&[(-4., 0.), (-1., 3.), (4., -3.)]);
+        }
         View::Replay => {
             painter.circle_stroke(center, 7.0, pen);
             line(&[(-2., -3.), (3., 0.), (-2., 3.), (-2., -3.)]);
@@ -552,16 +614,24 @@ fn editing_or_menu(ctx: &Context) -> bool {
 }
 
 fn take_shortcuts(ctx: &Context, view: View) -> Vec<Shortcut> {
-    if view == View::Gpu {
+    if view.is_v04_scoped() {
         // egui also interprets Enter as activating the focused button. A legacy
-        // shortcut or held activation key must never submit a standalone stress command.
+        // shortcut or held activation key must never submit a standalone v0.4 command.
         ctx.input_mut(|input| {
-            input.events.retain(|event| !matches!(event,
-            Event::Key { key, modifiers, repeat, .. }
-                if (modifiers.any() && matches!(key, Key::Enter | Key::Space))
-                    || (modifiers.matches_exact(Modifiers::CTRL) && matches!(key, Key::R | Key::F))
-                    || (*repeat && matches!(key, Key::Enter | Key::Space))
-        ))
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    Event::Key {
+                        key,
+                        modifiers,
+                        repeat,
+                        ..
+                    } if (modifiers.any() && matches!(key, Key::Enter | Key::Space))
+                        || (modifiers.matches_exact(Modifiers::CTRL)
+                            && matches!(key, Key::R | Key::F))
+                        || (*repeat && matches!(key, Key::Enter | Key::Space))
+                )
+            })
         });
         return Vec::new();
     }
@@ -1015,5 +1085,103 @@ mod tests {
             .commands
             .iter()
             .any(|cmd| matches!(cmd, ViewportCommand::Close)));
+    }
+
+    #[test]
+    fn amd_tuning_and_acceptance_suppress_legacy_shortcuts_and_modified_activation() {
+        for view in [View::AmdTuning, View::Accept] {
+            let ctx = Context::default();
+            let raw = RawInput {
+                events: vec![
+                    press(Key::Enter, Modifiers::CTRL),
+                    press(Key::R, Modifiers::CTRL),
+                    press(Key::F, Modifiers::CTRL),
+                    press(Key::Space, Modifiers::ALT),
+                    Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                assert!(take_shortcuts(ctx, view).is_empty());
+                assert!(!ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)));
+            });
+        }
+    }
+
+    #[test]
+    fn sidebar_opens_amd_tuning_and_acceptance_and_keeps_appearance_visible_at_min_height() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            socket: dir.path().join("absent.sock"),
+            readonly: true,
+            replay: None,
+            no_notifications: true,
+            theme: Appearance::System,
+            smoke_frames: None,
+        };
+        let mut desktop = Desktop::new(&ctx, options, theme::window_icon().into(), None);
+        assert_eq!(
+            View::destinations(true, true).collect::<Vec<_>>(),
+            [View::Replay]
+        );
+        let mut output = window(&ctx, &mut desktop, vec![]);
+        for (view, marker) in [
+            (View::AmdTuning, "AMD OverDrive tuning"),
+            (View::Accept, "GPU acceptance"),
+        ] {
+            let pos = label_position(&output, view.label()).unwrap();
+            for pressed in [true, false] {
+                output = window(
+                    &ctx,
+                    &mut desktop,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(desktop.view, view);
+            assert!(label_position(&output, marker).is_some(), "{marker}");
+        }
+        // Minimum window height (400 px) at sidebar width (920 px) must keep Appearance unclipped.
+        let min_output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 400.0))),
+                ..Default::default()
+            },
+            |ctx| desktop.render(ctx),
+        );
+        let appearance = label_position(&min_output, "Appearance").unwrap();
+        assert!((0.0..400.0).contains(&appearance.y));
+        // Default 1200x800 startup geometry shows every navigation label without scrolling.
+        let default_output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| desktop.render(ctx),
+        );
+        for label in [
+            "Dashboard",
+            "GPU stress",
+            "AMD tuning",
+            "Acceptance",
+            "Replay",
+            "Appearance",
+        ] {
+            assert!(label_position(&default_output, label).is_some(), "{label}");
+        }
     }
 }

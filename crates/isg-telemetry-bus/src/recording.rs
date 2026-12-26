@@ -4,8 +4,9 @@ mod spool;
 
 use crate::replay::{io_error, visit};
 use isg_protocol::{
-    ErrorKind, IsgError, IsgResult, RecordPage, RecordReadParams, RecordStartParams, RecordStatus,
-    RecordedSample, RecordingEvent, RecordingLine, Sample, TelemetryFrame,
+    ErrorKind, IsgError, IsgResult, Reading, RecordPage, RecordReadParams, RecordStartParams,
+    RecordStatus, RecordedSample, RecordingEvent, RecordingLine, Sample, TelemetryFrame,
+    RECORDING_VERSION_V1, RECORDING_VERSION_V2,
 };
 use spool::{gap, Spool};
 use std::collections::VecDeque;
@@ -20,8 +21,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_RECORD_PAGE: u16 = 8192;
-const QUEUE_SIZE: usize = 32;
+const QUEUE_SIZE: usize = 64;
 const MAX_SAMPLES: usize = 2048;
+const MAX_GPU_DEVICES: usize = 64;
 
 fn conflict(message: &str) -> IsgError {
     IsgError::new(ErrorKind::Conflict, message)
@@ -150,6 +152,21 @@ fn bounded_sample(s: &Sample) -> bool {
         && s.value.is_none_or(f64::is_finite)
 }
 
+fn bounded_reading(r: &Reading) -> bool {
+    let key = &r.key;
+    [
+        &key.provider,
+        &key.device_id,
+        &key.channel_id,
+        &key.metric,
+        &key.unit,
+        &r.provider_epoch,
+    ]
+    .into_iter()
+    .all(|s| s.len() <= 256)
+        && r.value.is_none_or(f64::is_finite)
+}
+
 pub(crate) fn event_fits(event: &RecordingEvent) -> bool {
     match event {
         RecordingEvent::Frame { samples, .. } => {
@@ -167,11 +184,29 @@ pub(crate) fn event_fits(event: &RecordingEvent) -> bool {
         }
         RecordingEvent::Safeguard { connector, .. } => connector.len() <= 256,
         RecordingEvent::Gap { dropped } => *dropped != 0,
+        RecordingEvent::GpuObservations { observations } => {
+            if observations.validate().is_err() || observations.devices.len() > MAX_GPU_DEVICES {
+                return false;
+            }
+            let mut total_readings = 0usize;
+            for device in &observations.devices {
+                if device.provider.len() > 256 {
+                    return false;
+                }
+                total_readings = total_readings.saturating_add(device.readings.len());
+                if total_readings > MAX_SAMPLES || !device.readings.iter().all(bounded_reading) {
+                    return false;
+                }
+            }
+            true
+        }
+        RecordingEvent::StressStatus { status } => status.validate().is_ok(),
     }
 }
 
 struct Counters {
     id: u64,
+    version: u32,
     accepting: RwLock<bool>,
     finished: AtomicBool,
     bytes: AtomicU64,
@@ -181,9 +216,10 @@ struct Counters {
 }
 
 impl Counters {
-    fn new(id: u64, bytes: u64, dropped: u64, finished: bool) -> Self {
+    fn new(id: u64, version: u32, bytes: u64, dropped: u64, finished: bool) -> Self {
         Self {
             id,
+            version,
             accepting: RwLock::new(!finished),
             finished: AtomicBool::new(finished),
             bytes: AtomicU64::new(bytes),
@@ -203,6 +239,7 @@ impl Counters {
             active,
             bytes: self.bytes.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
+            version: (self.version == RECORDING_VERSION_V2).then_some(RECORDING_VERSION_V2),
         })
     }
 
@@ -312,13 +349,14 @@ fn recover(dir: &Path) -> IsgResult<VecDeque<Session>> {
         let file = read_private_file(&file_path(dir, id, "jsonl"))?;
         let bytes = file.metadata().map_err(io_error)?.len();
         let mut dropped = 0u64;
-        visit(file, |line| {
+        let version = visit(file, |line| {
             if let RecordingEvent::Gap { dropped: n } = line.event {
                 dropped = dropped.saturating_add(n);
             }
-        })?;
+        })?
+        .unwrap_or(RECORDING_VERSION_V1);
         sessions.push_back(Session {
-            counters: Arc::new(Counters::new(id, bytes, dropped, true)),
+            counters: Arc::new(Counters::new(id, version, bytes, dropped, true)),
             worker: None,
         });
     }
@@ -347,6 +385,9 @@ impl Recorder {
     }
 
     pub fn start(&self, options: RecordStartParams) -> IsgResult<RecordStatus> {
+        if !matches!(options.version, RECORDING_VERSION_V1 | RECORDING_VERSION_V2) {
+            return Err(IsgError::invalid("recording version must be 1 or 2"));
+        }
         if !(1..=86400).contains(&options.max_duration_secs)
             || !(1024..=MAX_RECORD_BYTES).contains(&options.max_bytes)
         {
@@ -387,19 +428,25 @@ impl Recorder {
             .create_new(true)
             .open(file_path(&dir, id, "part"))
             .map_err(io_error)?;
-        let counters = Arc::new(Counters::new(id, 0, 0, false));
+        let counters = Arc::new(Counters::new(id, options.version, 0, 0, false));
         let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
         let worker_counters = counters.clone();
         let deadline = Instant::now() + Duration::from_secs(u64::from(options.max_duration_secs));
         let worker = thread::Builder::new()
             .name("isg-record".into())
             .spawn(move || {
-                let result =
-                    write_recording(file, options.max_bytes, deadline, rx, &worker_counters)
-                        .and_then(|()| {
-                            fs::rename(file_path(&dir, id, "part"), file_path(&dir, id, "jsonl"))
-                                .map_err(io_error)
-                        });
+                let result = write_recording(
+                    file,
+                    options.max_bytes,
+                    options.version,
+                    deadline,
+                    rx,
+                    &worker_counters,
+                )
+                .and_then(|()| {
+                    fs::rename(file_path(&dir, id, "part"), file_path(&dir, id, "jsonl"))
+                        .map_err(io_error)
+                });
                 *worker_counters.accepting.write().unwrap() = false;
                 if let Err(e) = result {
                     *worker_counters.failure.lock().unwrap() = Some(e);
@@ -441,7 +488,19 @@ impl Recorder {
             .map_or_else(|| Ok(idle()), |s| s.counters.status())
     }
 
-    fn submit(&self, make: impl FnOnce() -> Option<RecordingLine>) {
+    pub fn active_session(&self) -> Option<(u64, u32)> {
+        let lock = self.0.input.try_read().ok()?;
+        let input = lock.as_ref()?;
+        let accepting = input.counters.accepting.try_read().ok()?;
+        (*accepting).then_some((input.counters.id, input.counters.version))
+    }
+
+    pub fn is_recording_v2(&self) -> bool {
+        self.active_session()
+            .is_some_and(|(_, version)| version == RECORDING_VERSION_V2)
+    }
+
+    fn submit(&self, make: impl FnOnce(u32) -> Submission) {
         let Ok(lock) = self.0.input.try_read() else {
             return;
         };
@@ -455,9 +514,13 @@ impl Recorder {
         if !*accepting {
             return;
         }
-        let Some(line) = make() else {
-            stats.note_loss();
-            return;
+        let line = match make(stats.version) {
+            Submission::Line(line) => line,
+            Submission::Ignore => return,
+            Submission::Drop => {
+                stats.note_loss();
+                return;
+            }
         };
         let lost_before = stats.missing.swap(0, Ordering::AcqRel);
         if input.tx.try_send(Input { line, lost_before }).is_err() {
@@ -466,14 +529,47 @@ impl Recorder {
         }
     }
 
-    pub fn publish(&self, line: RecordingLine) {
-        self.submit(|| (line.version == 1 && event_fits(&line.event)).then_some(line));
+    pub fn publish(&self, mut line: RecordingLine) {
+        self.submit(|version| {
+            if line.validate().is_err() {
+                return Submission::Drop;
+            }
+            if line.event.min_version() > version {
+                return Submission::Ignore;
+            }
+            if line.version == RECORDING_VERSION_V1 && version == RECORDING_VERSION_V2 {
+                line.version = version;
+            }
+            if line.version == version && event_fits(&line.event) {
+                Submission::Line(line)
+            } else {
+                Submission::Drop
+            }
+        });
+    }
+
+    pub fn publish_event(&self, at_mono_ns: u64, event: RecordingEvent) {
+        self.submit(|version| {
+            if event.min_version() > version {
+                return Submission::Ignore;
+            }
+            let line = RecordingLine {
+                version,
+                at_mono_ns,
+                event,
+            };
+            if line.validate().is_ok() && event_fits(&line.event) {
+                Submission::Line(line)
+            } else {
+                Submission::Drop
+            }
+        });
     }
 
     pub fn publish_frame(&self, frame: &TelemetryFrame) {
-        self.submit(|| {
+        self.submit(|version| {
             if frame.samples.len() > MAX_SAMPLES || !frame.samples.iter().all(bounded_sample) {
-                return None;
+                return Submission::Drop;
             }
             let samples = frame
                 .samples
@@ -483,8 +579,8 @@ impl Recorder {
                     sample: sample.clone(),
                 })
                 .collect();
-            Some(RecordingLine {
-                version: 1,
+            Submission::Line(RecordingLine {
+                version,
                 at_mono_ns: frame.published_at_mono_ns,
                 event: RecordingEvent::Frame {
                     bus_epoch: frame.bus_epoch,
@@ -529,23 +625,31 @@ impl Recorder {
     }
 }
 
+enum Submission {
+    Line(RecordingLine),
+    Ignore,
+    Drop,
+}
+
 fn idle() -> RecordStatus {
     RecordStatus {
         recording_id: 0,
         active: false,
         bytes: 0,
         dropped: 0,
+        version: None,
     }
 }
 
 fn write_recording(
     file: File,
     max_bytes: u64,
+    version: u32,
     deadline: Instant,
     rx: Receiver<Input>,
     counters: &Counters,
 ) -> IsgResult<()> {
-    let mut spool = Spool::new(file, max_bytes);
+    let mut spool = Spool::new(file, max_bytes, version);
     let mut pending = 0u64;
     let mut expired = false;
     loop {
@@ -578,6 +682,7 @@ fn write_recording(
             let gap_at = spool.last_ns.saturating_add(1).min(line.at_mono_ns);
             let evicted = spool
                 .append(&gap(
+                    version,
                     if spool.bytes == 0 {
                         line.at_mono_ns
                     } else {
@@ -607,7 +712,7 @@ fn write_recording(
     pending = pending.saturating_add(counters.missing.swap(0, Ordering::AcqRel));
     if pending != 0 {
         let evicted = spool
-            .append(&gap(spool.last_ns, pending))?
+            .append(&gap(version, spool.last_ns, pending))?
             .expect("gap fits minimum capacity");
         add(&counters.dropped, evicted);
     }

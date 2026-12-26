@@ -29,6 +29,8 @@ mod scenario;
 #[cfg(target_os = "linux")]
 mod service;
 #[cfg(target_os = "linux")]
+mod sim_amd04;
+#[cfg(target_os = "linux")]
 mod stress04;
 #[cfg(target_os = "linux")]
 mod stress_physical04;

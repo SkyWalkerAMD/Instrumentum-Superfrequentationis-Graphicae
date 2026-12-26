@@ -1,3 +1,4 @@
+use super::vf_exact::VfExactSection;
 use crate::{
     state::{DraftKey, Store},
     widgets::transaction_id,
@@ -850,8 +851,17 @@ impl Session {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum VfMode {
+    #[default]
+    Scalar,
+    Exact,
+}
+
 #[derive(Default)]
 pub struct VfEditor {
+    mode: VfMode,
+    exact: VfExactSection,
     drafts: BTreeMap<DraftKey, Draft>,
     detached: Draft,
     scope: Option<(Option<DraftKey>, u64)>,
@@ -860,6 +870,10 @@ pub struct VfEditor {
 }
 
 impl VfEditor {
+    pub fn hidden(&mut self, store: &mut Store) {
+        self.exact.hidden(store);
+    }
+
     pub fn scanner_draft(&mut self, store: &mut Store) -> Option<&VfCurve> {
         let key = self.sync(store)?;
         self.drafts.get(&key).map(|draft| &draft.curve)
@@ -893,6 +907,8 @@ impl VfEditor {
         draft.scanner_job = Some(job);
         draft.revision += 1;
         draft.fit(None);
+        self.mode = VfMode::Scalar;
+        self.exact.hidden(store);
         self.session = Session::default();
         store.set_dirty("vf", true);
         true
@@ -938,6 +954,9 @@ impl VfEditor {
     }
 
     pub fn toggle_lock(&mut self, store: &mut Store) {
+        if self.mode != VfMode::Scalar {
+            return;
+        }
         let key = self.sync(store);
         let (_, draft) = self.parts(key.as_ref());
         draft.toggle_lock();
@@ -947,14 +966,16 @@ impl VfEditor {
     }
 
     pub fn apply(&mut self, store: &mut Store) {
+        if self.mode != VfMode::Scalar {
+            return;
+        }
         let key = self.sync(store);
         let (session, draft) = self.parts(key.as_ref());
         session.start_trial(store, key.as_ref(), draft);
     }
 
     pub fn show(&mut self, ui: &mut Ui, store: &mut Store) {
-        let key = self.sync(store);
-        let (session, draft) = self.parts(key.as_ref());
+        let mut scalar_key = None;
         let chart_height = (ui.available_height() * 0.45).clamp(180.0, 510.0);
         let colors = if ui.visuals().dark_mode {
             [
@@ -969,6 +990,17 @@ impl VfEditor {
         };
         egui::ScrollArea::vertical().id_salt("vf-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.heading("Voltage / frequency");
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.mode, VfMode::Scalar, "Scalar planner (v0.3)");
+                ui.selectable_value(&mut self.mode, VfMode::Exact, "Exact V/F table (v0.4)");
+            });
+            if self.mode == VfMode::Exact {
+                self.exact.show(ui, store);
+                return;
+            }
+            self.exact.hidden(store);
+            let key = self.sync(store);
+            let (session, draft) = self.parts(key.as_ref());
             ui.horizontal_wrapped(|ui| {
                 if let Some(job) = draft.scanner_job {
                     ui.strong(format!("Scanner job {job} · 256 points"));
@@ -1004,8 +1036,10 @@ impl VfEditor {
                 if let Some(text) = reason { ui.weak(text); }
             });
             if !session.trial_feedback.is_empty() { ui.label(&session.trial_feedback); }
+            scalar_key = key;
         });
-        if let Some(id) = &key {
+        if let Some(id) = &scalar_key {
+            let (session, draft) = self.parts(Some(id));
             let dirty = draft.revision != draft.submitted;
             if store.dirty("vf") != dirty {
                 store.set_dirty("vf", dirty);
@@ -1533,5 +1567,95 @@ mod tests {
         );
         assert!(chart.draft.view.center().x < center.x);
         assert_eq!(chart.draft.curve.points[53].offset_mhz, shift);
+    }
+
+    #[test]
+    fn exact_mode_toggle_disables_scalar_shortcuts_and_preserves_scalar_default() {
+        let ctx = egui::Context::default();
+        let mut store = simulator(false);
+        let mut editor = VfEditor::default();
+        assert_eq!(editor.mode, VfMode::Scalar);
+        let run = |editor: &mut VfEditor, store: &mut Store, events: Vec<Event>| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, store));
+            })
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>()
+        };
+
+        let _ = run(&mut editor, &mut store, vec![]);
+        let scalar_texts = run(&mut editor, &mut store, vec![]);
+        assert!(scalar_texts.contains_key("Scalar planner (v0.3)"));
+        assert!(scalar_texts.contains_key("Exact V/F table (v0.4)"));
+        assert!(scalar_texts.contains_key("Synthetic template · 256 points"));
+        assert!(scalar_texts.contains_key("Measured V/F table unavailable"));
+        assert!(scalar_texts.contains_key("Start watchdog trial"));
+        // Drain any scalar vf-preview call; verify zero v0.4 VfExact calls occurred in Scalar mode.
+        assert!(!store.gpu_in_flight_in(crate::state::GpuScope::VfExact));
+
+        let exact_pos = scalar_texts["Exact V/F table (v0.4)"];
+        for pressed in [true, false] {
+            run(
+                &mut editor,
+                &mut store,
+                vec![
+                    Event::PointerMoved(exact_pos),
+                    Event::PointerButton {
+                        pos: exact_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(editor.mode, VfMode::Exact);
+        assert!(store.gpu_pending_in(
+            crate::state::GpuScope::VfExact,
+            crate::state::GpuMethod::Inventory
+        ));
+
+        let key = store.draft_key().unwrap();
+        let before_lock = editor.drafts[&key].curve.lock.clone();
+        let before_rev = editor.drafts[&key].revision;
+        editor.toggle_lock(&mut store);
+        editor.apply(&mut store);
+        assert_eq!(editor.drafts[&key].curve.lock, before_lock);
+        assert_eq!(editor.drafts[&key].revision, before_rev);
+        assert!(!store.pending(TRIAL));
+
+        editor.hidden(&mut store);
+        let scalar_pos = run(&mut editor, &mut store, vec![])["Scalar planner (v0.3)"];
+        for pressed in [true, false] {
+            run(
+                &mut editor,
+                &mut store,
+                vec![
+                    Event::PointerMoved(scalar_pos),
+                    Event::PointerButton {
+                        pos: scalar_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(editor.mode, VfMode::Scalar);
+        editor.toggle_lock(&mut store);
+        assert_ne!(editor.drafts[&key].curve.lock, before_lock);
     }
 }

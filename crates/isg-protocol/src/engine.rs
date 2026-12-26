@@ -184,6 +184,17 @@ pub struct ApplyReport {
     pub required: usize,
     pub pending_confirmation: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmdSimScenario {
+    OverdriveClamp,
+    ReadUnsupported,
+    WriteUnsupported,
+    DeviceLoss,
+    GenerationChange,
+    Reset,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SimFault {
@@ -258,6 +269,18 @@ pub enum SimFault {
         default_mw: u32,
         max_mw: u32,
     },
+    AmdTuningFault {
+        #[serde(default)]
+        read: Option<crate::ErrorKind>,
+        #[serde(default)]
+        write: Option<crate::ErrorKind>,
+    },
+    AmdTuningCaps {
+        capabilities: crate::AmdTuningCaps,
+    },
+    AmdScenario {
+        scenario: AmdSimScenario,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,4 +313,133 @@ pub struct FanOwner {
     pub expected_percent: u8,
     pub previous_percent: Option<u8>,
     pub session: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AmdRange, AmdTuningCaps, Command, ErrorKind, InjectParams, Request};
+    use serde_json::{json, Value};
+
+    fn known_keys(input: &Value, typed: &Value) -> bool {
+        match input {
+            Value::Object(map) => map
+                .iter()
+                .all(|(k, v)| typed.get(k).is_some_and(|t| known_keys(v, t))),
+            Value::Array(items) => typed.as_array().is_some_and(|t| {
+                items.len() == t.len() && items.iter().zip(t).all(|(v, t)| known_keys(v, t))
+            }),
+            _ => true,
+        }
+    }
+
+    fn assert_sim_inject_wire(raw_fault: Value, expected: &SimFault) {
+        let raw_params = json!({
+            "device": "0000:7e:00.0",
+            "fault": raw_fault,
+        });
+        let req = Request {
+            jsonrpc: "2.0".into(),
+            id: 1,
+            method: "sim-inject".into(),
+            params: raw_params.clone(),
+        };
+        let Command::SimInject(parsed) = Command::decode(req).expect("decode sim-inject") else {
+            panic!("expected SimInject command");
+        };
+        assert_eq!(parsed.device.as_str(), "0000:7e:00.0");
+        assert_eq!(&parsed.fault, expected);
+        let shape = serde_json::to_value(&parsed).expect("serialize InjectParams");
+        assert!(
+            known_keys(&raw_params, &shape),
+            "known_keys rejected valid payload: raw={raw_params} shape={shape}"
+        );
+        let roundtrip: InjectParams =
+            serde_json::from_value(shape).expect("roundtrip InjectParams");
+        assert_eq!(&roundtrip.fault, expected);
+    }
+
+    #[test]
+    fn amd_sim_faults_match_known_keys_and_deny_unknown_fields() {
+        assert_sim_inject_wire(
+            json!({"kind": "amd_tuning_fault"}),
+            &SimFault::AmdTuningFault {
+                read: None,
+                write: None,
+            },
+        );
+        assert_sim_inject_wire(
+            json!({"kind": "amd_tuning_fault", "read": "unsupported"}),
+            &SimFault::AmdTuningFault {
+                read: Some(ErrorKind::Unsupported),
+                write: None,
+            },
+        );
+        assert_sim_inject_wire(
+            json!({"kind": "amd_tuning_fault", "read": null, "write": "permission"}),
+            &SimFault::AmdTuningFault {
+                read: None,
+                write: Some(ErrorKind::Permission),
+            },
+        );
+        let caps = AmdTuningCaps {
+            core_min_mhz: Some(AmdRange {
+                min: 300,
+                max: 2000,
+                step: Some(50),
+                step_origin: Some(300),
+            }),
+            core_max_mhz: Some(AmdRange {
+                min: 500,
+                max: 2200,
+                step: None,
+                step_origin: None,
+            }),
+            voltage_offset_mv: None,
+            fan_temperature_c: Some(AmdRange {
+                min: 20,
+                max: 100,
+                step: Some(1),
+                step_origin: Some(20),
+            }),
+            fan_duty_percent: Some(AmdRange {
+                min: 0,
+                max: 100,
+                step: Some(1),
+                step_origin: Some(0),
+            }),
+        };
+        assert_sim_inject_wire(
+            json!({"kind": "amd_tuning_caps", "capabilities": caps}),
+            &SimFault::AmdTuningCaps { capabilities: caps },
+        );
+        for (wire, scenario) in [
+            ("overdrive_clamp", AmdSimScenario::OverdriveClamp),
+            ("read_unsupported", AmdSimScenario::ReadUnsupported),
+            ("write_unsupported", AmdSimScenario::WriteUnsupported),
+            ("device_loss", AmdSimScenario::DeviceLoss),
+            ("generation_change", AmdSimScenario::GenerationChange),
+            ("reset", AmdSimScenario::Reset),
+        ] {
+            assert_sim_inject_wire(
+                json!({"kind": "amd_scenario", "scenario": wire}),
+                &SimFault::AmdScenario { scenario },
+            );
+        }
+
+        for invalid in [
+            json!({"device": "0000:7e:00.0", "fault": {"kind": "amd_tuning_fault", "extra": 1}}),
+            json!({"device": "0000:7e:00.0", "fault": {"kind": "amd_scenario", "scenario": "unknown"}}),
+            json!({"device": "0000:7e:00.0", "fault": {"kind": "amd_scenario", "scenario": "reset", "extra": true}}),
+            json!({"device": "0000:7e:00.0", "fault": {"kind": "amd_tuning_caps", "capabilities": {"unknown": null}}}),
+        ] {
+            let req = Request {
+                jsonrpc: "2.0".into(),
+                id: 2,
+                method: "sim-inject".into(),
+                params: invalid,
+            };
+            assert!(Command::decode(req).is_err());
+        }
+    }
 }

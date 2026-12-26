@@ -58,6 +58,30 @@ impl GpuState {
         });
     }
 
+    pub(crate) fn targets_sim_amd(&self, bdf: &PciBdf) -> bool {
+        self.sim_amd
+            .as_ref()
+            .is_some_and(|amd| amd.binding().bdf == *bdf)
+    }
+
+    pub(crate) fn sim_amd_mut(&mut self) -> Option<&mut SimAmd> {
+        self.sim_amd.as_mut()
+    }
+
+    pub(crate) fn alloc_generation(&mut self) -> IsgResult<u64> {
+        let floor = match &self.sim_amd {
+            Some(amd) => amd.binding().generation.checked_add(1).ok_or_else(|| {
+                IsgError::new(ErrorKind::Internal, "GPU binding generations exhausted")
+            })?,
+            None => 1,
+        };
+        let generation = self.next_generation.max(floor);
+        self.next_generation = generation.checked_add(1).ok_or_else(|| {
+            IsgError::new(ErrorKind::Internal, "GPU binding generations exhausted")
+        })?;
+        Ok(generation)
+    }
+
     fn nv_binding(&mut self, identity: &DeviceIdentity) -> IsgResult<GpuBinding> {
         if let Some((old, binding)) = self.nv.get(&identity.bdf) {
             if old.uuid == identity.uuid && old.generation == identity.generation {
@@ -98,7 +122,8 @@ impl Service {
 
     fn amd_bindings(&mut self) -> IsgResult<Vec<GpuBinding>> {
         match &self.gpu04.sim_amd {
-            Some(amd) => Ok(vec![amd.binding().clone()]),
+            Some(amd) if amd.is_online() => Ok(vec![amd.binding().clone()]),
+            Some(_) => Ok(Vec::new()),
             None => self.gpu04.amd.enumerate(),
         }
     }
@@ -154,7 +179,9 @@ impl Service {
                     return Err(conflict("ambiguous simulated GPU address"));
                 }
                 match &self.gpu04.sim_amd {
-                    Some(amd) if amd.binding().bdf == binding.bdf => amd.binding().clone(),
+                    Some(amd) if amd.is_online() && amd.binding().bdf == binding.bdf => {
+                        amd.binding().clone()
+                    }
                     Some(_) => return Err(missing(&binding.bdf)),
                     None => return self.gpu04.amd.verify_binding(binding),
                 }
@@ -167,6 +194,7 @@ impl Service {
     }
 
     pub(crate) fn check_stress_bindings(&mut self) {
+        let mut invalidated = false;
         for binding in self.gpu04.stress.active_bindings() {
             if let Err(e) = self.check_gpu_binding(&binding, false) {
                 if matches!(
@@ -174,8 +202,12 @@ impl Service {
                     ErrorKind::DeviceLost | ErrorKind::Conflict | ErrorKind::Stale
                 ) {
                     self.gpu04.stress.invalidate(&binding);
+                    invalidated = true;
                 }
             }
+        }
+        if invalidated {
+            self.record_v2_stress();
         }
     }
 
@@ -189,7 +221,7 @@ impl Service {
         Ok(observation)
     }
 
-    fn gpu_observations(
+    pub(crate) fn gpu_observations(
         &mut self,
         query: GpuQuery,
         read_sensors: bool,
@@ -328,18 +360,22 @@ impl Service {
                 self.check_gpu_binding(&plan.binding, plan.require_sim)?;
                 self.check_new_gpu_work(&plan.binding.bdf)?;
                 self.claim_hardware_controller()?;
-                self.gpu04
-                    .stress
-                    .start(plan, self.opts.sim)
-                    .and_then(encode)
+                self.sync_v2_recording_session();
+                let status = self.gpu04.stress.start(plan, self.opts.sim)?;
+                self.track_stress_start(&status);
+                encode(status)
             }
             V04Command::StressStatus(q) => {
                 self.require_gpu_mode(q.require_sim)?;
-                self.gpu04.stress.status(&q).and_then(encode)
+                let status = self.gpu04.stress.status(&q)?;
+                self.record_v2_stress_snapshot(&status);
+                encode(status)
             }
             V04Command::StressCancel(q) => {
                 self.require_gpu_mode(q.require_sim)?;
-                self.gpu04.stress.cancel(&q).and_then(encode)
+                let status = self.gpu04.stress.cancel(&q)?;
+                self.record_v2_stress_snapshot(&status);
+                encode(status)
             }
             V04Command::VfRead(q) => {
                 let id = self.nv_identity(&q.binding, q.require_sim)?;

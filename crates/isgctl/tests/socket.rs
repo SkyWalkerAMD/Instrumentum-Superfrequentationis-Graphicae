@@ -658,29 +658,45 @@ fn completions_include_real_subcommands_and_shell_registration() {
             "watchdog-timeout",
             "preview",
             "safeguard",
+            "amd-tuning",
+            "inventory",
+            "read",
+            "write",
         ] {
             assert!(script.contains(word), "{shell} script lacks {word}");
         }
         if shell == "bash" {
             let path = f.dir.join("isgctl.bash");
             fs::write(&path, script).unwrap();
-            let run = Command::new("bash")
-                .args([
-                    "--noprofile",
-                    "--norc",
-                    "-c",
-                    r#"source "$1"
-COMP_WORDS=(isgctl vf pre)
-COMP_CWORD=2
-_isgctl isgctl pre vf
-printf '%s\n' "${COMPREPLY[@]}""#,
-                    "completion-test",
-                ])
-                .arg(path)
+            let syntax = Command::new("bash")
+                .args(["-n"])
+                .arg(&path)
                 .output()
                 .unwrap();
-            success(&run);
-            assert_eq!(std::str::from_utf8(&run.stdout).unwrap().trim(), "preview");
+            success(&syntax);
+            for (parent, prefix, expected) in [
+                ("vf", "pre", "preview"),
+                ("vf", "r", "read"),
+                ("vf", "w", "write"),
+                ("telemetry", "i", "inventory"),
+                ("amd-tuning", "r", "read"),
+                ("amd-tuning", "w", "write"),
+            ] {
+                let cmd = format!(
+                    "source \"$1\"\nCOMP_WORDS=(isgctl {parent} {prefix})\nCOMP_CWORD=2\n_isgctl isgctl {prefix} {parent}\nprintf '%s\\n' \"${{COMPREPLY[@]}}\""
+                );
+                let run = Command::new("bash")
+                    .args(["--noprofile", "--norc", "-c", &cmd, "completion-test"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                success(&run);
+                assert_eq!(
+                    std::str::from_utf8(&run.stdout).unwrap().trim(),
+                    expected,
+                    "{parent} {prefix}"
+                );
+            }
         }
     }
     let bad = offline(&f, &["completions", "unknown", "--json"]);

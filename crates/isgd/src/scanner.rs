@@ -61,13 +61,12 @@ impl Service {
             return;
         }
         if let Ok(at_mono_ns) = self.now() {
-            self.recording.publish(RecordingLine {
-                version: 1,
+            self.publish_recorded_event(
                 at_mono_ns,
-                event: RecordingEvent::Scanner {
+                RecordingEvent::Scanner {
                     progress: Box::new(progress.clone()),
                 },
-            });
+            );
         }
         self.scan_reports.insert(
             identity.bdf.clone(),

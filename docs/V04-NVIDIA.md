@@ -1,6 +1,6 @@
 # NVIDIA observations and V/F tables in v0.4
 
-`isgctl --json telemetry gpu` lists GPUs visible to the daemon. Add `--device BDF` to select one. On a simulator connection, `isgctl --sim --json telemetry gpu --device 0000:21:00.0` reads the first modeled NVIDIA card. The equivalent read-only request on the public daemon socket is
+`isgctl --json telemetry inventory` lists GPU bindings and providers without sampling sensors; `isgctl --json telemetry gpu` reads per-device observations. Add `--device BDF` to select one. On a simulator connection, `isgctl --sim --json telemetry gpu --device 0000:21:00.0` reads the first modeled NVIDIA card. The equivalent read-only request on the public daemon socket is
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"gpu.observations","params":{"device":"0000:21:00.0","require_sim":true}}
@@ -14,8 +14,17 @@ Copy the selected entry's entire `binding` into the request. It includes `vendor
 
 | Public RPC | Parameters for the selected simulated NVIDIA GPU |
 | --- | --- |
-| `vf.read` | Send `binding`, `"domain":"graphics"`, `"table":"base"` or `"table":"current"`, and `"require_sim":true`. The read defaults are `graphics` and `current`. |
-| `vf.write` | Send `binding`, `"domain":"graphics"`, `"require_sim":true` and a `points` array. For example, `[{"index":0,"offset_mhz":15},{"index":255,"offset_mhz":-10}]` sets two absolute offsets in MHz. |
+| `vf.read` | Send `binding`, `"domain":"graphics"`, `"table":"base"` or `"table":"current"`, and `"require_sim":true`. The read defaults are `graphics` and `current`. CLI: `isgctl [--sim] vf read --device <BDF> [--domain <graphics\|memory\|crossbar\|system\|video>] [--table <current\|base>] [--binding <INPUT>]`. |
+| `vf.write` | Send `binding`, `"domain":"graphics"`, `"require_sim":true` and a `points` array. For example, `[{"index":0,"offset_mhz":15},{"index":255,"offset_mhz":-10}]` sets two absolute offsets in MHz. CLI: `isgctl [--sim] vf write --device <BDF> [--domain <graphics\|memory\|crossbar\|system\|video>] (--point <INDEX=OFFSET_MHZ>... \| --points <INPUT>) [--binding <INPUT>]`. |
+
+```sh
+isgctl --sim --json vf read --device 0000:21:00.0 --domain graphics --table base
+isgctl --sim --json vf read --device 0000:21:00.0 --domain graphics --table current
+isgctl --sim --json vf write --device 0000:21:00.0 --domain graphics --point 0=15 --point 255=-10
+isgctl --sim --json vf write --device 0000:21:00.0 --points '[{"index":0,"offset_mhz":0},{"index":255,"offset_mhz":0}]'
+```
+
+`isg-gui` also exposes exact table reads (with `source`, `cached`, `cache_age_ms`, `sampled_at_ns`, and curve/table overlay) and simulator-only sparse staging under **V/F curve → Exact V/F table (v0.4)** while keeping the v0.3 scalar planner as the default mode. [CLI walkthrough](V04-CLI.md) · [Desktop guide](V04-GUI.md)
 
 The simulator's **Base** table contains the modeled voltage and base clock at each node, with zero offsets and no lock. **Current** contains the applied offsets and lock. Each row gives voltage in millivolts (`mv`) and effective frequency in MHz as `base_mhz + offset_mhz`. Other clock domains return `unsupported`. [Request and result types](../crates/isg-protocol/src/v04/tuning.rs) · [Simulator tables](../crates/isg-sim/src/scan_device.rs)
 

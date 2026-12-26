@@ -152,15 +152,14 @@ impl Service {
         ceiling_mw: Option<u32>,
         message: String,
     ) {
-        self.recording.publish(RecordingLine {
-            version: 1,
+        self.publish_recorded_event(
             at_mono_ns,
-            event: RecordingEvent::Safeguard {
+            RecordingEvent::Safeguard {
                 device: bdf.clone(),
                 connector: connector.into(),
                 ceiling_mw,
             },
-        });
+        );
         self.guard_journals.entry(bdf.clone()).or_default().push(
             GuardEvent {
                 at_mono_ns,

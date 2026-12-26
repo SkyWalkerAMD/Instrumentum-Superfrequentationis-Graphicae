@@ -6,6 +6,7 @@
 
 ```sh
 isgctl --json whoami
+isgctl --sim telemetry inventory
 isgctl --sim telemetry gpu
 ```
 
@@ -13,6 +14,7 @@ Choose a full PCI address (BDF) from that list. The command below uses an exampl
 
 ```sh
 BDF=0000:01:00.0
+isgctl --sim --json telemetry inventory --device "$BDF"
 isgctl --sim --json telemetry gpu --device "$BDF"
 ```
 
@@ -29,7 +31,15 @@ The binding contains `vendor`, `bdf`, `generation` and an optional `uuid`. Redis
 | `vf.read`, `vf.write` | NVIDIA binding. Reads require read access. Writes require the same write credentials, a writable GPU and no scanner or trial reservation on that card. The simulator supports the exact graphics V/F point table. The physical adapter reports this operation as unsupported. |
 | `amd.tuning.read`, `amd.tuning.write` | AMD binding. Reads require read access. A complete physical tuning result requires verified absolute core minimum and maximum clocks, a signed voltage offset with known units, and five fan anchors. Use `gpu.observations` for individually available values. Writes require the same write credentials. The simulator validates the whole candidate against the card's capabilities. Physical writes report unsupported. |
 
-`isgd --vf-cache-ms 2000` sets the maximum age of a cached NVIDIA Current table to the default two seconds. Set `--vf-cache-ms 0` to fetch every time. Base reads and write verification fetch fresh data. Inspect `cached`, `cache_age_ms` and `sampled_at_ns` on a read. [NVIDIA V/F tables](V04-NVIDIA.md) · [AMD tuning](V04-AMD.md)
+`isgd --vf-cache-ms 2000` sets the maximum age of a cached NVIDIA Current table to the default two seconds. Set `--vf-cache-ms 0` to fetch every time. Base reads and write verification fetch fresh data. Inspect `cached`, `cache_age_ms` and `sampled_at_ns` on a read. Operators can drive all nine v0.4 RPCs directly through `isgctl` (`telemetry inventory`, `telemetry gpu`, `stress start|status|cancel`, `vf read|write`, and `amd-tuning read|write`) as well as `isg-gui`. [NVIDIA V/F tables](V04-NVIDIA.md) · [AMD tuning](V04-AMD.md) · [CLI walkthrough](V04-CLI.md)
+
+## Recording format v1 and v2
+
+`record-start` defaults to `RecordingLine` format `version: 1` (omitting `"version"` on the wire) to remain byte-compatible with v0.3/v0.4 daemons and clients; during a v1 recording, v2 events are ignored silently with `dropped == 0`. Opting into `version: 2` via `isgctl record start --format v2` records multi-vendor `gpu_observations` (`nvml`, `amdgpu-sysfs`, `drm-sysfs`, `sim.nvml`, `sim-amdgpu`) and standalone `stress_status` transitions alongside legacy frames, Safeguard+, scanner, and gap lines on a single monotonic recording clock domain owned by `ipc::worker`, and flushes pending stress snapshots before `record-stop` closes the spool. Ring-buffer rotation emits matching v2 `gap` markers, and spool recovery restores the recorded format version. [Recording and replay protocol](V04-GPU-COMPUTE-SPEC.md)
+
+## Simulated AMD fault injection (`--sim` only)
+
+On a simulated daemon (`isgd --sim`), `sim-inject --device 0000:7e:00.0 --fault <JSON>` routes AMD-supported `SimFault` payloads directly to the in-memory `sim-amdgpu` fixture, even when the NVML `isg-sim` companion process is offline. Supported faults include `amd_scenario` (`overdrive_clamp`, `read_unsupported`, `write_unsupported`, `device_loss`, `generation_change`, `reset`), `amd_tuning_fault`, `amd_tuning_caps`, `lose_device`, `reconnect`, `replace_device`, `temperature`, `stale`, and `clear_faults`. Injecting `device_loss` or `generation_change` immediately revalidates active stress bindings (`device_lost` on an active run, `-32005` while offline, `-32010` on stale bindings after reconnect). Non-admin callers are rejected with `-32003`, hardware daemons reject `sim-inject` with `-32004`, and NVML devices reject AMD-only fault variants with `-32004`; physical `amdgpu-sysfs` stays strictly read-only. [AMD simulated controls and faults](V04-AMD.md#simulated-controls)
 
 ## Start, observe and cancel independent stress
 

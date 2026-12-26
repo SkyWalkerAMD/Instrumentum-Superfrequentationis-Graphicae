@@ -24,7 +24,7 @@ pub struct Cli {
     /// Emit the result as JSON. Watch emits one telemetry frame per line.
     #[arg(long, global = true)]
     pub json: bool,
-    /// Require the simulator for GPU telemetry, stress commands or acceptance.
+    /// Require the simulator for v0.4 GPU telemetry, stress, V/F, AMD tuning or acceptance.
     #[arg(long, global = true)]
     pub sim: bool,
     #[command(subcommand)]
@@ -33,12 +33,15 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// Read observations from GPU telemetry providers.
+    /// Read inventory or observations from GPU telemetry providers.
     #[command(subcommand)]
     Telemetry(crate::args_v04::Telemetry),
     /// Start, inspect or cancel an independent GPU stress run.
     #[command(subcommand)]
-    Stress(crate::args_v04::Command),
+    Stress(crate::args_v04::Stress),
+    /// Read or write AMD OverDrive tuning settings on a bound GPU.
+    #[command(subcommand)]
+    AmdTuning(crate::args_v04::AmdTuning),
     /// Verify a connected GPU and produce a sanitized, reversible acceptance report.
     Accept(crate::v03::AcceptArgs),
     /// Start, observe or cancel a scan, or try its validated curve.
@@ -102,7 +105,7 @@ pub enum Action {
         #[arg(long, value_name = "BDF")]
         device: PciBdf,
     },
-    /// Edit a V/F draft, approximate it for a GPU, or try the resulting plan.
+    /// Read or write exact v0.4 V/F tables, or edit, approximate and try offline curves.
     #[command(subcommand)]
     Vf(Vf),
     /// Inspect or control individual fan channels.
@@ -157,6 +160,10 @@ pub enum CompletionShell {
 
 #[derive(Subcommand)]
 pub enum Vf {
+    /// Read the current or base exact V/F table from a bound NVIDIA GPU.
+    Read(crate::args_v04::VfReadArgs),
+    /// Write per-point V/F offsets to a bound NVIDIA GPU and read back the updated table.
+    Write(crate::args_v04::VfWriteArgs),
     /// Transform an offline curve. Redirect the JSON result to save the new draft.
     Edit {
         /// VfCurve as inline JSON, a file, @FILE, or - for stdin.
@@ -400,14 +407,16 @@ impl Call {
 impl Action {
     pub fn prepare(self, require_sim: bool) -> Result<Task, String> {
         match self {
-            Self::Telemetry(crate::args_v04::Telemetry::Gpu { device }) => {
-                Ok(Task::V04(crate::args_v04::Command::Observations { device }))
-            }
-            Self::Stress(command) => Ok(Task::V04(command)),
+            Self::Telemetry(telemetry) => telemetry.prepare().map(Task::V04),
+            Self::Stress(stress) => stress.prepare().map(Task::V04),
+            Self::AmdTuning(tuning) => tuning.prepare(require_sim).map(Task::V04),
+            Self::Vf(Vf::Read(args)) => args.prepare(require_sim).map(Task::V04),
+            Self::Vf(Vf::Write(args)) => args.prepare(require_sim).map(Task::V04),
             Self::Accept(options) => options.options(require_sim).map(Task::Accept),
-            _ if require_sim => {
-                Err("--sim is supported for telemetry gpu, stress and accept".into())
-            }
+            _ if require_sim => Err(
+                "--sim is supported for telemetry, stress, amd-tuning, vf read/write and accept"
+                    .into(),
+            ),
             Self::Scan(scan) => scan.prepare(),
             Self::Plugin(plugin) => plugin.prepare(),
             Self::Record(record) => record.prepare(),
@@ -538,6 +547,8 @@ impl Action {
 impl Vf {
     fn call(self) -> Result<Task, String> {
         let (params, view) = match self {
+            Self::Read(args) => return args.prepare(false).map(Task::V04),
+            Self::Write(args) => return args.prepare(false).map(Task::V04),
             Self::Edit {
                 curve,
                 edit,

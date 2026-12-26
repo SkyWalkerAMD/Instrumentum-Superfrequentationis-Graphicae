@@ -1,5 +1,9 @@
 use crate::{sample_is_fresh, MAX_RECORD_BYTES};
-use isg_protocol::{ErrorKind, IsgError, IsgResult, RecordingEvent, RecordingLine, TelemetryFrame};
+use isg_protocol::{
+    ErrorKind, IsgError, IsgResult, RecordedObservations, RecordingEvent, RecordingLine,
+    ReplayedStressRun, TelemetryFrame, RECORDING_VERSION_V1,
+};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -29,12 +33,13 @@ pub(crate) fn open_regular(path: &Path) -> IsgResult<File> {
     Ok(file)
 }
 
-pub(crate) fn visit(file: File, mut accept: impl FnMut(RecordingLine)) -> IsgResult<()> {
+pub(crate) fn visit(file: File, mut accept: impl FnMut(RecordingLine)) -> IsgResult<Option<u32>> {
     let mut reader = BufReader::new(file);
     let mut row = Vec::new();
     let mut bytes = 0;
     let mut count = 0;
     let mut clock = 0;
+    let mut file_version = None;
     loop {
         row.clear();
         let n = (&mut reader)
@@ -42,7 +47,7 @@ pub(crate) fn visit(file: File, mut accept: impl FnMut(RecordingLine)) -> IsgRes
             .read_until(b'\n', &mut row)
             .map_err(io_error)?;
         if n == 0 {
-            return Ok(());
+            return Ok(file_version);
         }
         bytes += n as u64;
         count += 1;
@@ -58,10 +63,20 @@ pub(crate) fn visit(file: File, mut accept: impl FnMut(RecordingLine)) -> IsgRes
             isg_protocol::parse_json(&row, 16).map_err(|e| IsgError::invalid(e.to_string()))?;
         let line: RecordingLine =
             serde_json::from_value(parsed).map_err(|e| IsgError::invalid(e.to_string()))?;
-        if line.version != 1 || line.at_mono_ns < clock {
+        if line.at_mono_ns < clock {
             return Err(IsgError::invalid(
                 "invalid recording version or regressing clock",
             ));
+        }
+        line.validate()?;
+        match file_version {
+            None => file_version = Some(line.version),
+            Some(expected) if expected != line.version => {
+                return Err(IsgError::invalid(
+                    "recording mixes incompatible format versions",
+                ));
+            }
+            Some(_) => {}
         }
         clock = line.at_mono_ns;
         if !crate::recording::event_fits(&line.event) {
@@ -76,27 +91,53 @@ pub(crate) fn visit(file: File, mut accept: impl FnMut(RecordingLine)) -> IsgRes
 /// Local, read-only timeline. Its times are always in the recorded clock domain.
 #[derive(Debug)]
 pub struct Replay {
+    version: u32,
     lines: Vec<RecordingLine>,
     // A gap invalidates the preceding snapshot. Index both for cheap random access.
     frames_and_gaps: Vec<usize>,
+    observations_and_gaps: Vec<usize>,
+    stress_events: Vec<usize>,
+    gaps: Vec<usize>,
 }
 
 impl Replay {
     pub fn open(path: impl AsRef<Path>) -> IsgResult<Self> {
         let mut timeline = Self {
+            version: RECORDING_VERSION_V1,
             lines: Vec::new(),
             frames_and_gaps: Vec::new(),
+            observations_and_gaps: Vec::new(),
+            stress_events: Vec::new(),
+            gaps: Vec::new(),
         };
-        visit(open_regular(path.as_ref())?, |line| {
-            if matches!(
-                line.event,
-                RecordingEvent::Frame { .. } | RecordingEvent::Gap { .. }
-            ) {
-                timeline.frames_and_gaps.push(timeline.lines.len());
+        let detected = visit(open_regular(path.as_ref())?, |line| {
+            let index = timeline.lines.len();
+            match line.event {
+                RecordingEvent::Frame { .. } => {
+                    timeline.frames_and_gaps.push(index);
+                }
+                RecordingEvent::GpuObservations { .. } => {
+                    timeline.observations_and_gaps.push(index);
+                }
+                RecordingEvent::StressStatus { .. } => {
+                    timeline.stress_events.push(index);
+                }
+                RecordingEvent::Gap { .. } => {
+                    timeline.frames_and_gaps.push(index);
+                    timeline.observations_and_gaps.push(index);
+                    timeline.gaps.push(index);
+                }
+                RecordingEvent::Safeguard { .. } | RecordingEvent::Scanner { .. } => {}
             }
             timeline.lines.push(line);
         })?;
+        timeline.version = detected.unwrap_or(RECORDING_VERSION_V1);
         Ok(timeline)
+    }
+
+    /// Format version of this recording (`1` for v1 or empty files, `2` for v2).
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     pub fn entries(&self) -> &[RecordingLine] {
@@ -110,8 +151,18 @@ impl Replay {
             .map_or(0, |(end, start)| end.at_mono_ns - start.at_mono_ns)
     }
 
+    /// Source monotonic timestamp of the first entry, if the recording is non-empty.
+    pub fn start_mono_ns(&self) -> Option<u64> {
+        self.lines.first().map(|line| line.at_mono_ns)
+    }
+
     fn timestamp(&self, position_ns: u64) -> Option<u64> {
         Some(self.lines.first()?.at_mono_ns + position_ns.min(self.duration_ns()))
+    }
+
+    /// Clamped source monotonic timestamp for a relative playhead `position_ns`.
+    pub fn cursor_mono_ns(&self, position_ns: u64) -> Option<u64> {
+        self.timestamp(position_ns)
     }
 
     /// Latest entry through the clamped playhead. Ties follow original file order.
@@ -154,5 +205,91 @@ impl Replay {
             published_at_mono_ns: line.at_mono_ns,
             samples,
         })
+    }
+
+    /// Latest GPU observations snapshot through `position_ns`, invalidated by any intervening `Gap`.
+    pub fn observations_at(&self, position_ns: u64) -> Option<RecordedObservations> {
+        let at = self.timestamp(position_ns)?;
+        let upper = self
+            .observations_and_gaps
+            .partition_point(|&index| self.lines[index].at_mono_ns <= at);
+        let line = self
+            .lines
+            .get(*self.observations_and_gaps.get(upper.checked_sub(1)?)?)?;
+        let RecordingEvent::GpuObservations { observations } = &line.event else {
+            return None;
+        };
+        Some(RecordedObservations {
+            captured_at_mono_ns: line.at_mono_ns,
+            observations: (**observations).clone(),
+        })
+    }
+
+    /// Latest state for every standalone stress run observed through `position_ns`.
+    /// Non-terminal runs followed by an intervening `Gap` through `position_ns` set
+    /// `gap_after = true`; terminal verdicts persist across later gaps.
+    pub fn stress_runs_at(&self, position_ns: u64) -> Vec<ReplayedStressRun> {
+        let (Some(start), Some(at)) = (self.start_mono_ns(), self.timestamp(position_ns)) else {
+            return Vec::new();
+        };
+        let stress_upper = self
+            .stress_events
+            .partition_point(|&index| self.lines[index].at_mono_ns <= at);
+        if stress_upper == 0 {
+            return Vec::new();
+        }
+        let gap_upper = self
+            .gaps
+            .partition_point(|&index| self.lines[index].at_mono_ns <= at);
+        let last_gap_index = gap_upper.checked_sub(1).map(|pos| self.gaps[pos]);
+
+        let mut latest: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        for &line_index in &self.stress_events[..stress_upper] {
+            if let RecordingEvent::StressStatus { status } = &self.lines[line_index].event {
+                latest
+                    .entry(status.run_id)
+                    .and_modify(|(_, last)| *last = line_index)
+                    .or_insert((line_index, line_index));
+            }
+        }
+        let mut ordered: Vec<(usize, usize)> = latest.into_values().collect();
+        ordered.sort_unstable_by_key(|&(first, _)| first);
+        ordered
+            .into_iter()
+            .filter_map(|(_, line_index)| {
+                let line = &self.lines[line_index];
+                let RecordingEvent::StressStatus { status } = &line.event else {
+                    return None;
+                };
+                let gap_after = status.termination_reason.is_none()
+                    && last_gap_index.is_some_and(|gap_index| gap_index > line_index);
+                Some(ReplayedStressRun {
+                    at_mono_ns: line.at_mono_ns,
+                    position_ns: line.at_mono_ns - start,
+                    status: (**status).clone(),
+                    gap_after,
+                })
+            })
+            .collect()
+    }
+
+    /// Relative playhead positions (`position_ns` from `start_mono_ns`) of all
+    /// `StressStatus` entries in file order, for timeline markers and click-to-seek.
+    pub fn stress_event_positions(&self) -> Vec<u64> {
+        let Some(start) = self.start_mono_ns() else {
+            return Vec::new();
+        };
+        self.stress_events
+            .iter()
+            .map(|&index| self.lines[index].at_mono_ns - start)
+            .collect()
+    }
+
+    /// Source monotonic timestamps (`at_mono_ns`) of all `StressStatus` entries in file order.
+    pub fn stress_event_timestamps(&self) -> Vec<u64> {
+        self.stress_events
+            .iter()
+            .map(|&index| self.lines[index].at_mono_ns)
+            .collect()
     }
 }

@@ -81,14 +81,14 @@ fn request(
     method: Method,
     admin: bool,
     reply: Reply,
-) {
+) -> bool {
     if method.requires_write() {
         if !admin {
             let _ = reply.send(Err(IsgError::new(
                 ErrorKind::Permission,
                 "root or isg-admin membership required",
             )));
-            return;
+            return false;
         }
         if job.is_some() {
             match &method {
@@ -109,7 +109,7 @@ fn request(
                 ) => {}
                 _ => {
                     let _ = reply.send(Err(conflict("a simulated scenario is already running")));
-                    return;
+                    return false;
                 }
             }
         }
@@ -126,8 +126,17 @@ fn request(
             V03Command::PluginStatus(p) => service.plugin_status(&p.provider).and_then(encode),
             V03Command::PluginRegister(p) => service.plugin_register(&p.provider).and_then(encode),
             c => {
+                match &c {
+                    V03Command::RecordStart(p) if p.version == RECORDING_VERSION_V2 => {
+                        service.note_v2_record_start();
+                    }
+                    V03Command::RecordStop(_) => {
+                        service.flush_v2_recording();
+                    }
+                    _ => {}
+                }
                 service.recording.submit(c, reply);
-                return;
+                return false;
             }
         },
         Method::Desktop(c) => match c {
@@ -141,18 +150,20 @@ fn request(
             }
             DesktopCommand::TelemetryDelta(p) => {
                 let _ = reply.send(service.delta_snapshot(p.device).map(Answer::Snapshot));
-                return;
+                return false;
             }
             DesktopCommand::SimScenario(p) => match ScenarioRun::start(service, p) {
                 Ok(run) => {
                     *job = Some(ScenarioJob { run, reply });
-                    return;
+                    return false;
                 }
                 Err(e) => Err(e),
             },
         },
     };
+    let ok = result.is_ok();
     let _ = reply.send(result.map(Answer::Json));
+    ok
 }
 
 pub(crate) fn worker(
@@ -173,16 +184,16 @@ pub(crate) fn worker(
     let mut last_poll_error = None;
     let mut scenario: Option<ScenarioJob> = None;
     while let Some(msg) = rx.blocking_recv() {
-        let acquired_frame = match &msg {
-            Work::Poll(_) | Work::Plugin(_) | Work::Sleep(..) => true,
-            Work::Request(cmd, ..) => {
-                matches!(cmd.as_ref(), Method::Existing(Command::SimInject(_)))
-            }
-            _ => false,
-        };
+        let mut acquired_frame = matches!(&msg, Work::Poll(_) | Work::Plugin(_) | Work::Sleep(..));
+        let mut record_v2_poll = matches!(&msg, Work::Poll(_));
         match msg {
             Work::Request(cmd, admin, reply) => {
-                request(&mut service, &mut scenario, *cmd, admin, reply);
+                let is_sim_inject = matches!(cmd.as_ref(), Method::Existing(Command::SimInject(_)));
+                let ok = request(&mut service, &mut scenario, *cmd, admin, reply);
+                if is_sim_inject && ok {
+                    acquired_frame = true;
+                    record_v2_poll = true;
+                }
             }
             Work::ScanStep(reply) => {
                 service.step_scans();
@@ -218,7 +229,11 @@ pub(crate) fn worker(
                         job.finish(&mut service, Err(conflict("scenario interrupted by sleep")));
                     }
                 }
-                let _ = reply.send(service.transition(s));
+                let result = service.transition(s);
+                if s {
+                    service.record_v2_stress();
+                }
+                let _ = reply.send(result);
             }
             Work::Plugin(event) => {
                 if !service.sleeping {
@@ -242,6 +257,7 @@ pub(crate) fn worker(
                     );
                 }
                 let result = service.reload();
+                service.record_v2_stress();
                 if result.is_ok() {
                     service.plugins = registry;
                 }
@@ -255,6 +271,7 @@ pub(crate) fn worker(
                     );
                 }
                 let result = service.cleanup();
+                service.flush_v2_recording_for_shutdown();
                 let _ = reply.send(result);
                 return;
             }
@@ -265,7 +282,7 @@ pub(crate) fn worker(
         }
         if let Ok(frame) = service.snapshot() {
             if acquired_frame {
-                service.recording.publish_frame(&frame);
+                service.publish_recorded_frame(&frame);
             }
             let devices = service
                 .caps
@@ -277,6 +294,9 @@ pub(crate) fn worker(
                 devices,
                 virtual_clock: service.opts.sim,
             })));
+        }
+        if record_v2_poll {
+            service.record_v2_tick();
         }
     }
     if let Err(e) = service.cleanup() {

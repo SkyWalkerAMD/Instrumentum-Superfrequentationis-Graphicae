@@ -200,10 +200,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 let Some(binding) = route.operation.binding() else {
                     return Ok(Err(RpcError::new(
                         -32010,
-                        "A stress write requires a GPU binding.",
+                        "A GPU write requires a GPU binding.",
                     )));
                 };
                 let check = GpuRoute {
+                    scope: route.scope,
                     operation: GpuRequest::Observation(binding.clone()),
                     simulated: route.simulated,
                     dispatch: GpuDispatch::default(),
@@ -376,3 +377,249 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod v04_write_tests {
+    use super::*;
+    use crate::state::{GpuMethod, GpuResponse, GpuScope, Store};
+    use isg_protocol::{
+        AmdFanAnchor, AmdRange, AmdTuning, AmdTuningCaps, AmdTuningState, AmdTuningWrite,
+        GpuBinding, GpuVendor, VfAdjustment, VfCurve, VfDomain, VfLock, VfPoint, VfResult, VfTable,
+        VfWrite,
+    };
+
+    const AMD_BDF: &str = "0000:7e:00.0";
+    const NV_BDF: &str = "0000:21:00.0";
+
+    fn admin(sim: bool) -> WhoAmI {
+        WhoAmI {
+            can_write: true,
+            effective_role: EffectiveRole::Administrator,
+            sim_mode: sim,
+        }
+    }
+
+    async fn read_req<S: AsyncRead + Unpin>(peer: &mut S) -> Request {
+        serde_json::from_slice(&read_frame(peer).await.unwrap().expect("request frame")).unwrap()
+    }
+
+    fn amd_tuning_state(binding: &GpuBinding) -> AmdTuningState {
+        let range = |min, max, step, origin| AmdRange {
+            min,
+            max,
+            step: Some(step),
+            step_origin: Some(origin),
+        };
+        AmdTuningState {
+            binding: binding.clone(),
+            simulated: true,
+            capabilities: AmdTuningCaps {
+                core_min_mhz: Some(range(300, 2500, 25, 300)),
+                core_max_mhz: Some(range(500, 3000, 25, 500)),
+                voltage_offset_mv: Some(range(-150, 50, 5, 0)),
+                fan_temperature_c: Some(range(20, 100, 1, 20)),
+                fan_duty_percent: Some(range(0, 100, 1, 0)),
+            },
+            tuning: AmdTuning {
+                core_min_mhz: 500,
+                core_max_mhz: 2400,
+                voltage_offset_mv: -25,
+                fan_curve: [(35, 0), (50, 25), (65, 50), (80, 75), (95, 100)].map(
+                    |(temperature_c, duty_percent)| AmdFanAnchor {
+                        temperature_c,
+                        duty_percent,
+                    },
+                ),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn amd_tuning_write_runs_observation_binding_preflight_before_socket_write() {
+        for observed_generation in [7, 8] {
+            let mut store = Store::new(false);
+            store.online(1, Ok(admin(true)));
+            let binding = GpuBinding {
+                bdf: AMD_BDF.parse().unwrap(),
+                uuid: Some("SIM-AMD-7E00".into()),
+                generation: 7,
+                vendor: GpuVendor::Amd,
+            };
+            store.select_gpu_in(GpuScope::AmdTuning, Some(&binding));
+            let state = amd_tuning_state(&binding);
+            let write = AmdTuningWrite {
+                binding: binding.clone(),
+                require_sim: true,
+                tuning: state.tuning.clone(),
+                clamp: false,
+            };
+            let dispatch = store
+                .request_gpu_in(
+                    GpuScope::AmdTuning,
+                    GpuRequest::AmdTuningWrite(write.clone()),
+                )
+                .unwrap();
+            let command = store.next_call(Instant::now()).unwrap();
+            let (socket, mut peer) = tokio::io::duplex(8192);
+            let client = async {
+                let mut wire = Wire {
+                    stream: socket,
+                    next_id: 1,
+                };
+                wire.dispatch(&command, Some(&admin(true))).await.unwrap()
+            };
+            let daemon = async {
+                let check = read_req(&mut peer).await;
+                assert_eq!(check.method, "gpu.observations");
+                assert_eq!(
+                    check.params,
+                    json!({"device": AMD_BDF, "require_sim": true})
+                );
+                let observed = GpuBinding {
+                    generation: observed_generation,
+                    ..binding
+                };
+                write_frame(
+                    &mut peer,
+                    &Response::ok(
+                        check.id,
+                        json!({
+                            "simulated": true,
+                            "devices": [{"binding": observed, "provider": "sim-amdgpu", "readings": []}]
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                if observed_generation != 7 {
+                    assert!(read_frame(&mut peer).await.unwrap().is_none());
+                } else {
+                    let req = read_req(&mut peer).await;
+                    assert_eq!(req.method, "amd.tuning.write");
+                    assert_eq!(req.params, json!(write));
+                    write_frame(&mut peer, &Response::ok(req.id, json!(state)))
+                        .await
+                        .unwrap();
+                }
+            };
+            let (reply, ()) = timeout(Duration::from_secs(3), async {
+                tokio::join!(client, daemon)
+            })
+            .await
+            .unwrap();
+            assert_eq!(dispatch.attempted(), observed_generation == 7);
+            if observed_generation == 7 {
+                store.complete(command, reply, Instant::now());
+                assert!(matches!(
+                    store.take_gpu_reply_in(GpuScope::AmdTuning, GpuMethod::AmdTuningWrite),
+                    Some(Ok(GpuResponse::AmdTuning(returned))) if returned.tuning == state.tuning
+                ));
+            } else {
+                assert_eq!(reply.unwrap_err().code, -32010);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn vf_write_runs_observation_binding_preflight_before_socket_write() {
+        for observed_generation in [4, 5] {
+            let mut store = Store::new(false);
+            store.online(1, Ok(admin(true)));
+            let binding = GpuBinding {
+                bdf: NV_BDF.parse().unwrap(),
+                uuid: Some("GPU-NV-1".into()),
+                generation: 4,
+                vendor: GpuVendor::Nvidia,
+            };
+            store.select_gpu_in(GpuScope::VfExact, Some(&binding));
+            let write = VfWrite {
+                binding: binding.clone(),
+                domain: VfDomain::Graphics,
+                points: vec![VfAdjustment {
+                    index: 2,
+                    offset_mhz: 45,
+                }],
+                require_sim: true,
+            };
+            let dispatch = store
+                .request_gpu_in(GpuScope::VfExact, GpuRequest::VfWrite(write.clone()))
+                .unwrap();
+            let command = store.next_call(Instant::now()).unwrap();
+            let result = VfResult {
+                binding: binding.clone(),
+                simulated: true,
+                domain: VfDomain::Graphics,
+                table: VfTable::Current,
+                curve: VfCurve {
+                    points: (0..4)
+                        .map(|i| VfPoint {
+                            mv: 750.0 + 10.0 * i as f64,
+                            base_mhz: 1200.0 + 15.0 * i as f64,
+                            offset_mhz: if i == 2 { 45.0 } else { 0.0 },
+                        })
+                        .collect(),
+                    lock: VfLock::None,
+                },
+                sampled_at_ns: 99,
+                cache_age_ms: 0,
+                cached: false,
+                source: "sim.nvidia.graphics.current".into(),
+            };
+            let (socket, mut peer) = tokio::io::duplex(8192);
+            let client = async {
+                let mut wire = Wire {
+                    stream: socket,
+                    next_id: 1,
+                };
+                wire.dispatch(&command, Some(&admin(true))).await.unwrap()
+            };
+            let daemon = async {
+                let check = read_req(&mut peer).await;
+                assert_eq!(check.method, "gpu.observations");
+                assert_eq!(check.params, json!({"device": NV_BDF, "require_sim": true}));
+                let observed = GpuBinding {
+                    generation: observed_generation,
+                    ..binding
+                };
+                write_frame(
+                    &mut peer,
+                    &Response::ok(
+                        check.id,
+                        json!({
+                            "simulated": true,
+                            "devices": [{"binding": observed, "provider": "sim.nvml", "readings": []}]
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                if observed_generation != 4 {
+                    assert!(read_frame(&mut peer).await.unwrap().is_none());
+                } else {
+                    let req = read_req(&mut peer).await;
+                    assert_eq!(req.method, "vf.write");
+                    assert_eq!(req.params, json!(write));
+                    write_frame(&mut peer, &Response::ok(req.id, json!(result)))
+                        .await
+                        .unwrap();
+                }
+            };
+            let (reply, ()) = timeout(Duration::from_secs(3), async {
+                tokio::join!(client, daemon)
+            })
+            .await
+            .unwrap();
+            assert_eq!(dispatch.attempted(), observed_generation == 4);
+            if observed_generation == 4 {
+                store.complete(command, reply, Instant::now());
+                assert!(matches!(
+                    store.take_gpu_reply_in(GpuScope::VfExact, GpuMethod::VfWrite),
+                    Some(Ok(GpuResponse::Vf(returned)))
+                        if !returned.cached && returned.curve.points[2].offset_mhz == 45.0
+                ));
+            } else {
+                assert_eq!(reply.unwrap_err().code, -32010);
+            }
+        }
+    }
+}

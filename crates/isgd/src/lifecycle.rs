@@ -788,6 +788,15 @@ impl Service {
         if !self.opts.sim {
             return Err(IsgError::unsupported("fault injection requires --sim"));
         }
+        if self.gpu04.targets_sim_amd(&p.device) {
+            if self.sleeping && !matches!(p.fault, SimFault::Sleep { .. }) {
+                return Err(conflict("card is sleeping"));
+            }
+            self.inject_sim_amd(&p.fault)?;
+            self.check_stress_bindings();
+            let now_ns = self.recording_now_ns()?;
+            return Ok(json!({"injected":true,"now_ns":now_ns,"bus_epoch":self.bus.epoch()}));
+        }
         if let SimFault::Sleep { preparing } = p.fault {
             self.transition(preparing)?;
             return Ok(json!({"sleeping":self.sleeping,"bus_epoch":self.bus.epoch()}));

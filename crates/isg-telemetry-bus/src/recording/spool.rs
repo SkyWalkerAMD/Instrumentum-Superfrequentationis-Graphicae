@@ -16,6 +16,7 @@ struct Entry {
 pub(super) struct Spool {
     file: File,
     max: u64,
+    version: u32,
     entries: VecDeque<Entry>,
     pub(super) bytes: u64,
     pub(super) last_ns: u64,
@@ -27,19 +28,20 @@ fn encode(line: &RecordingLine) -> IsgResult<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn gap(at: u64, dropped: u64) -> RecordingLine {
+pub(super) fn gap(version: u32, at: u64, dropped: u64) -> RecordingLine {
     RecordingLine {
-        version: 1,
+        version,
         at_mono_ns: at,
         event: RecordingEvent::Gap { dropped },
     }
 }
 
 impl Spool {
-    pub(super) fn new(file: File, max: u64) -> Self {
+    pub(super) fn new(file: File, max: u64, version: u32) -> Self {
         Self {
             file,
             max,
+            version,
             entries: VecDeque::new(),
             bytes: 0,
             last_ns: 0,
@@ -96,7 +98,7 @@ impl Spool {
             count += 1;
         }
         let first_at = self.entries.front().map_or(at, |entry| entry.at);
-        let marker = encode(&gap(first_at, omitted))?;
+        let marker = encode(&gap(self.version, first_at, omitted))?;
         debug_assert!(self.entries.is_empty() || marker.len() as u64 <= removed);
         self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
         self.file.write_all(&marker).map_err(io_error)?;

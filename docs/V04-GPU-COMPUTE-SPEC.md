@@ -1,6 +1,6 @@
 # ISG 0.4 GPU 遥测、调参与计算任务协议
 
-SDK 先调用 `gpu.inventory` 取得当前设备绑定。选择设备后，按 PCI 地址调用 `gpu.observations` 获取传感器数据，或用完整绑定读写参数、启动压力任务。独立压力任务只执行计算和校验，时钟与风扇由各自的控制接口管理。0.3 客户端继续使用原方法，既有录制和回放继续使用 `RecordingLine` v1。独立负载的可用性不会启用实体 GPU 的 OC 扫描。[公共类型](../crates/isg-protocol/src/v04/mod.rs) · [方法分发](../crates/isgd/src/ipc.rs) · [录制格式](../crates/isg-protocol/src/v03.rs)
+SDK 先调用 `gpu.inventory` 取得当前设备绑定。选择设备后，按 PCI 地址调用 `gpu.observations` 获取传感器数据，或用完整绑定读写参数、启动压力任务。独立压力任务只执行计算和校验，时钟与风扇由各自的控制接口管理。0.3 客户端继续使用原方法，默认录制仍使用 `RecordingLine` v1，并支持显式启用向后兼容的 `RecordingLine` v2 以记录多厂商 `gpu_observations` 与独立 `stress_status`。独立负载的可用性不会启用实体 GPU 的 OC 扫描。[公共类型](../crates/isg-protocol/src/v04/mod.rs) · [方法分发](../crates/isgd/src/ipc.rs) · [录制格式](../crates/isg-protocol/src/v03.rs)
 
 ## 公共套接字与设备绑定
 
@@ -93,3 +93,16 @@ passed = termination_reason == "completed" && expected_min_work > 0
 | 工作进程 → 守护进程 | `final` | `run_id`、`binding`、`completed_work`、`data_errors`、`reason`、`measurement`（可为 `null`） |
 
 初始化失败可在 `ready` 之前直接返回零计数的失败 `final`。守护进程核对事件身份、顺序和累计计数，并自行派生公共 `passed`。取消、超时或异常终止后由守护进程确认进程或对应单元已回收，再释放设备。[计算任务监督](../crates/isgd/src/stress_transport04.rs)
+
+## 向后兼容的 v2 录制与离线回放
+
+- **协商与默认兼容性**：`RecordStartParams` 新增可选 `version` 字段（默认 `1`，`v1` 在线缆上省略 `"version"`，与 v0.3／v0.4 守护进程和客户端逐字节兼容；显式传入 `2` 时旧版守护进程因拒绝未知字段返回 `-32602`）。`RecordStatus` 新增可选 `version` 字段（空闲或 v1 时省略，v2 时返回 `2`）。非法版本号返回 `-32602`。
+- **v2 行类型**：`RecordingLine` 保持 `{version, at_mono_ns, kind, ...}` 封装并新增两种 `RecordingEvent`：
+  - `kind: "gpu_observations"`（字段 `observations: GpuObservations`）：保留多厂商提供者（`nvml`、`amdgpu-sysfs`、`drm-sysfs`、`sim.nvml`、`sim-amdgpu`）、单位、7 类状态、单调时间、TTL 及 `0.0` 与 `null` 的语义区分。
+  - `kind: "stress_status"`（字段 `status: StressStatus`）：保留完整 64 位 `run_id`／`generation`、进度、终态原因、派生 `passed` 及严格的 `vram_gib_s`（GiB/s）与 `interconnect_gb_s`（GB/s）分离。
+- **不变量与时钟域**：v1 行严禁包含 v2 事件，单份 JSONL 严禁混用 v1 与 v2 行；v1 会话收到 v2 事件时静默忽略且 `dropped == 0`。守护进程所有 v2 录制行均由 `ipc::worker` 在单一单调时钟域统一打标并写入（不在后台监督线程直接写盘），环形缓冲轮转生成匹配版本的 `gap` 标记，`record-stop` 提交前先刷新剩余压测状态快照。
+- **离线回放投影**：`Replay` 暴露 `version()`、`observations_at(position_ns)`（返回 `RecordedObservations { captured_at_mono_ns, observations }`，遇 `gap` 失效直至下一条观测）与 `stress_runs_at(position_ns)`（返回 `Vec<ReplayedStressRun { at_mono_ns, position_ns, status, gap_after }>`，非终态后遇 `gap` 置 `gap_after: true`，终态跨后续 `gap` 保留）。[录制与回放实现](../crates/isg-telemetry-bus/src/replay.rs) · [CLI 录制用法](V04-CLI.md#v2-录制与离线回放)
+
+## 模拟 AMD 故障与场景注入（仅 `--sim`）
+
+在模拟守护进程（`isgd --sim`）下，既有写权限方法 `sim-inject` 对模拟 AMD 设备 `0000:7e:00.0` 额外支持 `SimFault::AmdScenario`（`overdrive_clamp`、`read_unsupported`、`write_unsupported`、`device_loss`、`generation_change`、`reset`）、`SimFault::AmdTuningFault { read, write }`、`SimFault::AmdTuningCaps { capabilities }`，以及既有通用故障 `lose_device`、`reconnect`、`replace_device`、`temperature`、`stale` 与 `clear_faults`；在 NVML 模拟器离线时仍可独立注入，并在失联／换代后即时复核活动压测绑定。实体守护进程与 NVML 设备对 AMD 专属故障一律返回 `-32004`（`unsupported`），非管理员会话返回 `-32003`，实体 `amdgpu-sysfs` 读取路径保持严格只读。[故障定义](../crates/isg-protocol/src/engine.rs) · [模拟分发](../crates/isgd/src/sim_amd04.rs)

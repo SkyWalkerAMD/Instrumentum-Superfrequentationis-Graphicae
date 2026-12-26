@@ -3,8 +3,10 @@ use crate::client::{Error, Session};
 use crate::offline::StagedFile;
 use crate::output;
 use clap::ValueEnum;
+use isg_protocol::v04::{ComputeBackend, GpuVendor, StressWorkload, TerminationReason};
 use isg_protocol::{
-    EmptyParams, RecordPage, RecordReadParams, RecordStatus, RecordingLine, ReplayControl,
+    EmptyParams, RecordPage, RecordReadParams, RecordStatus, RecordedObservations, RecordingLine,
+    ReplayControl, ReplayedStressRun, TelemetryFrame, RECORDING_VERSION_V1, RECORDING_VERSION_V2,
 };
 use isg_telemetry_bus::{
     export_json, export_prometheus, Replay, MAX_RECORD_BYTES, MAX_RECORD_PAGE,
@@ -25,21 +27,36 @@ pub(crate) async fn download(
     as_json: bool,
     out: &mut impl Write,
 ) -> Result<bool, Error> {
-    let mut staged = StagedFile::private(&options.path).map_err(Error::Output)?;
+    let staged = StagedFile::private(&options.path).map_err(Error::Output)?;
     let mut session = Session::connect(socket).await?;
-    let stopped = if options.recording_id.is_none() {
+    download_with_session(&mut session, staged, options.recording_id, as_json, out).await
+}
+
+async fn download_with_session(
+    session: &mut Session,
+    mut staged: StagedFile,
+    recording_id: Option<u64>,
+    as_json: bool,
+    out: &mut impl Write,
+) -> Result<bool, Error> {
+    let stopped = if recording_id.is_none() {
         let status: RecordStatus = session.request("record-stop", EmptyParams {}).await?;
-        if status.active || status.recording_id == 0 || status.bytes > MAX_RECORD_BYTES {
+        if status.active
+            || status.recording_id == 0
+            || status.bytes > MAX_RECORD_BYTES
+            || status
+                .version
+                .is_some_and(|v| v != RECORDING_VERSION_V1 && v != RECORDING_VERSION_V2)
+        {
             return Err(Error::Protocol(
-                "expected a stopped recording with a valid ID and size".into(),
+                "expected a stopped recording with a valid ID, version and size".into(),
             ));
         }
         Some(status)
     } else {
         None
     };
-    let id = options
-        .recording_id
+    let id = recording_id
         .or_else(|| stopped.as_ref().map(|s| s.recording_id))
         .ok_or_else(|| Error::Input("missing recording ID".into()))?;
     let mut offset = 0;
@@ -75,14 +92,35 @@ pub(crate) async fn download(
         ));
     }
     // Validate the complete recording before exposing it under the requested name.
+    let mut downloaded_version = None;
     if offset > 0 {
-        Replay::open(staged.path())
+        staged
+            .file()
+            .map_err(Error::Output)?
+            .flush()
+            .map_err(Error::Output)?;
+        let timeline = Replay::open(staged.path())
             .map_err(|e| Error::Protocol(format!("invalid downloaded recording: {e}")))?;
+        let version = timeline.version();
+        if let Some(status) = &stopped {
+            let expected = status.version.unwrap_or(RECORDING_VERSION_V1);
+            if version != expected {
+                return Err(Error::Protocol(format!(
+                    "downloaded recording format v{version} differs from stopped status v{expected}"
+                )));
+            }
+        }
+        downloaded_version = Some(version);
     }
     staged.commit().map_err(Error::Output)?;
     let receipt = match stopped {
         Some(status) => serde_json::to_value(status).map_err(|e| Error::Protocol(e.to_string()))?,
-        None => json!({"recording_id":id,"bytes":offset}),
+        None => match downloaded_version {
+            Some(RECORDING_VERSION_V2) => {
+                json!({"recording_id": id, "bytes": offset, "version": RECORDING_VERSION_V2})
+            }
+            _ => json!({"recording_id": id, "bytes": offset}),
+        },
     };
     output::result(out, &receipt, View::Fields, as_json).map_err(Error::Output)?;
     Ok(true)
@@ -116,12 +154,237 @@ struct Timeline<'a> {
     entries: &'a [RecordingLine],
 }
 
+#[derive(Serialize)]
+struct TimelineV2<'a> {
+    version: u32,
+    duration_ns: u64,
+    entry_count: usize,
+    entries: &'a [RecordingLine],
+    gpu_observations: Option<RecordedObservations>,
+    stress_runs: Vec<ReplayedStressRun>,
+}
+
+#[derive(Serialize)]
+struct SeekV1<'a> {
+    version: u32,
+    duration_ns: u64,
+    entry_count: usize,
+    control: ReplayControl,
+    event: Option<&'a RecordingLine>,
+    frame: Option<TelemetryFrame>,
+}
+
+#[derive(Serialize)]
+struct SeekV2<'a> {
+    version: u32,
+    duration_ns: u64,
+    entry_count: usize,
+    control: ReplayControl,
+    event: Option<&'a RecordingLine>,
+    frame: Option<TelemetryFrame>,
+    gpu_observations: Option<RecordedObservations>,
+    stress_runs: Vec<ReplayedStressRun>,
+}
+
+fn write_json_line(out: &mut impl Write, value: &impl Serialize) -> Result<(), Error> {
+    serde_json::to_writer(&mut *out, value).map_err(|e| Error::Output(io::Error::other(e)))?;
+    writeln!(out).map_err(Error::Output)
+}
+
+fn vendor_name(vendor: GpuVendor) -> &'static str {
+    match vendor {
+        GpuVendor::Nvidia => "nvidia",
+        GpuVendor::Amd => "amd",
+    }
+}
+
+fn workload_name(workload: StressWorkload) -> &'static str {
+    match workload {
+        StressWorkload::Vram => "vram",
+        StressWorkload::Interconnect => "interconnect",
+    }
+}
+
+fn backend_name(backend: Option<ComputeBackend>) -> &'static str {
+    match backend {
+        Some(ComputeBackend::Simulator) => "simulator",
+        Some(ComputeBackend::VulkanHardware) => "vulkan_hardware",
+        Some(ComputeBackend::VulkanSoftware) => "vulkan_software",
+        None => "-",
+    }
+}
+
+fn termination_name(reason: Option<TerminationReason>) -> &'static str {
+    match reason {
+        Some(TerminationReason::Completed) => "completed",
+        Some(TerminationReason::Cancelled) => "cancelled",
+        Some(TerminationReason::TimedOut) => "timed_out",
+        Some(TerminationReason::GpuHang) => "gpu_hang",
+        Some(TerminationReason::DeviceLost) => "device_lost",
+        Some(TerminationReason::DriverReset) => "driver_reset",
+        Some(TerminationReason::OutOfMemory) => "out_of_memory",
+        Some(TerminationReason::DataMismatch) => "data_mismatch",
+        Some(TerminationReason::WorkerExit) => "worker_exit",
+        Some(TerminationReason::ProtocolError) => "protocol_error",
+        Some(TerminationReason::Unsupported) => "unsupported",
+        Some(TerminationReason::InsufficientWork) => "insufficient_work",
+        None => "running",
+    }
+}
+
+fn format_rate(rate: Option<f64>) -> String {
+    rate.map(|v| format!("{v:.3}"))
+        .unwrap_or_else(|| "-".into())
+}
+
+fn emit_recorded_observations(
+    out: &mut impl Write,
+    recorded: Option<&RecordedObservations>,
+) -> Result<(), Error> {
+    let Some(recorded) = recorded else {
+        writeln!(
+            out,
+            "\nGPU observations\nUnavailable (none recorded or invalidated by recording gap)"
+        )
+        .map_err(Error::Output)?;
+        return Ok(());
+    };
+    let mode = if recorded.observations.simulated {
+        "simulator"
+    } else {
+        "hardware"
+    };
+    writeln!(
+        out,
+        "\nGPU observations ({mode})  captured_at_mono_ns {}",
+        recorded.captured_at_mono_ns
+    )
+    .map_err(Error::Output)?;
+    if recorded.observations.devices.is_empty() {
+        writeln!(out, "No matching GPUs").map_err(Error::Output)?;
+        return Ok(());
+    }
+    for observation in &recorded.observations.devices {
+        let binding = &observation.binding;
+        let uuid = binding
+            .uuid
+            .as_deref()
+            .map(output::clean)
+            .unwrap_or_else(|| "unavailable".into());
+        writeln!(
+            out,
+            "\n{:?} {}  UUID {}  generation {}  provider {}",
+            binding.vendor,
+            binding.bdf,
+            uuid,
+            binding.generation,
+            output::clean(&observation.provider)
+        )
+        .map_err(Error::Output)?;
+        let rows = observation
+            .readings
+            .iter()
+            .map(|r| {
+                vec![
+                    output::clean(&r.key.provider),
+                    output::clean(&r.key.channel_id),
+                    output::clean(&r.key.metric),
+                    r.value.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+                    output::clean(&r.key.unit),
+                    format!("{:?}", r.status),
+                    r.collected_at_mono_ns
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    r.ttl_ns.to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        output::table(
+            out,
+            &[
+                "SOURCE",
+                "CHANNEL",
+                "METRIC",
+                "VALUE",
+                "UNIT",
+                "STATUS",
+                "MONOTONIC ns",
+                "TTL ns",
+            ],
+            &rows,
+        )
+        .map_err(Error::Output)?;
+    }
+    Ok(())
+}
+
+fn emit_stress_runs(out: &mut impl Write, runs: &[ReplayedStressRun]) -> Result<(), Error> {
+    writeln!(out, "\nStandalone stress runs").map_err(Error::Output)?;
+    if runs.is_empty() {
+        writeln!(out, "None").map_err(Error::Output)?;
+        return Ok(());
+    }
+    let rows = runs
+        .iter()
+        .map(|run| {
+            let s = &run.status;
+            vec![
+                s.run_id.to_string(),
+                s.binding.bdf.as_str().to_owned(),
+                vendor_name(s.binding.vendor).to_owned(),
+                workload_name(s.workload).to_owned(),
+                format!("{}/{}", s.completed_work, s.expected_min_work),
+                s.data_errors.to_string(),
+                termination_name(s.termination_reason).to_owned(),
+                if s.passed() { "true" } else { "false" }.to_owned(),
+                format_rate(s.vram_gib_s),
+                format_rate(s.interconnect_gb_s),
+                backend_name(s.backend).to_owned(),
+                if run.gap_after {
+                    "yes (gap after)"
+                } else {
+                    "no"
+                }
+                .to_owned(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    output::table(
+        out,
+        &[
+            "RUN ID",
+            "BDF",
+            "VENDOR",
+            "WORKLOAD",
+            "WORK",
+            "ERRORS",
+            "STATUS",
+            "PASSED",
+            "VRAM (GiB/s)",
+            "INTERCONNECT (GB/s)",
+            "BACKEND",
+            "GAP AFTER",
+        ],
+        &rows,
+    )
+    .map_err(Error::Output)?;
+    if runs.iter().any(|run| run.gap_after) {
+        writeln!(
+            out,
+            "Warning: recording gap occurred after one or more non-terminal stress runs; later progress may be missing."
+        )
+        .map_err(Error::Output)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn replay(
     options: ReplayOptions,
     as_json: bool,
     out: &mut impl Write,
 ) -> Result<bool, Error> {
     let timeline = Replay::open(&options.path).map_err(|e| Error::Input(e.to_string()))?;
+    let version = timeline.version();
     let duration_ns = timeline.duration_ns();
     let at = options.position.unwrap_or(duration_ns).min(duration_ns);
     if let Some(format) = options.export {
@@ -144,24 +407,79 @@ pub(crate) fn replay(
             }
         }
     } else if options.position.is_some() {
-        let value = json!({
-            "version": 1, "duration_ns": duration_ns, "entry_count": timeline.entries().len(),
-            "control": ReplayControl { position_ns: at, paused: true },
-            "event": timeline.seek(at), "frame": timeline.frame_at(at),
-        });
-        output::result(out, &value, View::Fields, as_json).map_err(Error::Output)?;
+        let control = ReplayControl {
+            position_ns: at,
+            paused: true,
+        };
+        if version == RECORDING_VERSION_V1 {
+            let seek = SeekV1 {
+                version: RECORDING_VERSION_V1,
+                duration_ns,
+                entry_count: timeline.entries().len(),
+                control,
+                event: timeline.seek(at),
+                frame: timeline.frame_at(at),
+            };
+            if as_json {
+                write_json_line(out, &seek)?;
+            } else {
+                let value =
+                    serde_json::to_value(&seek).map_err(|e| Error::Protocol(e.to_string()))?;
+                output::result(out, &value, View::Fields, false).map_err(Error::Output)?;
+            }
+        } else {
+            let gpu_observations = timeline.observations_at(at);
+            let stress_runs = timeline.stress_runs_at(at);
+            if as_json {
+                let seek = SeekV2 {
+                    version,
+                    duration_ns,
+                    entry_count: timeline.entries().len(),
+                    control,
+                    event: timeline.seek(at),
+                    frame: timeline.frame_at(at),
+                    gpu_observations,
+                    stress_runs,
+                };
+                write_json_line(out, &seek)?;
+            } else {
+                let base = SeekV1 {
+                    version,
+                    duration_ns,
+                    entry_count: timeline.entries().len(),
+                    control,
+                    event: timeline.seek(at),
+                    frame: timeline.frame_at(at),
+                };
+                let value =
+                    serde_json::to_value(&base).map_err(|e| Error::Protocol(e.to_string()))?;
+                output::result(out, &value, View::Fields, false).map_err(Error::Output)?;
+                emit_recorded_observations(out, gpu_observations.as_ref())?;
+                emit_stress_runs(out, &stress_runs)?;
+            }
+        }
     } else if as_json {
         // Serialize by reference so a long recording is not cloned into a second JSON tree.
-        let result = Timeline {
-            version: 1,
-            duration_ns,
-            entry_count: timeline.entries().len(),
-            entries: timeline.entries(),
-        };
-        serde_json::to_writer(&mut *out, &result)
-            .map_err(|e| Error::Output(io::Error::other(e)))?;
-        writeln!(out).map_err(Error::Output)?;
-    } else {
+        if version == RECORDING_VERSION_V1 {
+            let result = Timeline {
+                version: RECORDING_VERSION_V1,
+                duration_ns,
+                entry_count: timeline.entries().len(),
+                entries: timeline.entries(),
+            };
+            write_json_line(out, &result)?;
+        } else {
+            let result = TimelineV2 {
+                version,
+                duration_ns,
+                entry_count: timeline.entries().len(),
+                entries: timeline.entries(),
+                gpu_observations: timeline.observations_at(duration_ns),
+                stress_runs: timeline.stress_runs_at(duration_ns),
+            };
+            write_json_line(out, &result)?;
+        }
+    } else if version == RECORDING_VERSION_V1 {
         writeln!(
             out,
             "{} events, {} ns",
@@ -169,6 +487,21 @@ pub(crate) fn replay(
             duration_ns
         )
         .map_err(Error::Output)?;
+        for entry in timeline.entries() {
+            let value = serde_json::to_value(entry).map_err(|e| Error::Protocol(e.to_string()))?;
+            output::result(out, &value, View::Fields, false).map_err(Error::Output)?;
+        }
+    } else {
+        writeln!(
+            out,
+            "version {version}, {} events, {} ns",
+            timeline.entries().len(),
+            duration_ns
+        )
+        .map_err(Error::Output)?;
+        emit_recorded_observations(out, timeline.observations_at(duration_ns).as_ref())?;
+        emit_stress_runs(out, &timeline.stress_runs_at(duration_ns))?;
+        writeln!(out, "\nEntries").map_err(Error::Output)?;
         for entry in timeline.entries() {
             let value = serde_json::to_value(entry).map_err(|e| Error::Protocol(e.to_string()))?;
             output::result(out, &value, View::Fields, false).map_err(Error::Output)?;
@@ -181,6 +514,123 @@ pub(crate) fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isg_protocol::v04::{
+        BandwidthSample, BandwidthTimeBasis, GpuBinding, GpuObservation, GpuObservations,
+        StressStatus,
+    };
+    use isg_protocol::{
+        read_frame, write_frame, PciBdf, Reading, RecordingEvent, Request, Response, SampleStatus,
+        StreamKey, TimeBasis,
+    };
+    use serde_json::Value;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "isgctl-rec-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn bdf(s: &str) -> PciBdf {
+        s.parse().unwrap()
+    }
+
+    fn v2_recording_bytes() -> Vec<u8> {
+        let nv_binding = GpuBinding {
+            bdf: bdf("0000:21:00.0"),
+            uuid: Some("GPU-nv-1".into()),
+            generation: 1,
+            vendor: GpuVendor::Nvidia,
+        };
+        let obs = RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 1_000,
+            event: RecordingEvent::GpuObservations {
+                observations: Box::new(GpuObservations {
+                    simulated: false,
+                    devices: vec![GpuObservation {
+                        binding: nv_binding.clone(),
+                        provider: "nvml".into(),
+                        readings: vec![Reading {
+                            key: StreamKey {
+                                provider: "nvml".into(),
+                                device_id: "0000:21:00.0".into(),
+                                channel_id: "card0".into(),
+                                metric: "power".into(),
+                                unit: "W".into(),
+                            },
+                            bus_epoch: 1,
+                            provider_epoch: "nv1".into(),
+                            sample_seq: Some(1),
+                            value: Some(0.0),
+                            collected_at_mono_ns: Some(1_000),
+                            time_basis: TimeBasis::SourceSample,
+                            status: SampleStatus::Ok,
+                            ttl_ns: 5_000_000_000,
+                        }],
+                    }],
+                }),
+            },
+        };
+        let measurement = BandwidthSample {
+            bytes: 4096 * 8,
+            elapsed_ns: 64,
+            time_basis: BandwidthTimeBasis::DeviceTimestamp,
+        };
+        let stress = RecordingLine {
+            version: RECORDING_VERSION_V2,
+            at_mono_ns: 2_000,
+            event: RecordingEvent::StressStatus {
+                status: Box::new(StressStatus {
+                    run_id: u64::MAX,
+                    binding: nv_binding,
+                    simulated: false,
+                    workload: StressWorkload::Vram,
+                    expected_min_work: 4096,
+                    completed_work: 4096,
+                    data_errors: 0,
+                    termination_reason: Some(TerminationReason::Completed),
+                    vram_gib_s: measurement.rate(StressWorkload::Vram),
+                    interconnect_gb_s: None,
+                    backend: Some(ComputeBackend::VulkanHardware),
+                    measurement: Some(measurement),
+                }),
+            },
+        };
+        let mut bytes = Vec::new();
+        for line in [obs, stress] {
+            serde_json::to_writer(&mut bytes, &line).unwrap();
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+
+    async fn read_req(peer: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<Request> {
+        let raw = read_frame(peer).await.unwrap()?;
+        Some(serde_json::from_slice(&raw).unwrap())
+    }
+
+    async fn send_ok(peer: &mut (impl tokio::io::AsyncWrite + Unpin), id: u64, result: Value) {
+        write_frame(peer, &Response::ok(id, result)).await.unwrap();
+    }
 
     #[test]
     fn download_rejects_wrong_ids_rewinds_empty_intermediate_pages_and_size_overflow() {
@@ -200,5 +650,148 @@ mod tests {
         assert!(valid_page(&p, 7, 4));
         p.next_offset = MAX_RECORD_BYTES + 1;
         assert!(!valid_page(&p, 7, p.next_offset));
+    }
+
+    #[tokio::test]
+    async fn download_validates_v2_atomically_and_preserves_target_on_version_or_payload_mismatch()
+    {
+        let expect_ok = |result: Result<bool, Error>| {
+            result.unwrap_or_else(|e| panic!("unexpected error: {}", e.value()))
+        };
+        let dir = TempDir::new("v2-download");
+        let target = dir.path.join("recording.jsonl");
+        fs::write(&target, b"existing target").unwrap();
+        let payload = v2_recording_bytes();
+
+        // Successful fragmented v2 record-stop --output download.
+        let (mut session, mut peer) = Session::pair();
+        let expected_bytes = payload.clone();
+        let server = tokio::spawn(async move {
+            let stop = read_req(&mut peer).await.unwrap();
+            assert_eq!(stop.method, "record-stop");
+            send_ok(
+                &mut peer,
+                stop.id,
+                json!({"recording_id": 9, "active": false, "bytes": expected_bytes.len(), "dropped": 0, "version": 2}),
+            )
+            .await;
+            let split = expected_bytes.len() / 2;
+            for (start, end, eof) in [(0, split, false), (split, expected_bytes.len(), true)] {
+                let req = read_req(&mut peer).await.unwrap();
+                assert_eq!(req.method, "record-read");
+                assert_eq!(
+                    req.params,
+                    json!({"recording_id": 9, "offset": start, "limit": MAX_RECORD_PAGE})
+                );
+                send_ok(
+                    &mut peer,
+                    req.id,
+                    json!({
+                        "recording_id": 9,
+                        "next_offset": end,
+                        "data": &expected_bytes[start..end],
+                        "eof": eof,
+                    }),
+                )
+                .await;
+            }
+        });
+        let staged = StagedFile::private(&target).unwrap();
+        let mut out = Vec::new();
+        assert!(expect_ok(
+            download_with_session(&mut session, staged, None, true, &mut out).await
+        ));
+        server.await.unwrap();
+        let receipt: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(receipt["version"], 2);
+        assert_eq!(receipt["recording_id"], 9);
+        assert_eq!(fs::read(&target).unwrap(), payload);
+
+        // Unsupported status version (v3) fails before reading pages or overwriting target.
+        let (mut session, mut peer) = Session::pair();
+        let server = tokio::spawn(async move {
+            let stop = read_req(&mut peer).await.unwrap();
+            send_ok(
+                &mut peer,
+                stop.id,
+                json!({"recording_id": 11, "active": false, "bytes": 32, "dropped": 0, "version": 3}),
+            )
+            .await;
+        });
+        let staged = StagedFile::private(&target).unwrap();
+        let mut out = Vec::new();
+        let err = download_with_session(&mut session, staged, None, true, &mut out)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert_eq!(fs::read(&target).unwrap(), payload);
+
+        // Mismatch: status says v2, but downloaded payload is v1 -> fails before commit, preserving target.
+        let v1_bytes =
+            b"{\"version\":1,\"at_mono_ns\":10,\"kind\":\"gap\",\"dropped\":1}\n".to_vec();
+        let (mut session, mut peer) = Session::pair();
+        let bad_bytes = v1_bytes.clone();
+        let server = tokio::spawn(async move {
+            let stop = read_req(&mut peer).await.unwrap();
+            send_ok(
+                &mut peer,
+                stop.id,
+                json!({"recording_id": 10, "active": false, "bytes": bad_bytes.len(), "dropped": 1, "version": 2}),
+            )
+            .await;
+            let req = read_req(&mut peer).await.unwrap();
+            send_ok(
+                &mut peer,
+                req.id,
+                json!({
+                    "recording_id": 10,
+                    "next_offset": bad_bytes.len(),
+                    "data": bad_bytes,
+                    "eof": true,
+                }),
+            )
+            .await;
+        });
+        let staged = StagedFile::private(&target).unwrap();
+        let mut out = Vec::new();
+        let err = download_with_session(&mut session, staged, None, true, &mut out)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert_eq!(fs::read(&target).unwrap(), payload);
+
+        // Explicit record download by ID for v2 includes version: 2 in receipt.
+        let dl_target = dir.path.join("by-id.jsonl");
+        let (mut session, mut peer) = Session::pair();
+        let expected_bytes = payload.clone();
+        let server = tokio::spawn(async move {
+            let req = read_req(&mut peer).await.unwrap();
+            assert_eq!(req.method, "record-read");
+            send_ok(
+                &mut peer,
+                req.id,
+                json!({
+                    "recording_id": 9,
+                    "next_offset": expected_bytes.len(),
+                    "data": expected_bytes,
+                    "eof": true,
+                }),
+            )
+            .await;
+        });
+        let staged = StagedFile::private(&dl_target).unwrap();
+        let mut out = Vec::new();
+        assert!(expect_ok(
+            download_with_session(&mut session, staged, Some(9), true, &mut out).await
+        ));
+        server.await.unwrap();
+        let receipt: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            receipt,
+            json!({"recording_id": 9, "bytes": payload.len(), "version": 2})
+        );
+        assert_eq!(fs::read(&dl_target).unwrap(), payload);
     }
 }

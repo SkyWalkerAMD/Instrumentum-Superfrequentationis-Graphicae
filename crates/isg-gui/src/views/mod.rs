@@ -1,3 +1,6 @@
+pub mod accept;
+mod accept_runner;
+pub mod amd_tuning;
 pub mod dashboard;
 pub mod fan_curve;
 mod gpu_observations;
@@ -10,3 +13,4 @@ pub mod safeguard;
 pub mod scanner;
 pub mod sim_panel;
 pub mod vf_curve;
+mod vf_exact;

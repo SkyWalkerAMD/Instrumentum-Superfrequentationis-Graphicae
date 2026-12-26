@@ -1848,150 +1848,29 @@ PY
 
 ### 6.5 回执模式与隐私泄漏自动门禁
 
-在保存、提交或共享任何 `physical-gpu-receipt.v1` JSON 文件之前必须运行以下只读门禁脚本；若任何模式不变量违规，或序列化文本中检出本机主机名、GPU UUID、完整 PCI BDF、IPv4 地址、`node=` 前缀、`/home/...` 或带盘符的个人路径，脚本将返回非零退出码并拒绝放行：
+在保存、提交或共享任何 `physical-gpu-receipt.v1` JSON 文件之前，必须运行仓库内置的只读门禁脚本 [`scripts/check-physical-gpu-receipt.py`](../scripts/check-physical-gpu-receipt.py)（纯 Python 标准库实现，严格兼容 Rocky Linux 8 随附的 Python 3.6.8+）：
 
 ```sh
-python3 -B - receipt.json <<'PY'
-import json, re, socket, sys
+# 1) 校验单份回执（默认开启本机 socket.gethostname() 泄漏检测）
+python3 -B scripts/check-physical-gpu-receipt.py receipt.json
 
-doc = json.load(open(sys.argv[1], encoding="utf-8"))
-PHASES = (
-    "read_only_telemetry", "drm_display", "tuning_read", "write_rejection_check",
-    "vulkan_vram_stress", "vulkan_interconnect_stress", "stress_cancel", "nv_accept_hardware",
-)
-VALID_STATUS = {"pass", "fail", "blocked", "not_run"}
-VALID_TERM = {
-    None, "completed", "cancelled", "timed_out", "gpu_hang", "device_lost",
-    "driver_reset", "out_of_memory", "data_mismatch", "worker_exit",
-    "protocol_error", "unsupported", "insufficient_work",
-}
+# 2) 批量校验多份回执，并按需附加额外的脱敏黑名单（--forbid-token 可重复指定）
+python3 -B scripts/check-physical-gpu-receipt.py \
+    --forbid-token "example-asset-tag" \
+    --forbid-token "corp-internal-domain" \
+    receipt-nvidia.json receipt-amd.json
 
-VALID_UNEXEC_REASONS = {
-    "not_applicable_vendor",
-    "awaiting_owner_authorization",
-    "blocked_by_v040_baseline",
-    "hardware_not_present",
-    "out_of_scope_baseline",
-    "not_run_other",
-}
-
-errors = []
-if doc.get("schema") != "physical-gpu-receipt.v1":
-    errors.append("schema must be physical-gpu-receipt.v1")
-if doc.get("baseline_policy") not in ("stock-v0.4.0-baseline", "post-v0.4.0-remediated"):
-    errors.append("baseline_policy must be stock-v0.4.0-baseline or post-v0.4.0-remediated")
-prov = doc.get("provenance", {})
-if not str(prov.get("timestamp_jst", "")).endswith("+09:00"):
-    errors.append("provenance.timestamp_jst must use +09:00")
-if prov.get("operator_role") not in ("read_only", "isg_admin", "root"):
-    errors.append("provenance.operator_role must be read_only, isg_admin, or root")
-if not isinstance(prov.get("commit"), str) or not re.fullmatch(r"[0-9a-f]{40}", prov["commit"]):
-    errors.append("provenance.commit must be 40 lowercase hex chars")
-if not isinstance(prov.get("core_pkg_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", prov["core_pkg_sha256"]):
-    errors.append("provenance.core_pkg_sha256 must be 64 lowercase hex chars")
-gui_sha = prov.get("gui_pkg_sha256")
-if gui_sha is not None and (not isinstance(gui_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", gui_sha)):
-    errors.append("provenance.gui_pkg_sha256 must be null or 64 lowercase hex chars")
-hw = doc.get("hardware_driver", {})
-if hw.get("vendor") not in ("nvidia", "amd"):
-    errors.append("hardware_driver.vendor must be nvidia or amd")
-if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", str(hw.get("pci_vendor_device", ""))):
-    errors.append("hardware_driver.pci_vendor_device must match xxxx:xxxx")
-if hw.get("vendor") == "nvidia" and hw.get("ppfeaturemask") is not None:
-    errors.append("hardware_driver.ppfeaturemask must be null for nvidia")
-
-unexec_raw = doc.get("unexecuted_items")
-if not isinstance(unexec_raw, list):
-    errors.append("unexecuted_items must be a list")
-    unexec_items = set()
-else:
-    unexec_items = set()
-    for idx, x in enumerate(unexec_raw):
-        if not isinstance(x, dict):
-            errors.append(f"unexecuted_items[{idx}] must be an object")
-            continue
-        unexec_items.add(x.get("item"))
-        if x.get("reason") not in VALID_UNEXEC_REASONS:
-            errors.append(f"unexecuted_items[{idx}].reason invalid: {x.get('reason')!r}")
-
-phases = doc.get("phases", {})
-for name in PHASES:
-    if name not in phases:
-        errors.append(f"missing phase: {name}")
-        continue
-    p = phases[name]
-    st = p.get("status")
-    if st not in VALID_STATUS:
-        errors.append(f"{name}: invalid status {st!r}")
-    if st == "not_run":
-        if name not in unexec_items:
-            errors.append(f"{name}: not_run phase must be listed in unexecuted_items")
-        if p.get("simulated") is not None:
-            errors.append(f"{name}: not_run phase must have simulated=null")
-    elif p.get("simulated") is not False:
-        errors.append(f"{name}: executed physical phase must have simulated=false")
-    m = p.get("metrics", {})
-    if m.get("termination_reason") not in VALID_TERM:
-        errors.append(f"{name}: invalid termination_reason")
-    if name in ("vulkan_vram_stress", "vulkan_interconnect_stress") and st == "pass":
-        audit = p.get("audit", {})
-        avc_denied = audit.get("avc_denied")
-        audit_lost = audit.get("audit_lost")
-        user_avc_denied = any(
-            str(b).startswith("selinux_user_avc:")
-            for b in (audit.get("observed_blockers") or [])
-        )
-        enforcing_bad = (
-            prov.get("selinux_mode") == "Enforcing"
-            and (
-                type(avc_denied) is not int or avc_denied != 0
-                or type(audit_lost) is not int or audit_lost != 0
-                or user_avc_denied
-            )
-        )
-        emw = m.get("expected_min_work")
-        cw = m.get("completed_work")
-        de = m.get("data_errors")
-        if (
-            m.get("backend") != "vulkan_hardware"
-            or m.get("termination_reason") != "completed"
-            or type(de) is not int or de != 0
-            or m.get("passed") is not True
-            or type(emw) is not int or emw <= 0
-            or type(cw) is not int or cw < emw
-            or enforcing_bad
-        ):
-            errors.append(f"{name}: pass invariant violated")
-    if name == "vulkan_vram_stress" and m.get("interconnect_gb_s") is not None:
-        errors.append(f"{name}: interconnect_gb_s must be null on vram workload")
-    if name == "vulkan_interconnect_stress" and m.get("vram_gib_s") is not None:
-        errors.append(f"{name}: vram_gib_s must be null on interconnect workload")
-    if name == "stress_cancel" and st == "pass":
-        if m.get("termination_reason") != "cancelled" or m.get("passed") is not False:
-            errors.append(f"{name}: cancel pass invariant violated")
-
-rv = doc.get("redaction_verified", {})
-for flag in ("no_hostnames_or_lab_names", "no_serials_or_uuids",
-             "no_ip_mac_or_private_paths", "raw_evidence_retained_locally_only"):
-    if rv.get(flag) is not True:
-        errors.append(f"redaction_verified.{flag} must be true")
-
-raw = json.dumps(doc, ensure_ascii=False)
-host = socket.gethostname()
-if host and host != "localhost" and host in raw:
-    errors.append("PII_LEAK: local hostname detected")
-for label, pat in (
-    ("gpu_uuid", r"\bGPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"),
-    ("pci_bdf", r"\b[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]\b"),
-    ("ipv4", r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"),
-    ("private_path", r"(?:/home/[^/\s\"']+|\b[A-Za-z]:(?:\\\\|/)[^\"\s]+)"),
-    ("audit_node", r"\bnode=\S+"),
-):
-    if re.search(pat, raw):
-        errors.append(f"PII_LEAK: {label}")
-
-if errors:
-    raise SystemExit("RECEIPT VALIDATION FAILED:\n- " + "\n- ".join(errors))
-print("OK: physical-gpu-receipt.v1 schema + privacy gate passed.")
-PY
+# 3) 仅限通用主机名的确定性 CI 环境：通过 --no-local-hostname 跳过本机主机名检测
+python3 -B scripts/check-physical-gpu-receipt.py --no-local-hostname receipt.json
 ```
+
+校验通过时返回退出码 `0` 并输出 `OK: physical-gpu-receipt.v1 schema + privacy gate passed (<filename>)`；若任一模式不变量或隐私门禁违规（或文件缺失／JSON 损坏），脚本返回非零退出码并输出以 `RECEIPT VALIDATION FAILED:` 开头的逐项清单（零未捕获 Traceback）。
+
+#### 脚本强制核验的核心不变量
+
+1. **顶层与溯源（`provenance`）**：校验 `schema == "physical-gpu-receipt.v1"`、`baseline_policy` 合法枚举、非空 semver `isg_version`、40 位小写十六进制 `commit`、64 位小写十六进制 `core_pkg_sha256` 及可空 `gui_pkg_sha256`、`package_kind`（`rpm|deb`）、`operator_role`（仅限 `read_only|isg_admin|root`，拒绝原始用户名）、`selinux_mode`（`Enforcing|Permissive|Disabled|Unavailable`）、非空 `distro`/`kernel`/`systemd_version`，以及严格 ISO-8601 `+09:00` 日历合法性校验的 `timestamp_jst`（拒绝 `Z`、非 `+09:00` 偏移或不存在日期）。
+2. **脱敏硬件与驱动（`hardware_driver`）**：校验 `vendor`（`nvidia|amd`）、非空 `gpu_model`/`driver_version`、`pci_vendor_device`（`xxxx:xxxx` 且前缀与厂商一致：`10de:` 对应 NVIDIA，`1002:` 对应 AMD）、`kernel_module_flavor` 厂商一致性、`vulkan_icds_present` 仅含纯文件名（禁止 `/`、`\` 或 `..` 路径穿越）、`render_node_group_mode`（`<owner>:<group> 0<octal>`），以及 `ppfeaturemask`（NVIDIA 必须为 `null`，AMD 为 `null` 或 `0x[0-9a-fA-F]+`）。
+3. **固定 8 阶段与跨字段不变量（`phases` / `unexecuted_items`）**：强制恰好 8 个阶段键（拒绝缺项或拼写错误的额外键）；所有嵌套字段严格类型检查（含 `type(x) is int`，拒绝 Python `bool` 冒充整数）；`not_run` 阶段必须在 `unexecuted_items` 中以合法原因码与非空说明登记、保持 `simulated: null` 且不得伪造 `0` 数值指标；已执行阶段必须 `simulated: false`；`vulkan_vram_stress`/`vulkan_interconnect_stress` 的 `pass` 强校验 `backend == "vulkan_hardware"`、`termination_reason == "completed"`、`data_errors == 0`、`completed_work >= expected_min_work > 0`、`passed == true`，并在 `Enforcing` 下强制 `avc_denied == 0`、`audit_lost == 0` 且 `observed_blockers` 无 `selinux_user_avc:*`；强制 `vram_gib_s` 与 `interconnect_gb_s` 单位隔离（含 `metrics.sub_runs`）；强制 `stress_cancel` 通过时 `termination_reason == "cancelled"` 且 `passed == false`；强制 `audit.window_{start,end}_jst` 日历合法且顺序有效。
+4. **脱敏声明与隐私泄漏门禁（`redaction_verified` + PII 扫描）**：4 项 `redaction_verified` 标志必须全为 `true`；全树扫描严禁出现本机主机名（默认开启）、`--forbid-token` 指定词条、GPU UUID／通用短横线 UUID、4/8 位域 PCI BDF、IPv4、IPv6、MAC 地址、私有路径（`/home/...`、`/root/...`、`/Users/...`、Windows 盘符路径）以及审计元数据（`node=`、`hostname=`、`addr=`、`terminal=`、`auid=`），同时确保对内核版本号、Mesa 版本、JST 时间戳及 `xxxx:xxxx` PCI ID 零误报。
+
+配套的 37 项单元与变异回归测试位于 [`tests/test_check_physical_gpu_receipt.py`](../tests/test_check_physical_gpu_receipt.py)（含实时提取并校验本文档 [第 5.3 节](#53-json-回执模板示例合成占位模板非实测数据) JSON 模板以及 Python 3.6 语法自检），已纳入 CI 静态门禁，本地可通过 `python3 -B tests/test_check_physical_gpu_receipt.py` 复验。

@@ -3,9 +3,11 @@ use crate::args_v04::Command;
 use crate::client::{Error, Session};
 use crate::output;
 use isg_protocol::v04::{
-    GpuBinding, GpuObservations, GpuQuery, StressLookup, StressPlan, StressStatus,
+    AmdRange, AmdTuning, AmdTuningRead, AmdTuningState, AmdTuningWrite, GpuBinding,
+    GpuObservations, GpuQuery, GpuVendor, StressLookup, StressPlan, StressStatus, VfAdjustment,
+    VfDomain, VfRead, VfResult, VfTable, VfWrite, MAX_VF_POINTS,
 };
-use isg_protocol::{EmptyParams, PciBdf, WhoAmI};
+use isg_protocol::{EmptyParams, PciBdf, VfLock, WhoAmI};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
@@ -15,6 +17,38 @@ use std::path::Path;
 enum BindingInput {
     Binding(GpuBinding),
     Status(Box<StressStatus>),
+}
+
+fn vendor_label(vendor: GpuVendor) -> &'static str {
+    match vendor {
+        GpuVendor::Nvidia => "nvidia",
+        GpuVendor::Amd => "amd",
+    }
+}
+
+fn domain_label(domain: VfDomain) -> &'static str {
+    match domain {
+        VfDomain::Graphics => "graphics",
+        VfDomain::Memory => "memory",
+        VfDomain::Crossbar => "crossbar",
+        VfDomain::System => "system",
+        VfDomain::Video => "video",
+    }
+}
+
+fn table_label(table: VfTable) -> &'static str {
+    match table {
+        VfTable::Current => "current",
+        VfTable::Base => "base",
+    }
+}
+
+fn mode_label(simulated: bool) -> &'static str {
+    if simulated {
+        "simulator"
+    } else {
+        "hardware"
+    }
 }
 
 fn parse_binding(
@@ -74,12 +108,27 @@ pub(crate) async fn run(
         _ => None,
     };
     let mut session = Session::connect(socket).await?;
+    run_session(&mut session, command, saved_binding, require_sim, json, out).await
+}
+
+async fn run_session(
+    session: &mut Session,
+    command: Command,
+    saved_binding: Option<GpuBinding>,
+    require_sim: bool,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<bool, Error> {
     let status = match command {
+        Command::Inventory { device } => {
+            let observations = inventory(session, device, require_sim).await?;
+            return emit_inventory(out, &observations, json);
+        }
         Command::Observations { device } => {
             let all_devices = device.is_none();
-            let observations = match observe(&mut session, device, require_sim).await {
+            let observations = match observe(session, device, require_sim).await {
                 Err(e) if all_devices && e.gpu_observations_exceed_frame_limit() => {
-                    observe_inventory(&mut session, require_sim).await?
+                    observe_inventory(session, require_sim).await?
                 }
                 result => result?,
             };
@@ -92,7 +141,7 @@ pub(crate) async fn run(
             timeout_ms,
             seed,
         } => {
-            let (binding, simulated) = resolve(&mut session, device, require_sim).await?;
+            let (binding, simulated) = resolve(session, device, require_sim).await?;
             let plan = StressPlan {
                 binding,
                 workload,
@@ -119,7 +168,7 @@ pub(crate) async fn run(
             binding: _,
         } => {
             lookup(
-                &mut session,
+                session,
                 "stress.status",
                 device,
                 run_id,
@@ -134,7 +183,7 @@ pub(crate) async fn run(
             binding: _,
         } => {
             lookup(
-                &mut session,
+                session,
                 "stress.cancel",
                 device,
                 run_id,
@@ -142,6 +191,91 @@ pub(crate) async fn run(
                 require_sim,
             )
             .await?
+        }
+        Command::VfRead {
+            device,
+            domain,
+            table,
+            binding,
+        } => {
+            let (binding, simulated) =
+                resolve_bound(session, device, GpuVendor::Nvidia, binding, require_sim).await?;
+            let request = VfRead {
+                binding,
+                domain,
+                table,
+                require_sim,
+            };
+            request
+                .validate()
+                .map_err(|e| Error::Input(e.to_string()))?;
+            let result: VfResult = session.request("vf.read", &request).await?;
+            validate_vf_result(&result, &request.binding, simulated, domain, table, None)?;
+            return emit_vf_result(out, &result, json);
+        }
+        Command::VfWrite {
+            device,
+            domain,
+            points,
+            binding,
+        } => {
+            let (binding, simulated) =
+                resolve_bound(session, device, GpuVendor::Nvidia, binding, require_sim).await?;
+            let request = VfWrite {
+                binding,
+                domain,
+                points,
+                require_sim,
+            };
+            request
+                .validate()
+                .map_err(|e| Error::Input(e.to_string()))?;
+            let result: VfResult = session.request("vf.write", &request).await?;
+            validate_vf_result(
+                &result,
+                &request.binding,
+                simulated,
+                domain,
+                VfTable::Current,
+                Some(&request.points),
+            )?;
+            return emit_vf_result(out, &result, json);
+        }
+        Command::AmdTuningRead { device, binding } => {
+            let (binding, simulated) =
+                resolve_bound(session, device, GpuVendor::Amd, binding, require_sim).await?;
+            let request = AmdTuningRead {
+                binding,
+                require_sim,
+            };
+            request
+                .validate()
+                .map_err(|e| Error::Input(e.to_string()))?;
+            let state: AmdTuningState = session.request("amd.tuning.read", &request).await?;
+            validate_amd_tuning_state(&state, &request.binding, simulated, None)?;
+            return emit_amd_tuning(out, &state, json);
+        }
+        Command::AmdTuningWrite {
+            device,
+            tuning,
+            clamp,
+            binding,
+        } => {
+            let (binding, simulated) =
+                resolve_bound(session, device, GpuVendor::Amd, binding, require_sim).await?;
+            let request = AmdTuningWrite {
+                binding,
+                require_sim,
+                tuning,
+                clamp,
+            };
+            request
+                .validate()
+                .map_err(|e| Error::Input(e.to_string()))?;
+            let state: AmdTuningState = session.request("amd.tuning.write", &request).await?;
+            let expected = (!request.clamp).then_some(&request.tuning);
+            validate_amd_tuning_state(&state, &request.binding, simulated, expected)?;
+            return emit_amd_tuning(out, &state, json);
         }
     };
     // A well-formed status is useful even when the workload failed or is still running.
@@ -224,6 +358,61 @@ async fn observe_inventory(
     Ok(inventory)
 }
 
+async fn resolve_inventory(
+    session: &mut Session,
+    device: PciBdf,
+    expected_vendor: GpuVendor,
+    require_sim: bool,
+) -> Result<(GpuBinding, bool), Error> {
+    let observations = inventory(session, Some(device.clone()), require_sim).await?;
+    let mut devices = observations.devices.into_iter();
+    let gpu = devices
+        .next()
+        .ok_or_else(|| Error::Input(format!("no GPU is present at {device}")))?;
+    if devices.next().is_some() {
+        return Err(Error::Protocol(format!(
+            "GPU inventory returned multiple entries for {device}"
+        )));
+    }
+    if gpu.binding.bdf != device {
+        return Err(Error::Protocol(format!(
+            "GPU inventory returned {}, not requested {device}",
+            gpu.binding.bdf
+        )));
+    }
+    if gpu.binding.vendor != expected_vendor {
+        return Err(Error::Input(format!(
+            "GPU {device} is a {} device, not {}",
+            vendor_label(gpu.binding.vendor),
+            vendor_label(expected_vendor),
+        )));
+    }
+    Ok((gpu.binding, observations.simulated))
+}
+
+async fn resolve_bound(
+    session: &mut Session,
+    device: PciBdf,
+    expected_vendor: GpuVendor,
+    binding: Option<GpuBinding>,
+    require_sim: bool,
+) -> Result<(GpuBinding, bool), Error> {
+    match binding {
+        Some(binding) => {
+            if binding.vendor != expected_vendor {
+                return Err(Error::Input(format!(
+                    "binding vendor is {}, expected {}",
+                    vendor_label(binding.vendor),
+                    vendor_label(expected_vendor),
+                )));
+            }
+            let simulated = daemon_mode(session, require_sim).await?;
+            Ok((binding, simulated))
+        }
+        None => resolve_inventory(session, device, expected_vendor, require_sim).await,
+    }
+}
+
 fn can_fallback_to_inventory(error: &Error) -> bool {
     matches!(
         error,
@@ -270,6 +459,196 @@ fn validate_reply(
     if &status.binding != binding || status.simulated != simulated {
         return Err(Error::Protocol(
             "stress reply identifies a different GPU binding or daemon mode".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_vf_result(
+    reply: &VfResult,
+    expected_binding: &GpuBinding,
+    expected_simulated: bool,
+    expected_domain: VfDomain,
+    expected_table: VfTable,
+    written_points: Option<&[VfAdjustment]>,
+) -> Result<(), Error> {
+    reply
+        .binding
+        .validate()
+        .map_err(|e| Error::Protocol(e.to_string()))?;
+    if &reply.binding != expected_binding || reply.simulated != expected_simulated {
+        return Err(Error::Protocol(
+            "V/F reply identifies a different GPU binding or daemon mode".into(),
+        ));
+    }
+    if reply.domain != expected_domain || reply.table != expected_table {
+        return Err(Error::Protocol(
+            "V/F reply identifies a different clock domain or table".into(),
+        ));
+    }
+    if reply.source.trim().is_empty() {
+        return Err(Error::Protocol("V/F reply lacks a source".into()));
+    }
+    if !(1..=MAX_VF_POINTS).contains(&reply.curve.points.len()) {
+        return Err(Error::Protocol(
+            "V/F reply must contain 1 to 256 curve points".into(),
+        ));
+    }
+    match reply.curve.lock {
+        VfLock::None => {}
+        VfLock::Node { index } if index < reply.curve.points.len() => {}
+        VfLock::Node { .. } => {
+            return Err(Error::Protocol(
+                "V/F reply lock references an out-of-range node".into(),
+            ));
+        }
+        VfLock::Frequency { mhz } if mhz > 0 => {}
+        VfLock::Frequency { .. } => {
+            return Err(Error::Protocol(
+                "V/F reply lock frequency must be positive".into(),
+            ));
+        }
+    }
+    for (index, point) in reply.curve.points.iter().enumerate() {
+        let effective = point.base_mhz + point.offset_mhz;
+        if !point.mv.is_finite()
+            || point.mv <= 0.0
+            || !point.base_mhz.is_finite()
+            || point.base_mhz <= 0.0
+            || !point.offset_mhz.is_finite()
+            || !effective.is_finite()
+            || effective <= 0.0
+        {
+            return Err(Error::Protocol(format!(
+                "V/F reply contains invalid coordinates at point {index}"
+            )));
+        }
+    }
+    if let Some(written) = written_points {
+        if reply.cached {
+            return Err(Error::Protocol(
+                "V/F write reply must not return a cached table".into(),
+            ));
+        }
+        for adjustment in written {
+            let point = reply
+                .curve
+                .points
+                .get(usize::from(adjustment.index))
+                .ok_or_else(|| {
+                    Error::Protocol(format!(
+                        "V/F write reply is missing written index {}",
+                        adjustment.index
+                    ))
+                })?;
+            if point.offset_mhz != f64::from(adjustment.offset_mhz) {
+                return Err(Error::Protocol(format!(
+                    "V/F write reply offset at index {} was {}, expected {}",
+                    adjustment.index, point.offset_mhz, adjustment.offset_mhz
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_amd_range(field: &str, range: Option<AmdRange>, value: i64) -> Result<(), Error> {
+    let Some(range) = range else {
+        return Ok(());
+    };
+    let min = i64::from(range.min);
+    let max = i64::from(range.max);
+    if min > max {
+        return Err(Error::Protocol(format!(
+            "AMD {field} capability range has reversed bounds"
+        )));
+    }
+    match (range.step, range.step_origin) {
+        (None, None) => {}
+        (Some(0), _) => {
+            return Err(Error::Protocol(format!(
+                "AMD {field} capability range has a zero step"
+            )));
+        }
+        (Some(step), Some(origin)) => {
+            let step = i64::from(step);
+            let origin = i64::from(origin);
+            let first = min + (origin - min).rem_euclid(step);
+            if first > max {
+                return Err(Error::Protocol(format!(
+                    "AMD {field} capability range contains no value at step {step}"
+                )));
+            }
+            if (value - origin).rem_euclid(step) != 0 {
+                return Err(Error::Protocol(format!(
+                    "AMD {field} value {value} does not align with step {step} from {origin}"
+                )));
+            }
+        }
+        _ => {
+            return Err(Error::Protocol(format!(
+                "AMD {field} capability range has incomplete step information"
+            )));
+        }
+    }
+    if !(min..=max).contains(&value) {
+        return Err(Error::Protocol(format!(
+            "AMD {field} value {value} is outside reported range {min}..={max}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_amd_tuning_state(
+    reply: &AmdTuningState,
+    expected_binding: &GpuBinding,
+    expected_simulated: bool,
+    expected_tuning: Option<&AmdTuning>,
+) -> Result<(), Error> {
+    reply
+        .binding
+        .validate()
+        .map_err(|e| Error::Protocol(e.to_string()))?;
+    if &reply.binding != expected_binding || reply.simulated != expected_simulated {
+        return Err(Error::Protocol(
+            "AMD tuning reply identifies a different GPU binding or daemon mode".into(),
+        ));
+    }
+    reply
+        .tuning
+        .validate()
+        .map_err(|e| Error::Protocol(e.to_string()))?;
+    let caps = &reply.capabilities;
+    validate_amd_range(
+        "core_min_mhz",
+        caps.core_min_mhz,
+        i64::from(reply.tuning.core_min_mhz),
+    )?;
+    validate_amd_range(
+        "core_max_mhz",
+        caps.core_max_mhz,
+        i64::from(reply.tuning.core_max_mhz),
+    )?;
+    validate_amd_range(
+        "voltage_offset_mv",
+        caps.voltage_offset_mv,
+        i64::from(reply.tuning.voltage_offset_mv),
+    )?;
+    for anchor in &reply.tuning.fan_curve {
+        validate_amd_range(
+            "fan_temperature_c",
+            caps.fan_temperature_c,
+            i64::from(anchor.temperature_c),
+        )?;
+        validate_amd_range(
+            "fan_duty_percent",
+            caps.fan_duty_percent,
+            i64::from(anchor.duty_percent),
+        )?;
+    }
+    if expected_tuning.is_some_and(|expected| &reply.tuning != expected) {
+        return Err(Error::Protocol(
+            "AMD tuning write reply does not match requested tuning".into(),
         ));
     }
     Ok(())
@@ -339,6 +718,199 @@ fn emit(out: &mut impl Write, value: &impl Serialize, json: bool) -> Result<bool
     Ok(true)
 }
 
+fn emit_inventory(
+    out: &mut impl Write,
+    observations: &GpuObservations,
+    json: bool,
+) -> Result<bool, Error> {
+    if json {
+        return emit(out, observations, true);
+    }
+    writeln!(
+        out,
+        "GPU inventory ({})",
+        mode_label(observations.simulated)
+    )
+    .map_err(Error::Output)?;
+    if observations.devices.is_empty() {
+        writeln!(out, "No matching GPUs").map_err(Error::Output)?;
+        out.flush().map_err(Error::Output)?;
+        return Ok(true);
+    }
+    let rows = observations
+        .devices
+        .iter()
+        .map(|gpu| {
+            let binding = &gpu.binding;
+            let uuid = binding
+                .uuid
+                .as_deref()
+                .map(output::clean)
+                .unwrap_or_else(|| "unavailable".into());
+            vec![
+                vendor_label(binding.vendor).into(),
+                binding.bdf.to_string(),
+                uuid,
+                binding.generation.to_string(),
+                output::clean(&gpu.provider),
+            ]
+        })
+        .collect::<Vec<_>>();
+    output::table(
+        out,
+        &["VENDOR", "BDF", "UUID", "GENERATION", "PROVIDER"],
+        &rows,
+    )
+    .map_err(Error::Output)?;
+    out.flush().map_err(Error::Output)?;
+    Ok(true)
+}
+
+fn emit_vf_result(out: &mut impl Write, result: &VfResult, json: bool) -> Result<bool, Error> {
+    if json {
+        return emit(out, result, true);
+    }
+    let binding = &result.binding;
+    let uuid = binding
+        .uuid
+        .as_deref()
+        .map(output::clean)
+        .unwrap_or_else(|| "unavailable".into());
+    let lock = match result.curve.lock {
+        VfLock::None => "none".into(),
+        VfLock::Node { index } => format!("node {index}"),
+        VfLock::Frequency { mhz } => format!("{mhz} MHz"),
+    };
+    writeln!(out, "V/F table ({})", mode_label(result.simulated)).map_err(Error::Output)?;
+    let meta = vec![
+        vec!["vendor".into(), vendor_label(binding.vendor).into()],
+        vec!["bdf".into(), binding.bdf.to_string()],
+        vec!["uuid".into(), uuid],
+        vec!["generation".into(), binding.generation.to_string()],
+        vec!["domain".into(), domain_label(result.domain).into()],
+        vec!["table".into(), table_label(result.table).into()],
+        vec!["lock".into(), lock],
+        vec!["source".into(), output::clean(&result.source)],
+        vec!["sampled_at_ns".into(), result.sampled_at_ns.to_string()],
+        vec!["cache_age_ms".into(), result.cache_age_ms.to_string()],
+        vec!["cached".into(), result.cached.to_string()],
+    ];
+    output::table(out, &["FIELD", "VALUE"], &meta).map_err(Error::Output)?;
+    writeln!(out).map_err(Error::Output)?;
+    let rows = result
+        .curve
+        .points
+        .iter()
+        .enumerate()
+        .map(|(index, point)| {
+            vec![
+                index.to_string(),
+                point.mv.to_string(),
+                point.base_mhz.to_string(),
+                point.offset_mhz.to_string(),
+                (point.base_mhz + point.offset_mhz).to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    output::table(
+        out,
+        &["INDEX", "mV", "BASE MHz", "OFFSET MHz", "EFFECTIVE MHz"],
+        &rows,
+    )
+    .map_err(Error::Output)?;
+    out.flush().map_err(Error::Output)?;
+    Ok(true)
+}
+
+fn amd_cap_row(control: &str, range: Option<AmdRange>) -> Vec<String> {
+    match range {
+        Some(range) => vec![
+            control.into(),
+            range.min.to_string(),
+            range.max.to_string(),
+            range
+                .step
+                .map(|step| step.to_string())
+                .unwrap_or_else(|| "-".into()),
+            range
+                .step_origin
+                .map(|origin| origin.to_string())
+                .unwrap_or_else(|| "-".into()),
+        ],
+        None => vec![
+            control.into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+        ],
+    }
+}
+
+fn emit_amd_tuning(
+    out: &mut impl Write,
+    state: &AmdTuningState,
+    json: bool,
+) -> Result<bool, Error> {
+    if json {
+        return emit(out, state, true);
+    }
+    let binding = &state.binding;
+    let uuid = binding
+        .uuid
+        .as_deref()
+        .map(output::clean)
+        .unwrap_or_else(|| "unavailable".into());
+    writeln!(out, "AMD tuning ({})", mode_label(state.simulated)).map_err(Error::Output)?;
+    let meta = vec![
+        vec!["vendor".into(), vendor_label(binding.vendor).into()],
+        vec!["bdf".into(), binding.bdf.to_string()],
+        vec!["uuid".into(), uuid],
+        vec!["generation".into(), binding.generation.to_string()],
+        vec![
+            "core_min_mhz".into(),
+            format!("{} MHz", state.tuning.core_min_mhz),
+        ],
+        vec![
+            "core_max_mhz".into(),
+            format!("{} MHz", state.tuning.core_max_mhz),
+        ],
+        vec![
+            "voltage_offset_mv".into(),
+            format!("{} mV", state.tuning.voltage_offset_mv),
+        ],
+    ];
+    output::table(out, &["FIELD", "VALUE"], &meta).map_err(Error::Output)?;
+    writeln!(out, "\nCapabilities").map_err(Error::Output)?;
+    let caps = &state.capabilities;
+    let cap_rows = vec![
+        amd_cap_row("core_min_mhz", caps.core_min_mhz),
+        amd_cap_row("core_max_mhz", caps.core_max_mhz),
+        amd_cap_row("voltage_offset_mv", caps.voltage_offset_mv),
+        amd_cap_row("fan_temperature_c", caps.fan_temperature_c),
+        amd_cap_row("fan_duty_percent", caps.fan_duty_percent),
+    ];
+    output::table(out, &["CONTROL", "MIN", "MAX", "STEP", "ORIGIN"], &cap_rows)
+        .map_err(Error::Output)?;
+    writeln!(out, "\nFan curve").map_err(Error::Output)?;
+    let fan_rows = state
+        .tuning
+        .fan_curve
+        .iter()
+        .enumerate()
+        .map(|(index, anchor)| {
+            vec![
+                index.to_string(),
+                anchor.temperature_c.to_string(),
+                anchor.duty_percent.to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    output::table(out, &["POINT", "TEMP C", "DUTY %"], &fan_rows).map_err(Error::Output)?;
+    out.flush().map_err(Error::Output)?;
+    Ok(true)
+}
+
 fn emit_observations(
     out: &mut impl Write,
     observations: &GpuObservations,
@@ -347,12 +919,12 @@ fn emit_observations(
     if json {
         return emit(out, observations, true);
     }
-    let mode = if observations.simulated {
-        "simulator"
-    } else {
-        "hardware"
-    };
-    writeln!(out, "GPU telemetry ({mode})").map_err(Error::Output)?;
+    writeln!(
+        out,
+        "GPU telemetry ({})",
+        mode_label(observations.simulated)
+    )
+    .map_err(Error::Output)?;
     if observations.devices.is_empty() {
         writeln!(out, "No matching GPUs").map_err(Error::Output)?;
     }
@@ -414,8 +986,13 @@ fn emit_observations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use isg_protocol::v04::{ComputeBackend, GpuVendor, StressWorkload, TerminationReason};
-    use isg_protocol::{read_frame, write_frame, EffectiveRole, Request, Response, RpcError};
+    use isg_protocol::v04::{
+        AmdFanAnchor, AmdTuningCaps, ComputeBackend, GpuObservation, GpuVendor, StressWorkload,
+        TerminationReason,
+    };
+    use isg_protocol::{
+        read_frame, write_frame, EffectiveRole, Request, Response, RpcError, VfCurve, VfPoint,
+    };
     use serde_json::{json, Value};
     use std::fs;
     use std::path::PathBuf;
@@ -423,6 +1000,7 @@ mod tests {
 
     const BDF: &str = "0000:21:00.0";
     const OTHER_BDF: &str = "0000:40:00.0";
+    const AMD_BDF: &str = "0000:7e:00.0";
     const RUN_ID: u64 = u64::MAX;
 
     struct TempFile {
@@ -462,6 +1040,82 @@ mod tests {
             uuid: Some("GPU-unit-test".into()),
             generation: 99,
             vendor: GpuVendor::Nvidia,
+        }
+    }
+
+    fn sample_amd_binding() -> GpuBinding {
+        GpuBinding {
+            bdf: bdf(AMD_BDF),
+            uuid: Some("SIM-AMD-7E00".into()),
+            generation: 9_007_199_254_740_993,
+            vendor: GpuVendor::Amd,
+        }
+    }
+
+    fn sample_vf_result(simulated: bool, cached: bool, offset_mhz: f64) -> VfResult {
+        VfResult {
+            binding: sample_binding(),
+            simulated,
+            domain: VfDomain::Graphics,
+            table: VfTable::Current,
+            curve: VfCurve {
+                points: vec![
+                    VfPoint {
+                        mv: 700.0,
+                        base_mhz: 1100.0,
+                        offset_mhz,
+                    },
+                    VfPoint {
+                        mv: 800.0,
+                        base_mhz: 1350.0,
+                        offset_mhz: 0.0,
+                    },
+                ],
+                lock: VfLock::None,
+            },
+            sampled_at_ns: 6_000_000,
+            cache_age_ms: 0,
+            cached,
+            source: "sim.nvidia.graphics.current".into(),
+        }
+    }
+
+    fn sample_amd_caps() -> AmdTuningCaps {
+        let range = |min, max, step, origin| AmdRange {
+            min,
+            max,
+            step: Some(step),
+            step_origin: Some(origin),
+        };
+        AmdTuningCaps {
+            core_min_mhz: Some(range(300, 2500, 25, 300)),
+            core_max_mhz: Some(range(500, 3000, 25, 500)),
+            voltage_offset_mv: Some(range(-150, 50, 5, 0)),
+            fan_temperature_c: Some(range(20, 100, 1, 20)),
+            fan_duty_percent: Some(range(0, 100, 1, 0)),
+        }
+    }
+
+    fn sample_amd_tuning() -> AmdTuning {
+        AmdTuning {
+            core_min_mhz: 500,
+            core_max_mhz: 2400,
+            voltage_offset_mv: -25,
+            fan_curve: [(35, 0), (50, 25), (65, 50), (80, 75), (95, 100)].map(
+                |(temperature_c, duty_percent)| AmdFanAnchor {
+                    temperature_c,
+                    duty_percent,
+                },
+            ),
+        }
+    }
+
+    fn sample_amd_state(simulated: bool, tuning: AmdTuning) -> AmdTuningState {
+        AmdTuningState {
+            binding: sample_amd_binding(),
+            simulated,
+            capabilities: sample_amd_caps(),
+            tuning,
         }
     }
 
@@ -722,5 +1376,313 @@ mod tests {
             }
             other => panic!("expected Remote(-32005), got {}", other.value()),
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_inventory_aborts_on_wrong_vendor_before_sending_target_rpc() {
+        let (mut session, mut peer) = Session::pair();
+        let inv = json!({
+            "simulated": true,
+            "devices": [{
+                "binding": sample_amd_binding(),
+                "provider": "sim-amdgpu",
+                "readings": []
+            }]
+        });
+        let server = tokio::spawn(async move {
+            let first = read_req(&mut peer).await.unwrap();
+            assert_eq!(first.method, "gpu.inventory");
+            assert_eq!(
+                first.params,
+                json!({"device": AMD_BDF, "require_sim": true})
+            );
+            send_ok(&mut peer, first.id, inv).await;
+            assert!(read_req(&mut peer).await.is_none());
+        });
+
+        let mut out = Vec::new();
+        let err = run_session(
+            &mut session,
+            Command::VfRead {
+                device: bdf(AMD_BDF),
+                domain: VfDomain::Graphics,
+                table: VfTable::Current,
+                binding: None,
+            },
+            None,
+            true,
+            true,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        drop(session);
+        server.await.unwrap();
+        assert!(matches!(err, Error::Input(_)));
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn vf_and_amd_commands_with_binding_check_whoami_and_abort_under_sim_guard() {
+        let (mut session, mut peer) = Session::pair();
+        let server = tokio::spawn(async move {
+            let first = read_req(&mut peer).await.unwrap();
+            assert_eq!(first.method, "whoami");
+            send_ok(
+                &mut peer,
+                first.id,
+                serde_json::to_value(WhoAmI {
+                    can_write: true,
+                    effective_role: EffectiveRole::Administrator,
+                    sim_mode: false,
+                })
+                .unwrap(),
+            )
+            .await;
+            assert!(read_req(&mut peer).await.is_none());
+        });
+
+        let mut out = Vec::new();
+        let err = run_session(
+            &mut session,
+            Command::AmdTuningRead {
+                device: bdf(AMD_BDF),
+                binding: Some(sample_amd_binding()),
+            },
+            None,
+            true,
+            true,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        drop(session);
+        server.await.unwrap();
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[test]
+    fn validate_vf_result_rejects_cached_writes_offset_mismatches_and_malformed_curves() {
+        let binding = sample_binding();
+        let written = [VfAdjustment {
+            index: 0,
+            offset_mhz: -15,
+        }];
+        let ok = sample_vf_result(true, false, -15.0);
+        expect_ok(validate_vf_result(
+            &ok,
+            &binding,
+            true,
+            VfDomain::Graphics,
+            VfTable::Current,
+            Some(&written),
+        ));
+
+        // Cached write reply is rejected, while cached read reply is allowed.
+        let cached = sample_vf_result(true, true, -15.0);
+        expect_ok(validate_vf_result(
+            &cached,
+            &binding,
+            true,
+            VfDomain::Graphics,
+            VfTable::Current,
+            None,
+        ));
+        assert!(matches!(
+            validate_vf_result(
+                &cached,
+                &binding,
+                true,
+                VfDomain::Graphics,
+                VfTable::Current,
+                Some(&written)
+            ),
+            Err(Error::Protocol(_))
+        ));
+
+        // Wrong offset at written index or missing written index.
+        let wrong_offset = sample_vf_result(true, false, -10.0);
+        assert!(matches!(
+            validate_vf_result(
+                &wrong_offset,
+                &binding,
+                true,
+                VfDomain::Graphics,
+                VfTable::Current,
+                Some(&written)
+            ),
+            Err(Error::Protocol(_))
+        ));
+        assert!(matches!(
+            validate_vf_result(
+                &ok,
+                &binding,
+                true,
+                VfDomain::Graphics,
+                VfTable::Current,
+                Some(&[VfAdjustment {
+                    index: 2,
+                    offset_mhz: 0
+                }])
+            ),
+            Err(Error::Protocol(_))
+        ));
+
+        // Wrong binding, mode, domain, table, empty source, empty points, invalid point, invalid lock.
+        let mut wrong_mode = ok.clone();
+        wrong_mode.simulated = false;
+        let mut wrong_domain = ok.clone();
+        wrong_domain.domain = VfDomain::Memory;
+        let mut wrong_table = ok.clone();
+        wrong_table.table = VfTable::Base;
+        let mut empty_source = ok.clone();
+        empty_source.source = "   ".into();
+        let mut empty_points = ok.clone();
+        empty_points.curve.points.clear();
+        let mut non_positive_eff = ok.clone();
+        non_positive_eff.curve.points[0].offset_mhz = -1100.0;
+        let mut bad_node_lock = ok.clone();
+        bad_node_lock.curve.lock = VfLock::Node { index: 5 };
+        let mut bad_freq_lock = ok.clone();
+        bad_freq_lock.curve.lock = VfLock::Frequency { mhz: 0 };
+
+        for bad in [
+            wrong_mode,
+            wrong_domain,
+            wrong_table,
+            empty_source,
+            empty_points,
+            non_positive_eff,
+            bad_node_lock,
+            bad_freq_lock,
+        ] {
+            assert!(matches!(
+                validate_vf_result(
+                    &bad,
+                    &binding,
+                    true,
+                    VfDomain::Graphics,
+                    VfTable::Current,
+                    None
+                ),
+                Err(Error::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_amd_tuning_state_checks_ranges_step_grid_and_unclamped_equality() {
+        let binding = sample_amd_binding();
+        let requested = sample_amd_tuning();
+        let state = sample_amd_state(true, requested.clone());
+        expect_ok(validate_amd_tuning_state(
+            &state,
+            &binding,
+            true,
+            Some(&requested),
+        ));
+
+        // Clamped write accepts a different valid in-range reply; unclamped write rejects it.
+        let mut clamped_tuning = requested.clone();
+        clamped_tuning.voltage_offset_mv = -150;
+        let clamped_state = sample_amd_state(true, clamped_tuning);
+        expect_ok(validate_amd_tuning_state(
+            &clamped_state,
+            &binding,
+            true,
+            None,
+        ));
+        assert!(matches!(
+            validate_amd_tuning_state(&clamped_state, &binding, true, Some(&requested)),
+            Err(Error::Protocol(_))
+        ));
+
+        // Out-of-range value, off-step value, reversed range, zero step, partial step metadata.
+        let mut out_of_range = state.clone();
+        out_of_range.tuning.voltage_offset_mv = -155;
+        let mut off_step = state.clone();
+        off_step.tuning.voltage_offset_mv = -23;
+        let mut reversed_range = state.clone();
+        reversed_range.capabilities.core_min_mhz = Some(AmdRange {
+            min: 2500,
+            max: 300,
+            step: None,
+            step_origin: None,
+        });
+        let mut zero_step = state.clone();
+        zero_step.capabilities.core_min_mhz = Some(AmdRange {
+            min: 300,
+            max: 2500,
+            step: Some(0),
+            step_origin: Some(300),
+        });
+        let mut incomplete_step = state.clone();
+        incomplete_step.capabilities.core_min_mhz = Some(AmdRange {
+            min: 300,
+            max: 2500,
+            step: Some(25),
+            step_origin: None,
+        });
+        let mut wrong_mode = state.clone();
+        wrong_mode.simulated = false;
+
+        for bad in [
+            out_of_range,
+            off_step,
+            reversed_range,
+            zero_step,
+            incomplete_step,
+            wrong_mode,
+        ] {
+            assert!(matches!(
+                validate_amd_tuning_state(&bad, &binding, true, None),
+                Err(Error::Protocol(_))
+            ));
+        }
+
+        // Physical readback may omit optional ranges (None).
+        let mut physical = sample_amd_state(false, requested);
+        physical.capabilities.voltage_offset_mv = None;
+        expect_ok(validate_amd_tuning_state(&physical, &binding, false, None));
+    }
+
+    #[test]
+    fn human_formatters_escape_control_characters_and_render_tables() {
+        let mut inv_out = Vec::new();
+        let inv = GpuObservations {
+            simulated: true,
+            devices: vec![GpuObservation {
+                binding: GpuBinding {
+                    bdf: bdf(BDF),
+                    uuid: Some("GPU\x1b[31m-evil".into()),
+                    generation: 7,
+                    vendor: GpuVendor::Nvidia,
+                },
+                provider: "sim\n.nvml".into(),
+                readings: Vec::new(),
+            }],
+        };
+        expect_ok(emit_inventory(&mut inv_out, &inv, false));
+        let inv_text = String::from_utf8(inv_out).unwrap();
+        assert!(!inv_text.contains('\x1b'));
+        assert!(inv_text.contains("VENDOR") && inv_text.contains("\\u{1b}[31m"));
+        assert!(inv_text.contains("sim\\n.nvml"));
+
+        let mut vf_out = Vec::new();
+        let mut vf = sample_vf_result(true, false, -15.0);
+        vf.source = "sim\x1b[2J.graphics".into();
+        expect_ok(emit_vf_result(&mut vf_out, &vf, false));
+        let vf_text = String::from_utf8(vf_out).unwrap();
+        assert!(!vf_text.contains('\x1b'));
+        assert!(vf_text.contains("EFFECTIVE MHz") && vf_text.contains("1085"));
+        assert!(vf_text.contains("\\u{1b}[2J"));
+
+        let mut amd_out = Vec::new();
+        let mut amd = sample_amd_state(true, sample_amd_tuning());
+        amd.binding.uuid = Some("SIM\r\nAMD".into());
+        expect_ok(emit_amd_tuning(&mut amd_out, &amd, false));
+        let amd_text = String::from_utf8(amd_out).unwrap();
+        assert!(amd_text.contains("Capabilities") && amd_text.contains("Fan curve"));
+        assert!(amd_text.contains("SIM\\r\\nAMD"));
     }
 }

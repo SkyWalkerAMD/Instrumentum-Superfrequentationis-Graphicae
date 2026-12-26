@@ -4,7 +4,7 @@ mod controls;
 mod simulation;
 
 pub use controls::{clamp_tuning, validate_tuning};
-pub use simulation::SimAmd;
+pub use simulation::{SimAmd, SimAmdFault};
 
 #[cfg(target_os = "linux")]
 mod overdrive;

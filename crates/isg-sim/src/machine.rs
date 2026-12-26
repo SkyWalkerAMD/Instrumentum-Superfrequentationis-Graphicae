@@ -1011,6 +1011,13 @@ impl Machine {
                 p.default_mw = *default_mw;
                 p.max_mw = *max_mw;
             }
+            SimFault::AmdTuningFault { .. }
+            | SimFault::AmdTuningCaps { .. }
+            | SimFault::AmdScenario { .. } => {
+                return Err(IsgError::unsupported(
+                    "AMD simulator fault requires simulated AMD GPU 0000:7e:00.0",
+                ));
+            }
         }
         self.deliver_due_replies();
         Ok(())
@@ -1269,5 +1276,38 @@ impl Machine {
         }
         json!({"schema_version":self.schema_version,"family":self.family,"driver":self.version,"boot_id":self.boot_id,"now_ns":self.now_ns,"sleeping":self.sleeping,
             "devices":devices,"psu":self.psu,"writes":writes,"operations":operations,"pending_rules":self.rules,"late_replies":self.late_replies,"symbols":self.symbols})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvml_machine_rejects_amd_only_sim_faults_as_unsupported() {
+        let mut machine = Machine::new("modern-pair", 570).unwrap();
+        let bdf = machine.devices[0].identity.bdf.clone();
+        let actor = Actor::default();
+        let before = machine.inspect();
+        for fault in [
+            SimFault::AmdTuningFault {
+                read: Some(ErrorKind::Unsupported),
+                write: None,
+            },
+            SimFault::AmdTuningCaps {
+                capabilities: AmdTuningCaps::default(),
+            },
+            SimFault::AmdScenario {
+                scenario: AmdSimScenario::OverdriveClamp,
+            },
+        ] {
+            let err = machine.inject(&bdf, &fault, &actor).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Unsupported);
+            assert_eq!(
+                err.message,
+                "AMD simulator fault requires simulated AMD GPU 0000:7e:00.0"
+            );
+        }
+        assert_eq!(machine.inspect(), before);
     }
 }

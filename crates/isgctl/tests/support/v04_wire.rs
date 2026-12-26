@@ -763,3 +763,814 @@ fn stress_lookup_fails_closed_on_device_lost_and_fatal_errors_without_inventory_
         json!({"error":lost, "source":"daemon"})
     );
 }
+
+const AMD_BDF: &str = "0000:7e:00.0";
+
+fn amd_binding() -> Value {
+    json!({"bdf": AMD_BDF, "uuid": "SIM-AMD-7E00", "generation": GENERATION, "vendor": "amd"})
+}
+
+fn amd_inventory(simulated: bool) -> Value {
+    json!({"simulated": simulated, "devices": [
+        {"binding": amd_binding(), "provider": if simulated { "sim-amdgpu" } else { "amdgpu-sysfs" }, "readings": []}
+    ]})
+}
+
+fn mixed_inventory(simulated: bool) -> Value {
+    json!({"simulated": simulated, "devices": [
+        {"binding": binding(), "provider": if simulated { "sim.nvml" } else { "nvml" }, "readings": []},
+        {"binding": amd_binding(), "provider": if simulated { "sim-amdgpu" } else { "amdgpu-sysfs" }, "readings": []}
+    ]})
+}
+
+fn vf_reply(
+    simulated: bool,
+    domain: &str,
+    table: &str,
+    cached: bool,
+    offsets: [f64; 2],
+    source: &str,
+) -> Value {
+    json!({
+        "binding": binding(),
+        "simulated": simulated,
+        "domain": domain,
+        "table": table,
+        "curve": {
+            "points": [
+                {"mv": 700.0, "base_mhz": 1100.0, "offset_mhz": offsets[0]},
+                {"mv": 800.0, "base_mhz": 1350.0, "offset_mhz": offsets[1]}
+            ],
+            "lock": {"kind": "none"}
+        },
+        "sampled_at_ns": 6_000_000_u64,
+        "cache_age_ms": 0,
+        "cached": cached,
+        "source": source
+    })
+}
+
+fn amd_tuning_value(voltage_offset_mv: i32) -> Value {
+    json!({
+        "core_min_mhz": 500,
+        "core_max_mhz": 2400,
+        "voltage_offset_mv": voltage_offset_mv,
+        "fan_curve": [
+            {"temperature_c": 35, "duty_percent": 0},
+            {"temperature_c": 50, "duty_percent": 25},
+            {"temperature_c": 65, "duty_percent": 50},
+            {"temperature_c": 80, "duty_percent": 75},
+            {"temperature_c": 95, "duty_percent": 100}
+        ]
+    })
+}
+
+fn amd_state_reply(simulated: bool, tuning: Value) -> Value {
+    json!({
+        "binding": amd_binding(),
+        "simulated": simulated,
+        "capabilities": {
+            "core_min_mhz": {"min": 300, "max": 2500, "step": 25, "step_origin": 300},
+            "core_max_mhz": {"min": 500, "max": 3000, "step": 25, "step_origin": 500},
+            "voltage_offset_mv": {"min": -150, "max": 50, "step": 5, "step_origin": 0},
+            "fan_temperature_c": {"min": 20, "max": 100, "step": 1, "step_origin": 20},
+            "fan_duty_percent": {"min": 0, "max": 100, "step": 1, "step_origin": 0}
+        },
+        "tuning": tuning
+    })
+}
+
+#[test]
+fn telemetry_inventory_round_trips_json_human_control_escaping_and_rejects_readings() {
+    let fixture = SocketFixture::new();
+    let expected = mixed_inventory(true);
+    let output = fixture.run(
+        &["--sim", "telemetry", "inventory", "--json"],
+        |req, stream| {
+            assert_eq!(req, gpu_query(1, "gpu.inventory", None, true));
+            ok(stream, expected.clone());
+        },
+    );
+    success(&output);
+    assert_eq!(single(&output), expected);
+
+    // Human table output sanitizes control characters in provider strings.
+    let mut dirty = inventory(false);
+    dirty["devices"][0]["provider"] = json!("nvml\x1b[31m\nfake");
+    let human = fixture.run(
+        &["telemetry", "inventory", "--device", BDF],
+        |req, stream| {
+            assert_eq!(req, gpu_query(1, "gpu.inventory", Some(BDF), false));
+            ok(stream, dirty.clone());
+        },
+    );
+    success(&human);
+    let text = std::str::from_utf8(&human.stdout).unwrap();
+    assert!(!text.contains('\x1b'), "raw escape leaked: {text:?}");
+    for token in [
+        "GPU inventory (hardware)",
+        "VENDOR",
+        "BDF",
+        "UUID",
+        "GENERATION",
+        "PROVIDER",
+        "nvidia",
+        BDF,
+        "nvml\\u{1b}[31m\\nfake",
+    ] {
+        assert!(text.contains(token), "missing {token} in {text:?}");
+    }
+
+    // Empty inventory prints the empty marker.
+    let empty = fixture.run(&["telemetry", "inventory"], |req, stream| {
+        assert_eq!(req, gpu_query(1, "gpu.inventory", None, false));
+        ok(stream, json!({"simulated": false, "devices": []}));
+    });
+    success(&empty);
+    assert!(std::str::from_utf8(&empty.stdout)
+        .unwrap()
+        .contains("No matching GPUs"));
+
+    // Inventory containing readings or violating --sim is rejected as protocol error.
+    for (case, bad) in [
+        (
+            "readings in inventory",
+            json!({"simulated": true, "devices": [card(BDF, 1)]}),
+        ),
+        ("hardware under --sim", mixed_inventory(false)),
+    ] {
+        let output = fixture.run(
+            &["--sim", "telemetry", "inventory", "--json"],
+            |req, stream| {
+                assert_eq!(req, gpu_query(1, "gpu.inventory", None, true));
+                ok(stream, bad.clone());
+            },
+        );
+        protocol_error(&output, case);
+    }
+}
+
+#[test]
+fn vf_read_and_write_round_trip_inventory_resolution_saved_binding_and_human_output() {
+    let fixture = SocketFixture::new();
+    let base_reply = vf_reply(
+        true,
+        "memory",
+        "base",
+        false,
+        [0.0, 0.0],
+        "sim.nvidia.memory.base",
+    );
+    let read_out = fixture.run(
+        &[
+            "--sim", "vf", "read", "--device", BDF, "--domain", "memory", "--table", "base",
+            "--json",
+        ],
+        |first, stream| {
+            assert_eq!(first, gpu_query(1, "gpu.inventory", Some(BDF), true));
+            ok(stream, inventory(true));
+            answer_next(
+                stream,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "vf.read",
+                    "params": {
+                        "binding": binding(),
+                        "domain": "memory",
+                        "table": "base",
+                        "require_sim": true
+                    }
+                }),
+                base_reply.clone(),
+            );
+        },
+    );
+    success(&read_out);
+    assert_eq!(single(&read_out), base_reply);
+
+    // Human output with default domain/table and escaped control sequences in source.
+    let dirty_vf = vf_reply(
+        false,
+        "graphics",
+        "current",
+        true,
+        [-15.0, 20.0],
+        "nvml\x1b[2J.current",
+    );
+    let human = fixture.run(&["vf", "read", "--device", BDF], |first, stream| {
+        assert_eq!(first, gpu_query(1, "gpu.inventory", Some(BDF), false));
+        ok(stream, inventory(false));
+        answer_next(
+            stream,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "vf.read",
+                "params": {
+                    "binding": binding(),
+                    "domain": "graphics",
+                    "table": "current",
+                    "require_sim": false
+                }
+            }),
+            dirty_vf.clone(),
+        );
+    });
+    success(&human);
+    let text = std::str::from_utf8(&human.stdout).unwrap();
+    assert!(!text.contains('\x1b'), "raw escape leaked: {text:?}");
+    for token in [
+        "V/F table (hardware)",
+        "INDEX",
+        "mV",
+        "BASE MHz",
+        "OFFSET MHz",
+        "EFFECTIVE MHz",
+        "1085",
+        "1370",
+        "nvml\\u{1b}[2J.current",
+    ] {
+        assert!(text.contains(token), "missing {token} in {text:?}");
+    }
+
+    // vf write via --point resolves binding through gpu.inventory.
+    let write_reply = vf_reply(
+        true,
+        "graphics",
+        "current",
+        false,
+        [-15.0, 25.0],
+        "sim.nvidia.graphics.current",
+    );
+    let write_out = fixture.run(
+        &[
+            "--sim", "vf", "write", "--device", BDF, "--point", "0=-15", "--point", "1=25",
+            "--json",
+        ],
+        |first, stream| {
+            assert_eq!(first, gpu_query(1, "gpu.inventory", Some(BDF), true));
+            ok(stream, inventory(true));
+            answer_next(
+                stream,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "vf.write",
+                    "params": {
+                        "binding": binding(),
+                        "domain": "graphics",
+                        "points": [
+                            {"index": 0, "offset_mhz": -15},
+                            {"index": 1, "offset_mhz": 25}
+                        ],
+                        "require_sim": true
+                    }
+                }),
+                write_reply.clone(),
+            );
+        },
+    );
+    success(&write_out);
+    assert_eq!(single(&write_out), write_reply);
+
+    // vf write with --binding @inventory.json and --points - (stdin) uses whoami bypass.
+    let inv_file = TempBindingFile::new(&mixed_inventory(true));
+    let inv_at = inv_file.at_arg();
+    let stdin_points = br#"[{"index":0,"offset_mhz":-15},{"index":1,"offset_mhz":25}]"#;
+    let saved_out = fixture.run_stdin(
+        &[
+            "--sim",
+            "vf",
+            "write",
+            "--device",
+            BDF,
+            "--points",
+            "-",
+            "--binding",
+            &inv_at,
+            "--json",
+        ],
+        stdin_points,
+        |first, stream| {
+            assert_eq!(
+                first,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "whoami", "params": {}})
+            );
+            ok(stream, whoami_reply(true));
+            answer_next(
+                stream,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "vf.write",
+                    "params": {
+                        "binding": binding(),
+                        "domain": "graphics",
+                        "points": [
+                            {"index": 0, "offset_mhz": -15},
+                            {"index": 1, "offset_mhz": 25}
+                        ],
+                        "require_sim": true
+                    }
+                }),
+                write_reply.clone(),
+            );
+        },
+    );
+    success(&saved_out);
+    assert_eq!(single(&saved_out), write_reply);
+
+    // vf read with --binding - (stdin VfResult envelope) uses whoami bypass.
+    let stdin_vf_binding = serde_json::to_vec(&write_reply).unwrap();
+    let vf_env_out = fixture.run_stdin(
+        &[
+            "--sim",
+            "vf",
+            "read",
+            "--device",
+            BDF,
+            "--binding",
+            "-",
+            "--json",
+        ],
+        &stdin_vf_binding,
+        |first, stream| {
+            assert_eq!(
+                first,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "whoami", "params": {}})
+            );
+            ok(stream, whoami_reply(true));
+            answer_next(
+                stream,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "vf.read",
+                    "params": {
+                        "binding": binding(),
+                        "domain": "graphics",
+                        "table": "current",
+                        "require_sim": true
+                    }
+                }),
+                write_reply.clone(),
+            );
+        },
+    );
+    success(&vf_env_out);
+    assert_eq!(single(&vf_env_out), write_reply);
+}
+
+#[test]
+fn vf_commands_reject_wrong_vendor_protocol_mismatches_and_propagate_daemon_errors() {
+    let fixture = SocketFixture::new();
+
+    // Wrong vendor returned from gpu.inventory stops before sending vf.read.
+    let wrong_vendor = fixture.run(
+        &["--sim", "vf", "read", "--device", AMD_BDF, "--json"],
+        |first, stream| {
+            assert_eq!(first, gpu_query(1, "gpu.inventory", Some(AMD_BDF), true));
+            ok(stream, amd_inventory(true));
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        },
+    );
+    assert!(!wrong_vendor.status.success());
+    assert_eq!(single(&wrong_vendor)["source"], "input");
+
+    // --binding with --sim aborts on whoami sim_mode=false before sending vf.write.
+    let raw_binding = serde_json::to_string(&binding()).unwrap();
+    let sim_mismatch = fixture.run(
+        &[
+            "--sim",
+            "vf",
+            "write",
+            "--device",
+            BDF,
+            "--point",
+            "0=-15",
+            "--binding",
+            &raw_binding,
+            "--json",
+        ],
+        |first, stream| {
+            assert_eq!(
+                first,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "whoami", "params": {}})
+            );
+            ok(stream, whoami_reply(false));
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        },
+    );
+    protocol_error(&sim_mismatch, "vf write whoami sim guard");
+
+    // Protocol mismatch rejections on vf.write reply.
+    let base_valid = vf_reply(
+        true,
+        "graphics",
+        "current",
+        false,
+        [-15.0, 0.0],
+        "sim.nvidia.graphics.current",
+    );
+    let mut cached_reply = base_valid.clone();
+    cached_reply["cached"] = json!(true);
+    let mut wrong_offset = base_valid.clone();
+    wrong_offset["curve"]["points"][0]["offset_mhz"] = json!(-10.0);
+    let mut wrong_table = base_valid.clone();
+    wrong_table["table"] = json!("base");
+    let mut wrong_domain = base_valid.clone();
+    wrong_domain["domain"] = json!("memory");
+    let mut wrong_gen = base_valid.clone();
+    wrong_gen["binding"]["generation"] = json!(GENERATION - 1);
+    let mut empty_source = base_valid.clone();
+    empty_source["source"] = json!("  ");
+    let mut empty_points = base_valid.clone();
+    empty_points["curve"]["points"] = json!([]);
+
+    for (label, bad_reply) in [
+        ("cached write reply", cached_reply),
+        ("wrong offset readback", wrong_offset),
+        ("wrong table", wrong_table),
+        ("wrong domain", wrong_domain),
+        ("wrong binding generation", wrong_gen),
+        ("empty source", empty_source),
+        ("empty points", empty_points),
+    ] {
+        let output = fixture.run(
+            &[
+                "--sim",
+                "vf",
+                "write",
+                "--device",
+                BDF,
+                "--point",
+                "0=-15",
+                "--binding",
+                &raw_binding,
+                "--json",
+            ],
+            |first, stream| {
+                assert_eq!(first["method"], "whoami");
+                ok(stream, whoami_reply(true));
+                let second = subsequent_request(stream);
+                assert_eq!(second["method"], "vf.write");
+                frame(
+                    stream,
+                    &json!({"jsonrpc": "2.0", "id": 2, "result": bad_reply}),
+                );
+            },
+        );
+        protocol_error(&output, label);
+    }
+
+    // Daemon error codes propagate unchanged with source=daemon.
+    for code in [-32003, -32004, -32005, -32010, -32602] {
+        let err = json!({"code": code, "message": format!("daemon error {code}")});
+        let output = fixture.run(
+            &[
+                "--sim",
+                "vf",
+                "read",
+                "--device",
+                BDF,
+                "--binding",
+                &raw_binding,
+                "--json",
+            ],
+            |first, stream| {
+                assert_eq!(first["method"], "whoami");
+                ok(stream, whoami_reply(true));
+                let second = subsequent_request(stream);
+                assert_eq!(second["method"], "vf.read");
+                frame(stream, &json!({"jsonrpc": "2.0", "id": 2, "error": err}));
+            },
+        );
+        assert!(!output.status.success(), "{code}");
+        assert_eq!(single(&output), json!({"error": err, "source": "daemon"}));
+    }
+}
+
+#[test]
+fn amd_tuning_read_and_write_round_trip_flags_overlay_clamp_binding_and_human_output() {
+    let fixture = SocketFixture::new();
+    let initial = amd_tuning_value(0);
+    let initial_state = amd_state_reply(true, initial.clone());
+
+    // amd-tuning read resolves binding via gpu.inventory.
+    let read_out = fixture.run(
+        &["--sim", "amd-tuning", "read", "--device", AMD_BDF, "--json"],
+        |first, stream| {
+            assert_eq!(first, gpu_query(1, "gpu.inventory", Some(AMD_BDF), true));
+            ok(stream, amd_inventory(true));
+            answer_next(
+                stream,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "amd.tuning.read",
+                    "params": {"binding": amd_binding(), "require_sim": true}
+                }),
+                initial_state.clone(),
+            );
+        },
+    );
+    success(&read_out);
+    assert_eq!(single(&read_out), initial_state);
+
+    // Physical amd-tuning read human output with an omitted optional capability range.
+    let mut hw_state = amd_state_reply(false, amd_tuning_value(-25));
+    hw_state["capabilities"]["voltage_offset_mv"] = Value::Null;
+    let human = fixture.run(
+        &["amd-tuning", "read", "--device", AMD_BDF],
+        |first, stream| {
+            assert_eq!(first, gpu_query(1, "gpu.inventory", Some(AMD_BDF), false));
+            ok(stream, amd_inventory(false));
+            answer_next(
+                stream,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "amd.tuning.read",
+                    "params": {"binding": amd_binding(), "require_sim": false}
+                }),
+                hw_state.clone(),
+            );
+        },
+    );
+    success(&human);
+    let text = std::str::from_utf8(&human.stdout).unwrap();
+    for token in [
+        "AMD tuning (hardware)",
+        "500 MHz",
+        "2400 MHz",
+        "-25 mV",
+        "Capabilities",
+        "CONTROL",
+        "Fan curve",
+        "POINT",
+        "TEMP C",
+        "DUTY %",
+    ] {
+        assert!(text.contains(token), "missing {token} in {text:?}");
+    }
+
+    // Standalone flags write without --clamp omits `clamp` on the wire.
+    let requested = amd_tuning_value(-25);
+    let applied_state = amd_state_reply(true, requested.clone());
+    let flag_write = fixture.run(
+        &[
+            "--sim",
+            "amd-tuning",
+            "write",
+            "--device",
+            AMD_BDF,
+            "--core-min-mhz",
+            "500",
+            "--core-max-mhz",
+            "2400",
+            "--voltage-offset-mv",
+            "-25",
+            "--fan-point",
+            "35=0",
+            "--fan-point",
+            "50=25",
+            "--fan-point",
+            "65=50",
+            "--fan-point",
+            "80=75",
+            "--fan-point",
+            "95=100",
+            "--json",
+        ],
+        |first, stream| {
+            assert_eq!(first, gpu_query(1, "gpu.inventory", Some(AMD_BDF), true));
+            ok(stream, amd_inventory(true));
+            let second = subsequent_request(stream);
+            assert!(
+                second["params"].get("clamp").is_none(),
+                "unclamped write must omit clamp: {second}"
+            );
+            assert_eq!(
+                second,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "amd.tuning.write",
+                    "params": {
+                        "binding": amd_binding(),
+                        "require_sim": true,
+                        "tuning": requested
+                    }
+                })
+            );
+            frame(
+                stream,
+                &json!({"jsonrpc": "2.0", "id": 2, "result": applied_state}),
+            );
+        },
+    );
+    success(&flag_write);
+    assert_eq!(single(&flag_write), applied_state);
+
+    // Overlay onto @state.json with --clamp and --binding @binding.json uses whoami bypass
+    // and accepts a valid clamped reply differing from the unclamped request.
+    let state_file = TempBindingFile::new(&initial_state);
+    let binding_file = TempBindingFile::new(&amd_binding());
+    let state_at = state_file.at_arg();
+    let binding_at = binding_file.at_arg();
+    let clamped_req = amd_tuning_value(-200);
+    let clamped_reply = amd_state_reply(true, amd_tuning_value(-150));
+    let clamp_out = fixture.run(
+        &[
+            "--sim",
+            "amd-tuning",
+            "write",
+            "--device",
+            AMD_BDF,
+            "--tuning",
+            &state_at,
+            "--voltage-offset-mv",
+            "-200",
+            "--clamp",
+            "--binding",
+            &binding_at,
+            "--json",
+        ],
+        |first, stream| {
+            assert_eq!(
+                first,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "whoami", "params": {}})
+            );
+            ok(stream, whoami_reply(true));
+            answer_next(
+                stream,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "amd.tuning.write",
+                    "params": {
+                        "binding": amd_binding(),
+                        "require_sim": true,
+                        "tuning": clamped_req,
+                        "clamp": true
+                    }
+                }),
+                clamped_reply.clone(),
+            );
+        },
+    );
+    success(&clamp_out);
+    assert_eq!(single(&clamp_out), clamped_reply);
+
+    // Stdin --tuning with 5 --fan-point overrides replaces fan_curve cleanly.
+    let mut replaced_curve = initial.clone();
+    replaced_curve["fan_curve"] = json!([
+        {"temperature_c": 30, "duty_percent": 10},
+        {"temperature_c": 45, "duty_percent": 30},
+        {"temperature_c": 60, "duty_percent": 50},
+        {"temperature_c": 75, "duty_percent": 75},
+        {"temperature_c": 90, "duty_percent": 95}
+    ]);
+    let replaced_reply = amd_state_reply(true, replaced_curve.clone());
+    let stdin_out = fixture.run_stdin(
+        &[
+            "--sim",
+            "amd-tuning",
+            "write",
+            "--device",
+            AMD_BDF,
+            "--tuning",
+            "-",
+            "--fan-point",
+            "30=10",
+            "--fan-point",
+            "45=30",
+            "--fan-point",
+            "60=50",
+            "--fan-point",
+            "75=75",
+            "--fan-point",
+            "90=95",
+            "--json",
+        ],
+        serde_json::to_vec(&initial).unwrap().as_slice(),
+        |first, stream| {
+            assert_eq!(first, gpu_query(1, "gpu.inventory", Some(AMD_BDF), true));
+            ok(stream, amd_inventory(true));
+            answer_next(
+                stream,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "amd.tuning.write",
+                    "params": {
+                        "binding": amd_binding(),
+                        "require_sim": true,
+                        "tuning": replaced_curve
+                    }
+                }),
+                replaced_reply.clone(),
+            );
+        },
+    );
+    success(&stdin_out);
+    assert_eq!(single(&stdin_out), replaced_reply);
+}
+
+#[test]
+fn amd_tuning_rejects_wrong_vendor_unclamped_mismatch_range_errors_and_propagates_daemon_errors() {
+    let fixture = SocketFixture::new();
+
+    // Wrong vendor from gpu.inventory stops before sending amd.tuning.read.
+    let wrong_vendor = fixture.run(
+        &["--sim", "amd-tuning", "read", "--device", BDF, "--json"],
+        |first, stream| {
+            assert_eq!(first, gpu_query(1, "gpu.inventory", Some(BDF), true));
+            ok(stream, inventory(true));
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        },
+    );
+    assert!(!wrong_vendor.status.success());
+    assert_eq!(single(&wrong_vendor)["source"], "input");
+
+    // Unclamped write rejects a reply whose tuning differs from the requested tuning,
+    // and rejects malformed capability ranges or out-of-range values.
+    let raw_amd_binding = serde_json::to_string(&amd_binding()).unwrap();
+    let requested = amd_tuning_value(-25);
+    let req_inline = serde_json::to_string(&requested).unwrap();
+
+    let different_tuning = amd_state_reply(true, amd_tuning_value(-20));
+    let mut out_of_range = amd_state_reply(true, amd_tuning_value(-25));
+    out_of_range["capabilities"]["voltage_offset_mv"]["min"] = json!(-20);
+    let off_step = amd_state_reply(true, amd_tuning_value(-23));
+    let mut reversed_cap = amd_state_reply(true, amd_tuning_value(-25));
+    reversed_cap["capabilities"]["core_min_mhz"]["min"] = json!(2600);
+    let mut zero_step = amd_state_reply(true, amd_tuning_value(-25));
+    zero_step["capabilities"]["core_max_mhz"]["step"] = json!(0);
+    let wrong_mode = amd_state_reply(false, amd_tuning_value(-25));
+
+    for (label, clamp, bad_reply) in [
+        ("unclamped tuning mismatch", false, different_tuning),
+        ("out-of-range tuning", false, out_of_range),
+        ("off-step tuning", true, off_step),
+        ("reversed capability range", false, reversed_cap),
+        ("zero capability step", false, zero_step),
+        ("mode mismatch", false, wrong_mode),
+    ] {
+        let mut args = vec![
+            "--sim",
+            "amd-tuning",
+            "write",
+            "--device",
+            AMD_BDF,
+            "--tuning",
+            &req_inline,
+            "--binding",
+            &raw_amd_binding,
+            "--json",
+        ];
+        if clamp {
+            args.push("--clamp");
+        }
+        let output = fixture.run(&args, |first, stream| {
+            assert_eq!(first["method"], "whoami");
+            ok(stream, whoami_reply(true));
+            let second = subsequent_request(stream);
+            assert_eq!(second["method"], "amd.tuning.write");
+            frame(
+                stream,
+                &json!({"jsonrpc": "2.0", "id": 2, "result": bad_reply}),
+            );
+        });
+        protocol_error(&output, label);
+    }
+
+    // Daemon error codes propagate unchanged with source=daemon.
+    for code in [-32003, -32004, -32005, -32010, -32602] {
+        let err = json!({"code": code, "message": format!("amd daemon error {code}")});
+        let output = fixture.run(
+            &[
+                "--sim",
+                "amd-tuning",
+                "write",
+                "--device",
+                AMD_BDF,
+                "--tuning",
+                &req_inline,
+                "--binding",
+                &raw_amd_binding,
+                "--json",
+            ],
+            |first, stream| {
+                assert_eq!(first["method"], "whoami");
+                ok(stream, whoami_reply(true));
+                let second = subsequent_request(stream);
+                assert_eq!(second["method"], "amd.tuning.write");
+                frame(stream, &json!({"jsonrpc": "2.0", "id": 2, "error": err}));
+            },
+        );
+        assert!(!output.status.success(), "{code}");
+        assert_eq!(single(&output), json!({"error": err, "source": "daemon"}));
+    }
+}

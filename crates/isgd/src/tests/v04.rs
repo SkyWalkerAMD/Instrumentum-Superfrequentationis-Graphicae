@@ -8,6 +8,9 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
+#[path = "sim_amd.rs"]
+mod sim_amd;
+
 const LARGE_GENERATION: u64 = (1 << 53) + 1;
 
 struct RpcWorker {
@@ -738,4 +741,937 @@ async fn stress_run_completes_and_passes_after_starting_client_disconnects_mid_r
     assert_eq!(rig.observed()["writes"], writes_before);
 
     rpc.stop().await;
+}
+
+async fn download_recording(s: &mut UnixStream, id: u64, expected_bytes: u64) -> Vec<u8> {
+    let mut payload = Vec::new();
+    loop {
+        let page: RecordPage = result(
+            s,
+            "record-read",
+            json!({"recording_id": id, "offset": payload.len(), "limit": 4096}),
+        )
+        .await;
+        payload.extend(page.data);
+        assert_eq!(page.next_offset, payload.len() as u64);
+        if page.eof {
+            break;
+        }
+    }
+    assert_eq!(payload.len() as u64, expected_bytes);
+    payload
+}
+
+fn parse_recording_lines(payload: &[u8]) -> Vec<RecordingLine> {
+    std::str::from_utf8(payload)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let parsed: RecordingLine = serde_json::from_str(line).unwrap();
+            parsed.validate().unwrap();
+            parsed
+        })
+        .collect()
+}
+
+fn open_replay(dir: &Path, name: &str, payload: &[u8]) -> isg_telemetry_bus::Replay {
+    let path = dir.join(name);
+    std::fs::write(&path, payload).unwrap();
+    isg_telemetry_bus::Replay::open(&path).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_recording_captures_multivendor_observations_and_full_stress_lifecycles() {
+    let rig = Rig::new();
+    let mut service = rig.open();
+    let (launch_tx, launch_rx) = std::sync::mpsc::channel();
+    service
+        .gpu04
+        .stress
+        .set_test_launcher(move |run_id, plan, simulated, run| {
+            launch_tx.send((run_id, plan, simulated, run)).unwrap();
+            Ok(())
+        });
+    let rpc = RpcWorker::start(service).await;
+    let mut monitor = rpc.monitor();
+    let mut admin = rpc.admin();
+
+    let inv = observations(&mut monitor, None).await;
+    let nv = inv
+        .devices
+        .iter()
+        .find(|d| d.binding.vendor == GpuVendor::Nvidia)
+        .unwrap()
+        .binding
+        .clone();
+    let amd = inv
+        .devices
+        .iter()
+        .find(|d| d.binding.vendor == GpuVendor::Amd)
+        .unwrap()
+        .binding
+        .clone();
+
+    // Invalid recording versions are rejected before starting storage.
+    error(&mut admin, "record-start", json!({"version": 0}), -32602).await;
+    error(&mut admin, "record-start", json!({"version": 3}), -32602).await;
+
+    // A historical stress run completed before record-start must not be re-emitted into v2.
+    let pre_started: StressStatus = result(&mut admin, "stress.start", stress_plan(&nv)).await;
+    let (pre_id, pre_plan, _, pre_run) = launch_rx.try_recv().unwrap();
+    assert_eq!(pre_id, pre_started.run_id);
+    pre_run.event(WorkerEvent::Ready {
+        run_id: pre_id,
+        binding: nv.clone(),
+        backend: ComputeBackend::Simulator,
+    });
+    pre_run.event(WorkerEvent::Progress {
+        run_id: pre_id,
+        binding: nv.clone(),
+        completed_work: pre_plan.expected_min_work,
+        data_errors: 0,
+    });
+    pre_run.event(WorkerEvent::Final {
+        run_id: pre_id,
+        binding: nv.clone(),
+        completed_work: pre_plan.expected_min_work,
+        data_errors: 0,
+        reason: TerminationReason::Completed,
+        measurement: None,
+    });
+    pre_run.cleaned(true);
+
+    let started_rec: RecordStatus = result(&mut admin, "record-start", json!({"version": 2})).await;
+    assert!(started_rec.active);
+    assert_eq!(started_rec.version, Some(RECORDING_VERSION_V2));
+    let status_rec: RecordStatus = result(&mut monitor, "record-status", json!({})).await;
+    assert!(status_rec.active);
+    assert_eq!(status_rec.version, Some(RECORDING_VERSION_V2));
+
+    worker_poll(&rpc.tx).await;
+
+    // 1. NVIDIA VRAM run: start -> intermediate progress -> terminal Completed (passed).
+    let mut nv_plan = stress_plan(&nv);
+    nv_plan["timeout_ms"] = json!(10_000);
+    let nv_started: StressStatus = result(&mut admin, "stress.start", nv_plan).await;
+    let (nv_run_id, nv_launched, _, nv_run) = launch_rx.try_recv().unwrap();
+    assert_eq!(nv_run_id, nv_started.run_id);
+    nv_run.event(WorkerEvent::Ready {
+        run_id: nv_run_id,
+        binding: nv.clone(),
+        backend: ComputeBackend::Simulator,
+    });
+    nv_run.event(WorkerEvent::Progress {
+        run_id: nv_run_id,
+        binding: nv.clone(),
+        completed_work: 4096,
+        data_errors: 0,
+    });
+    worker_poll(&rpc.tx).await;
+    nv_run.event(WorkerEvent::Progress {
+        run_id: nv_run_id,
+        binding: nv.clone(),
+        completed_work: nv_launched.expected_min_work,
+        data_errors: 0,
+    });
+    nv_run.event(WorkerEvent::Final {
+        run_id: nv_run_id,
+        binding: nv.clone(),
+        completed_work: nv_launched.expected_min_work,
+        data_errors: 0,
+        reason: TerminationReason::Completed,
+        measurement: None,
+    });
+    nv_run.cleaned(true);
+    worker_poll(&rpc.tx).await;
+
+    // 2. AMD Interconnect run: start -> progress -> stress.cancel -> Cancelled.
+    let amd_cancel_plan = json!({
+        "binding": amd,
+        "workload": "interconnect",
+        "expected_min_work": 65536,
+        "timeout_ms": 10_000,
+        "seed": 23,
+        "require_sim": true,
+    });
+    let amd_cancel_started: StressStatus =
+        result(&mut admin, "stress.start", amd_cancel_plan).await;
+    let (amd_cancel_id, _, _, amd_cancel_run) = launch_rx.try_recv().unwrap();
+    assert_eq!(amd_cancel_id, amd_cancel_started.run_id);
+    amd_cancel_run.event(WorkerEvent::Ready {
+        run_id: amd_cancel_id,
+        binding: amd.clone(),
+        backend: ComputeBackend::Simulator,
+    });
+    amd_cancel_run.event(WorkerEvent::Progress {
+        run_id: amd_cancel_id,
+        binding: amd.clone(),
+        completed_work: 2048,
+        data_errors: 0,
+    });
+    let _: StressStatus = result(&mut monitor, "stress.status", lookup(&amd, amd_cancel_id)).await;
+    let cancelled: StressStatus =
+        result(&mut admin, "stress.cancel", lookup(&amd, amd_cancel_id)).await;
+    assert_eq!(
+        cancelled.termination_reason,
+        Some(TerminationReason::Cancelled)
+    );
+    amd_cancel_run.cleaned(false);
+
+    // 3. AMD VRAM run invalidated to DeviceLost via sim-inject device_loss.
+    let mut amd_loss_plan = stress_plan(&amd);
+    amd_loss_plan["timeout_ms"] = json!(10_000);
+    let amd_loss_started: StressStatus = result(&mut admin, "stress.start", amd_loss_plan).await;
+    let (amd_loss_id, _, _, amd_loss_run) = launch_rx.try_recv().unwrap();
+    assert_eq!(amd_loss_id, amd_loss_started.run_id);
+    amd_loss_run.event(WorkerEvent::Ready {
+        run_id: amd_loss_id,
+        binding: amd.clone(),
+        backend: ComputeBackend::Simulator,
+    });
+    amd_loss_run.event(WorkerEvent::Progress {
+        run_id: amd_loss_id,
+        binding: amd.clone(),
+        completed_work: 1024,
+        data_errors: 0,
+    });
+    let _: Value = result(
+        &mut admin,
+        "sim-inject",
+        json!({"device": a(), "fault": {"kind": "advance", "ms": 600}}),
+    )
+    .await;
+    let _: Value = result(
+        &mut admin,
+        "sim-inject",
+        json!({"device": amd.bdf, "fault": {"kind": "amd_scenario", "scenario": "device_loss"}}),
+    )
+    .await;
+    amd_loss_run.cleaned(false);
+
+    let stopped: RecordStatus = result(&mut admin, "record-stop", json!({})).await;
+    assert!(!stopped.active);
+    assert_eq!(stopped.version, Some(RECORDING_VERSION_V2));
+    assert_eq!(stopped.dropped, 0);
+    assert!(stopped.bytes > 0);
+
+    let payload = download_recording(&mut monitor, started_rec.recording_id, stopped.bytes).await;
+    let lines = parse_recording_lines(&payload);
+    assert!(lines
+        .iter()
+        .all(|line| line.version == RECORDING_VERSION_V2));
+    assert!(lines
+        .windows(2)
+        .all(|pair| pair[0].at_mono_ns <= pair[1].at_mono_ns));
+    assert!(lines.iter().any(|line| matches!(
+        &line.event,
+        RecordingEvent::StressStatus { status }
+            if status.run_id == nv_run_id
+                && status.completed_work == 4096
+                && status.termination_reason.is_none()
+    )));
+    assert!(lines.iter().all(|line| !matches!(
+        &line.event,
+        RecordingEvent::StressStatus { status } if status.run_id == pre_id
+    )));
+
+    let replay_dir = tempfile::tempdir().unwrap();
+    let replay = open_replay(replay_dir.path(), "v2-full.jsonl", &payload);
+    assert_eq!(replay.version(), RECORDING_VERSION_V2);
+    let first_obs_pos = lines
+        .iter()
+        .find(|line| matches!(line.event, RecordingEvent::GpuObservations { .. }))
+        .map(|line| {
+            line.at_mono_ns
+                .saturating_sub(replay.start_mono_ns().unwrap())
+        })
+        .expect("v2 observations recorded");
+    let obs = replay
+        .observations_at(first_obs_pos)
+        .expect("v2 observations available at first capture");
+    assert!(obs
+        .observations
+        .devices
+        .iter()
+        .any(|d| d.binding.vendor == GpuVendor::Nvidia && d.provider == "sim.nvml"));
+    assert!(obs
+        .observations
+        .devices
+        .iter()
+        .any(|d| d.binding.vendor == GpuVendor::Amd && d.provider == "sim-amdgpu"));
+
+    let runs = replay.stress_runs_at(replay.duration_ns());
+    assert_eq!(runs.len(), 3);
+    let find_run = |id| runs.iter().find(|r| r.status.run_id == id).unwrap();
+    let r_nv = find_run(nv_run_id);
+    assert_eq!(
+        r_nv.status.termination_reason,
+        Some(TerminationReason::Completed)
+    );
+    assert!(r_nv.status.passed());
+    assert_eq!(r_nv.status.completed_work, 65536);
+    assert!(!r_nv.gap_after);
+
+    let r_cancel = find_run(amd_cancel_id);
+    assert_eq!(
+        r_cancel.status.termination_reason,
+        Some(TerminationReason::Cancelled)
+    );
+    assert!(!r_cancel.status.passed());
+    assert_eq!(r_cancel.status.completed_work, 2048);
+
+    let r_lost = find_run(amd_loss_id);
+    assert_eq!(
+        r_lost.status.termination_reason,
+        Some(TerminationReason::DeviceLost)
+    );
+    assert!(!r_lost.status.passed());
+    assert_eq!(r_lost.status.completed_work, 1024);
+
+    rpc.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_recording_flushes_fast_sub_100ms_stress_without_nv_equipment() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = offline_service(dir.path(), true);
+    let (done_tx, done_rx) = oneshot::channel();
+    let mut done_tx = Some(done_tx);
+    service
+        .gpu04
+        .stress
+        .set_test_launcher(move |run_id, plan, simulated, run| {
+            assert!(simulated);
+            let done_tx = done_tx.take().expect("launcher called once");
+            thread::spawn(move || {
+                run.event(WorkerEvent::Ready {
+                    run_id,
+                    binding: plan.binding.clone(),
+                    backend: ComputeBackend::Simulator,
+                });
+                run.event(WorkerEvent::Progress {
+                    run_id,
+                    binding: plan.binding.clone(),
+                    completed_work: plan.expected_min_work,
+                    data_errors: 0,
+                });
+                run.event(WorkerEvent::Final {
+                    run_id,
+                    binding: plan.binding,
+                    completed_work: plan.expected_min_work,
+                    data_errors: 0,
+                    reason: TerminationReason::Completed,
+                    measurement: None,
+                });
+                run.cleaned(true);
+                let _ = done_tx.send(());
+            });
+            Ok(())
+        });
+
+    let rpc = RpcWorker::start(service).await;
+    let mut monitor = rpc.monitor();
+    let mut admin = rpc.admin();
+    let inv = observations(&mut monitor, None).await;
+    assert_eq!(inv.devices.len(), 1);
+    let amd = inv.devices[0].binding.clone();
+
+    let started_rec: RecordStatus = result(&mut admin, "record-start", json!({"version": 2})).await;
+    assert_eq!(started_rec.version, Some(RECORDING_VERSION_V2));
+
+    // Complete a sub-100ms stress run with zero intermediate worker_poll or stress.status calls.
+    let started: StressStatus = result(&mut admin, "stress.start", stress_plan(&amd)).await;
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let stopped: RecordStatus = result(&mut admin, "record-stop", json!({})).await;
+    assert_eq!(stopped.version, Some(RECORDING_VERSION_V2));
+    assert_eq!(stopped.dropped, 0);
+    assert!(stopped.bytes > 0);
+
+    let payload = download_recording(&mut monitor, started_rec.recording_id, stopped.bytes).await;
+    let lines = parse_recording_lines(&payload);
+    assert!(lines
+        .iter()
+        .all(|line| line.version == RECORDING_VERSION_V2));
+    assert!(lines
+        .windows(2)
+        .all(|pair| pair[0].at_mono_ns <= pair[1].at_mono_ns));
+
+    let replay = open_replay(dir.path(), "v2-fast.jsonl", &payload);
+    assert_eq!(replay.version(), RECORDING_VERSION_V2);
+    let obs = replay
+        .observations_at(replay.duration_ns())
+        .expect("RecordStop flushed initial observations");
+    assert_eq!(obs.observations.devices.len(), 1);
+    assert_eq!(obs.observations.devices[0].provider, "sim-amdgpu");
+    let runs = replay.stress_runs_at(replay.duration_ns());
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status.run_id, started.run_id);
+    assert_eq!(
+        runs[0].status.termination_reason,
+        Some(TerminationReason::Completed)
+    );
+    assert!(runs[0].status.passed());
+
+    rpc.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_recording_during_stress_emits_only_v1_lines_with_zero_drops() {
+    let rig = Rig::new();
+    let mut service = rig.open();
+    let (launch_tx, launch_rx) = std::sync::mpsc::channel();
+    service
+        .gpu04
+        .stress
+        .set_test_launcher(move |run_id, plan, simulated, run| {
+            launch_tx.send((run_id, plan, simulated, run)).unwrap();
+            Ok(())
+        });
+    let rpc = RpcWorker::start(service).await;
+    let mut monitor = rpc.monitor();
+    let mut admin = rpc.admin();
+    let inv = observations(&mut monitor, Some(a())).await;
+    let nv = inv.devices[0].binding.clone();
+
+    let start_reply = call(&mut admin, "record-start", json!({})).await;
+    assert!(start_reply["result"].get("version").is_none());
+    let started_rec: RecordStatus = serde_json::from_value(start_reply["result"].clone()).unwrap();
+    assert_eq!(started_rec.version, None);
+
+    worker_poll(&rpc.tx).await;
+    let started: StressStatus = result(&mut admin, "stress.start", stress_plan(&nv)).await;
+    let (run_id, plan, _, run) = launch_rx.try_recv().unwrap();
+    assert_eq!(run_id, started.run_id);
+    run.event(WorkerEvent::Ready {
+        run_id,
+        binding: nv.clone(),
+        backend: ComputeBackend::Simulator,
+    });
+    run.event(WorkerEvent::Progress {
+        run_id,
+        binding: nv.clone(),
+        completed_work: plan.expected_min_work,
+        data_errors: 0,
+    });
+    run.event(WorkerEvent::Final {
+        run_id,
+        binding: nv.clone(),
+        completed_work: plan.expected_min_work,
+        data_errors: 0,
+        reason: TerminationReason::Completed,
+        measurement: None,
+    });
+    run.cleaned(true);
+    let _: StressStatus = result(&mut monitor, "stress.status", lookup(&nv, run_id)).await;
+    worker_poll(&rpc.tx).await;
+
+    let stop_reply = call(&mut admin, "record-stop", json!({})).await;
+    assert!(stop_reply["result"].get("version").is_none());
+    let stopped: RecordStatus = serde_json::from_value(stop_reply["result"].clone()).unwrap();
+    assert_eq!(stopped.version, None);
+    assert_eq!(stopped.dropped, 0);
+    assert!(stopped.bytes > 0);
+
+    let payload = download_recording(&mut monitor, started_rec.recording_id, stopped.bytes).await;
+    let lines = parse_recording_lines(&payload);
+    assert!(!lines.is_empty());
+    assert!(lines
+        .iter()
+        .all(|line| line.version == RECORDING_VERSION_V1));
+    assert!(lines
+        .iter()
+        .any(|line| matches!(line.event, RecordingEvent::Frame { .. })));
+    assert!(lines.iter().all(|line| !matches!(
+        line.event,
+        RecordingEvent::GpuObservations { .. }
+            | RecordingEvent::StressStatus { .. }
+            | RecordingEvent::Gap { .. }
+    )));
+
+    let replay_dir = tempfile::tempdir().unwrap();
+    let replay = open_replay(replay_dir.path(), "v1-only.jsonl", &payload);
+    assert_eq!(replay.version(), RECORDING_VERSION_V1);
+
+    rpc.stop().await;
+}
+
+fn submit_recording_sync<T: DeserializeOwned>(service: &service::Service, cmd: V03Command) -> T {
+    let (tx, rx) = oneshot::channel();
+    service.recording.submit(cmd, tx);
+    let answer = rx.blocking_recv().unwrap().unwrap();
+    match answer {
+        ipc::Answer::Json(value) => serde_json::from_value(value).unwrap(),
+        ipc::Answer::Snapshot(_) => panic!("unexpected snapshot from recording command"),
+    }
+}
+
+fn download_recording_sync(service: &service::Service, id: u64, expected_bytes: u64) -> Vec<u8> {
+    let mut payload = Vec::new();
+    loop {
+        let page: RecordPage = submit_recording_sync(
+            service,
+            V03Command::RecordRead(RecordReadParams {
+                recording_id: id,
+                offset: payload.len() as u64,
+                limit: 4096,
+            }),
+        );
+        payload.extend(page.data);
+        assert_eq!(page.next_offset, payload.len() as u64);
+        if page.eof {
+            break;
+        }
+    }
+    assert_eq!(payload.len() as u64, expected_bytes);
+    payload
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_recording_resets_clock_across_sessions_after_nvml_disconnect() {
+    let rig = Rig::new();
+    let rpc = RpcWorker::start(rig.open()).await;
+    let mut monitor = rpc.monitor();
+    let mut admin = rpc.admin();
+
+    let s1: RecordStatus = result(&mut admin, "record-start", json!({"version": 2})).await;
+    assert_eq!(s1.version, Some(RECORDING_VERSION_V2));
+    worker_poll(&rpc.tx).await;
+    let _: Value = result(
+        &mut admin,
+        "sim-inject",
+        json!({"device": a(), "fault": {"kind": "advance", "ms": 5000}}),
+    )
+    .await;
+    let amd_bdf: PciBdf = "0000:7e:00.0".parse().unwrap();
+    let s1_inject: Value = result(
+        &mut admin,
+        "sim-inject",
+        json!({"device": amd_bdf, "fault": {"kind": "temperature", "c": 52}}),
+    )
+    .await;
+    let s1_virtual_ns = s1_inject["now_ns"].as_u64().unwrap();
+    let s1_stop: RecordStatus = result(&mut admin, "record-stop", json!({})).await;
+    assert_eq!(s1_stop.dropped, 0);
+
+    // Disconnect NVML equipment before starting v2 session #2.
+    drop(rig);
+
+    let s2: RecordStatus = result(&mut admin, "record-start", json!({"version": 2})).await;
+    assert_eq!(s2.version, Some(RECORDING_VERSION_V2));
+    assert_ne!(s2.recording_id, s1.recording_id);
+    let boot_before = isg_telemetry_bus::boottime_ns().unwrap();
+    let s2_inject: Value = result(
+        &mut admin,
+        "sim-inject",
+        json!({"device": amd_bdf, "fault": {"kind": "temperature", "c": 55}}),
+    )
+    .await;
+    let s2_now_ns = s2_inject["now_ns"].as_u64().unwrap();
+    assert!(
+        s2_now_ns >= boot_before,
+        "session #2 must use fresh boottime_ns ({boot_before}), not stale session #1 virtual clock ({s1_virtual_ns}); got {s2_now_ns}"
+    );
+    let s2_stop: RecordStatus = result(&mut admin, "record-stop", json!({})).await;
+    assert_eq!(s2_stop.dropped, 0);
+    assert!(s2_stop.bytes > 0);
+    let payload = download_recording(&mut monitor, s2.recording_id, s2_stop.bytes).await;
+    let lines = parse_recording_lines(&payload);
+    assert!(lines
+        .iter()
+        .all(|line| line.version == RECORDING_VERSION_V2));
+    assert!(lines
+        .windows(2)
+        .all(|pair| pair[0].at_mono_ns <= pair[1].at_mono_ns));
+
+    rpc.stop().await;
+}
+
+#[test]
+fn v2_recording_keeps_monotonic_clock_across_offline_online_and_scan_guard_events() {
+    // Part 1: v2 starts while NVML is offline (boottime_ns latched), then NVML connects mid-session.
+    let rig = Rig::new();
+    let state_dir = rig.dir.path().join("late-connect-state");
+    let store = ConfigStore::open(&state_dir).unwrap();
+    let opts = Options::try_parse_from([
+        "isgd",
+        "--sim",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--sim-socket",
+        rig.socket().to_str().unwrap(),
+    ])
+    .unwrap();
+    let mut service = service::Service::new(opts, store).unwrap();
+
+    let started: RecordStatus = submit_recording_sync(
+        &service,
+        V03Command::RecordStart(RecordStartParams {
+            version: RECORDING_VERSION_V2,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(started.version, Some(RECORDING_VERSION_V2));
+    service.record_v2_tick();
+
+    // NVML connects mid-session with a virtual clock far below boottime_ns.
+    service.connect().unwrap();
+    service.poll().unwrap();
+    let frame = service.snapshot().unwrap();
+    service.publish_recorded_frame(&frame);
+    service.guard_event(
+        &a(),
+        "12v-2x6",
+        frame.published_at_mono_ns,
+        Some(200_000),
+        "safeguard clamp".into(),
+    );
+    service.record_v2_observations(true);
+    service.flush_v2_recording();
+
+    let stopped: RecordStatus =
+        submit_recording_sync(&service, V03Command::RecordStop(EmptyParams {}));
+    assert_eq!(stopped.dropped, 0);
+    let payload = download_recording_sync(&service, started.recording_id, stopped.bytes);
+    let lines = parse_recording_lines(&payload);
+    assert!(lines
+        .iter()
+        .all(|line| line.version == RECORDING_VERSION_V2));
+    assert!(lines
+        .windows(2)
+        .all(|pair| pair[0].at_mono_ns <= pair[1].at_mono_ns));
+    assert!(lines
+        .iter()
+        .any(|l| matches!(l.event, RecordingEvent::GpuObservations { .. })));
+    assert!(lines
+        .iter()
+        .any(|l| matches!(l.event, RecordingEvent::Frame { .. })));
+    assert!(lines
+        .iter()
+        .any(|l| matches!(l.event, RecordingEvent::Safeguard { .. })));
+    drop(service);
+    drop(rig);
+
+    // Part 2: publish_scan and guard_event advance the v2 clock floor before NVML disconnects.
+    let rig = Rig::new();
+    let mut service = rig.open();
+    let started: RecordStatus = submit_recording_sync(
+        &service,
+        V03Command::RecordStart(RecordStartParams {
+            version: RECORDING_VERSION_V2,
+            ..Default::default()
+        }),
+    );
+    service
+        .scan_start(ScanStartParams {
+            device: a(),
+            limits: ScanLimits::default(),
+        })
+        .unwrap();
+    service
+        .gpu()
+        .unwrap()
+        .inject(&a(), &SimFault::Advance { ms: 2000 })
+        .unwrap();
+    service.step_scans();
+    let guard_ts = service.now().unwrap() + 100;
+    service.guard_event(&a(), "12v-2x6", guard_ts, None, "post-scan guard".into());
+
+    // Disconnect NVML; subsequent offline v2 emission must not regress below guard_ts.
+    drop(rig);
+    let post_disconnect_ns = service.recording_now_ns().unwrap();
+    assert!(post_disconnect_ns >= guard_ts);
+    service.record_v2_observations(true);
+    service.flush_v2_recording();
+
+    let stopped: RecordStatus =
+        submit_recording_sync(&service, V03Command::RecordStop(EmptyParams {}));
+    assert_eq!(stopped.dropped, 0);
+    let payload = download_recording_sync(&service, started.recording_id, stopped.bytes);
+    let lines = parse_recording_lines(&payload);
+    assert!(lines
+        .iter()
+        .all(|line| line.version == RECORDING_VERSION_V2));
+    assert!(lines
+        .windows(2)
+        .all(|pair| pair[0].at_mono_ns <= pair[1].at_mono_ns));
+    assert!(lines
+        .iter()
+        .any(|l| matches!(l.event, RecordingEvent::Scanner { .. })));
+    assert!(lines
+        .iter()
+        .any(|l| matches!(l.event, RecordingEvent::Safeguard { .. })));
+    assert!(lines
+        .iter()
+        .any(|l| matches!(l.event, RecordingEvent::GpuObservations { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_recording_preserves_active_stress_across_64_completed_runs_on_other_gpu() {
+    let rig = Rig::new();
+    let mut service = rig.open();
+    let (launch_tx, launch_rx) = std::sync::mpsc::channel();
+    service
+        .gpu04
+        .stress
+        .set_test_launcher(move |run_id, plan, simulated, run| {
+            launch_tx.send((run_id, plan, simulated, run)).unwrap();
+            Ok(())
+        });
+    let rpc = RpcWorker::start(service).await;
+    let mut monitor = rpc.monitor();
+    let mut admin = rpc.admin();
+
+    let inv = observations(&mut monitor, None).await;
+    let nv = inv
+        .devices
+        .iter()
+        .find(|d| d.binding.vendor == GpuVendor::Nvidia)
+        .unwrap()
+        .binding
+        .clone();
+    let amd = inv
+        .devices
+        .iter()
+        .find(|d| d.binding.vendor == GpuVendor::Amd)
+        .unwrap()
+        .binding
+        .clone();
+
+    // Start 1 long-running active stress job on GPU A (NVIDIA).
+    let mut nv_plan = stress_plan(&nv);
+    nv_plan["timeout_ms"] = json!(30_000);
+    let nv_started: StressStatus = result(&mut admin, "stress.start", nv_plan).await;
+    let (nv_id, nv_launched, _, nv_run) = launch_rx.try_recv().unwrap();
+    assert_eq!(nv_id, nv_started.run_id);
+    nv_run.event(WorkerEvent::Ready {
+        run_id: nv_id,
+        binding: nv.clone(),
+        backend: ComputeBackend::Simulator,
+    });
+    nv_run.event(WorkerEvent::Progress {
+        run_id: nv_id,
+        binding: nv.clone(),
+        completed_work: 1024,
+        data_errors: 0,
+    });
+
+    // Execute 64 short completed+cleaned runs on GPU B (AMD), exceeding MAX_RETAINED_RUNS.
+    for _ in 0..64 {
+        let short_started: StressStatus =
+            result(&mut admin, "stress.start", stress_plan(&amd)).await;
+        let (short_id, short_plan, _, short_run) = launch_rx.try_recv().unwrap();
+        assert_eq!(short_id, short_started.run_id);
+        short_run.event(WorkerEvent::Ready {
+            run_id: short_id,
+            binding: amd.clone(),
+            backend: ComputeBackend::Simulator,
+        });
+        short_run.event(WorkerEvent::Progress {
+            run_id: short_id,
+            binding: amd.clone(),
+            completed_work: short_plan.expected_min_work,
+            data_errors: 0,
+        });
+        short_run.event(WorkerEvent::Final {
+            run_id: short_id,
+            binding: amd.clone(),
+            completed_work: short_plan.expected_min_work,
+            data_errors: 0,
+            reason: TerminationReason::Completed,
+            measurement: None,
+        });
+        short_run.cleaned(true);
+    }
+
+    // Start v2 recording: active GPU A run must still be tracked, while all 64 prior AMD runs are excluded.
+    let started_rec: RecordStatus = result(&mut admin, "record-start", json!({"version": 2})).await;
+    worker_poll(&rpc.tx).await;
+    nv_run.event(WorkerEvent::Progress {
+        run_id: nv_id,
+        binding: nv.clone(),
+        completed_work: nv_launched.expected_min_work,
+        data_errors: 0,
+    });
+    nv_run.event(WorkerEvent::Final {
+        run_id: nv_id,
+        binding: nv.clone(),
+        completed_work: nv_launched.expected_min_work,
+        data_errors: 0,
+        reason: TerminationReason::Completed,
+        measurement: None,
+    });
+    nv_run.cleaned(true);
+
+    let stopped: RecordStatus = result(&mut admin, "record-stop", json!({})).await;
+    assert_eq!(stopped.dropped, 0);
+    let payload = download_recording(&mut monitor, started_rec.recording_id, stopped.bytes).await;
+    let replay_dir = tempfile::tempdir().unwrap();
+    let replay = open_replay(replay_dir.path(), "v2-eviction.jsonl", &payload);
+    let runs = replay.stress_runs_at(replay.duration_ns());
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status.run_id, nv_id);
+    assert_eq!(
+        runs[0].status.termination_reason,
+        Some(TerminationReason::Completed)
+    );
+    assert!(runs[0].status.passed());
+
+    rpc.stop().await;
+}
+
+fn spawn_cancellable_worker(run_id: u64, binding: GpuBinding, run: crate::stress04::WorkerRun) {
+    thread::spawn(move || {
+        run.event(WorkerEvent::Ready {
+            run_id,
+            binding: binding.clone(),
+            backend: ComputeBackend::Simulator,
+        });
+        run.event(WorkerEvent::Progress {
+            run_id,
+            binding,
+            completed_work: 512,
+            data_errors: 0,
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while run.stop_reason().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        run.cleaned(false);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_recording_flushes_on_sleep_reload_shutdown_and_ignores_errored_sim_inject() {
+    // 1. Sleep(true) and Reload flush Cancelled stress runs; errored SimInject emits zero frames.
+    let rig = Rig::new();
+    let mut service = rig.open();
+    service
+        .gpu04
+        .stress
+        .set_test_launcher(move |run_id, plan, _, run| {
+            spawn_cancellable_worker(run_id, plan.binding, run);
+            Ok(())
+        });
+    let rpc = RpcWorker::start(service).await;
+    let mut monitor = rpc.monitor();
+    let mut admin = rpc.admin();
+
+    let inv = observations(&mut monitor, Some(a())).await;
+    let nv = inv.devices[0].binding.clone();
+
+    // Errored SimInject must not acquire a Frame or trigger v2 polling.
+    let err_rec: RecordStatus = result(&mut admin, "record-start", json!({})).await;
+    error(
+        &mut admin,
+        "sim-inject",
+        json!({"device": "0000:7e:00.0", "fault": {"kind": "xid", "code": 31}}),
+        -32004,
+    )
+    .await;
+    let err_stop: RecordStatus = result(&mut admin, "record-stop", json!({})).await;
+    assert_eq!(err_stop.recording_id, err_rec.recording_id);
+    assert_eq!(err_stop.bytes, 0);
+    assert_eq!(err_stop.dropped, 0);
+
+    // Work::Sleep(true) flushes Cancelled stress state immediately after cleanup().
+    let sleep_rec: RecordStatus = result(&mut admin, "record-start", json!({"version": 2})).await;
+    let mut plan = stress_plan(&nv);
+    plan["timeout_ms"] = json!(10_000);
+    let sleep_started: StressStatus = result(&mut admin, "stress.start", plan).await;
+    let (tx, rx) = oneshot::channel();
+    rpc.tx.send(ipc::Work::Sleep(true, tx)).await.unwrap();
+    rx.await.unwrap().unwrap();
+    let sleep_stop: RecordStatus = result(&mut admin, "record-stop", json!({})).await;
+    assert_eq!(sleep_stop.dropped, 0);
+    let sleep_payload =
+        download_recording(&mut monitor, sleep_rec.recording_id, sleep_stop.bytes).await;
+    let replay_dir = tempfile::tempdir().unwrap();
+    let sleep_replay = open_replay(replay_dir.path(), "sleep.jsonl", &sleep_payload);
+    let sleep_runs = sleep_replay.stress_runs_at(sleep_replay.duration_ns());
+    assert_eq!(sleep_runs.len(), 1);
+    assert_eq!(sleep_runs[0].status.run_id, sleep_started.run_id);
+    assert_eq!(
+        sleep_runs[0].status.termination_reason,
+        Some(TerminationReason::Cancelled)
+    );
+
+    // Wake back up and verify Work::Reload also flushes Cancelled stress state.
+    let (tx, rx) = oneshot::channel();
+    rpc.tx.send(ipc::Work::Sleep(false, tx)).await.unwrap();
+    rx.await.unwrap().unwrap();
+    let inv2 = observations(&mut monitor, Some(a())).await;
+    let nv2 = inv2.devices[0].binding.clone();
+
+    let reload_rec: RecordStatus = result(&mut admin, "record-start", json!({"version": 2})).await;
+    let mut plan2 = stress_plan(&nv2);
+    plan2["timeout_ms"] = json!(10_000);
+    let reload_started: StressStatus = result(&mut admin, "stress.start", plan2).await;
+    let (tx, rx) = oneshot::channel();
+    rpc.tx
+        .send(ipc::Work::Reload(plugins::Registry::default(), tx))
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    let reload_stop: RecordStatus = result(&mut admin, "record-stop", json!({})).await;
+    assert_eq!(reload_stop.dropped, 0);
+    let reload_payload =
+        download_recording(&mut monitor, reload_rec.recording_id, reload_stop.bytes).await;
+    let reload_replay = open_replay(replay_dir.path(), "reload.jsonl", &reload_payload);
+    let reload_runs = reload_replay.stress_runs_at(reload_replay.duration_ns());
+    assert_eq!(reload_runs.len(), 1);
+    assert_eq!(reload_runs[0].status.run_id, reload_started.run_id);
+    assert_eq!(
+        reload_runs[0].status.termination_reason,
+        Some(TerminationReason::Cancelled)
+    );
+    rpc.stop().await;
+
+    // 2. Work::Shutdown flushes initial GpuObservations even when suspend_gate is already set.
+    let dir = tempfile::tempdir().unwrap();
+    let mut offline = offline_service(dir.path(), true);
+    let gate = offline.suspend_gate.clone();
+    offline
+        .gpu04
+        .stress
+        .set_test_launcher(move |run_id, plan, _, run| {
+            spawn_cancellable_worker(run_id, plan.binding, run);
+            Ok(())
+        });
+    let offline_rpc = RpcWorker::start(offline).await;
+    let mut off_monitor = offline_rpc.monitor();
+    let mut off_admin = offline_rpc.admin();
+    let amd_inv = observations(&mut off_monitor, None).await;
+    let amd = amd_inv.devices[0].binding.clone();
+
+    let shut_rec: RecordStatus =
+        result(&mut off_admin, "record-start", json!({"version": 2})).await;
+    let mut amd_plan = stress_plan(&amd);
+    amd_plan["timeout_ms"] = json!(10_000);
+    let shut_started: StressStatus = result(&mut off_admin, "stress.start", amd_plan).await;
+    // Simulate main.rs setting suspend_gate before sending Work::Shutdown with zero prior polls.
+    gate.store(true, std::sync::atomic::Ordering::Release);
+    offline_rpc.stop().await;
+
+    let persisted = dir
+        .path()
+        .join("state")
+        .join("recordings")
+        .join(format!("capture-{}.jsonl", shut_rec.recording_id));
+    let shut_replay = isg_telemetry_bus::Replay::open(&persisted).unwrap();
+    assert_eq!(shut_replay.version(), RECORDING_VERSION_V2);
+    let shut_obs = shut_replay
+        .observations_at(shut_replay.duration_ns())
+        .expect("shutdown flushed initial GpuObservations despite suspend_gate");
+    assert_eq!(shut_obs.observations.devices.len(), 1);
+    assert_eq!(shut_obs.observations.devices[0].provider, "sim-amdgpu");
+    let shut_runs = shut_replay.stress_runs_at(shut_replay.duration_ns());
+    assert_eq!(shut_runs.len(), 1);
+    assert_eq!(shut_runs[0].status.run_id, shut_started.run_id);
+    assert_eq!(
+        shut_runs[0].status.termination_reason,
+        Some(TerminationReason::Cancelled)
+    );
 }
