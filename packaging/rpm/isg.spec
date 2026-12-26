@@ -1,4 +1,4 @@
-%{!?isg_version:%global isg_version 0.4.0}
+%{!?isg_version:%global isg_version 0.5.0}
 %global debug_package %{nil}
 %global _build_id_links none
 # Shipped EL8 binaries have already passed the common ABI and checksum checks.

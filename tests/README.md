@@ -17,8 +17,12 @@ sudo env ISG_BINDIR=/path/to/bin bash tests/run-e2e.sh six-pin-board-floor withd
 | `run-golden.sh [SOURCE_ROOT]` | 对有 Rust 源码的工作区，调用五套既有 Rust 测试并逐一匹配 89 个公开向量 ID。Cargo 使用锁文件和离线依赖缓存。每组输出已实跑的 ID 并按组计数。 |
 | `run-gui-e2e.sh RELEASE_DIRECTORY` | 使用发布目录中的五个程序（`isgd`、`isgctl`、`isg-sim`、`isg-gui`、`isg-compute-worker`，本入口驱动 CLI 与桌面端到端流程），逐项检查补全、JSON 和交互终端 watch、V/F 分组编辑及服务端预测、实际风扇写入、六针限功率、事务确认和到期恢复。在真实 X11 窗口核对三种会话的帧、像素、渲染器、设备与权限，并向窗口发送鼠标和键盘事件。 |
 | `v03_e2e.py` | 需以 root 配合 `ISG_BINDIR` 及旧版客户端变量 `ISGCTL_V01`（官方 0.1.0 `isgctl`）、`ISGCTL_V02`（官方 0.2.0 `isgctl`）运行。覆盖 OC Scanner 四锚点求解／重试／取消／基线恢复、Safeguard+ 中断与离线回放、有界录制、受管 v2 提供者断连与定时 HID 隔离、离线 HID 场景、`accept` 模拟与硬件失配保护，以及已核验摘要的 0.1.0／0.2.0 客户端兼容。 |
-| `v04_e2e.py` | 配合 `ISG_BINDIR`（含同目录的 `isg-compute-worker`）运行；可选设置 `ISG_V03_CTL`（官方 0.3.0 `isgctl`，核验 SHA-256 后附加旧版客户端兼容用例）。覆盖模拟 NVIDIA 与 AMD 绑定清单及逐卡遥测、`vram`／`interconnect` 压测完成与提前取消（保留部分已完成工作量且零误差）、模拟调参契约及 0.3.0 客户端 `probe-caps`／`status` 兼容。 |
+| `v04_e2e.py` | 配合 `ISG_BINDIR`（含同目录的 `isg-compute-worker`）运行；可选设置 `ISG_V03_CTL`（官方 0.3.0 `isgctl`）与 `ISG_V04_CTL`（官方 0.4.0 `isgctl`），核验各自固定的 SHA-256 后附加历史客户端兼容用例。覆盖模拟 NVIDIA 与 AMD 绑定清单及逐卡遥测、`vram`／`interconnect` 压测完成、提前取消（保留部分已完成工作量且零误差）及客户端中途断连不中止任务、多厂商模拟 `accept --sim`（含 `--readonly` 与 AMD 路由）、模拟调参契约及 0.3.0／0.4.0 历史客户端兼容。 |
 | `installed_provider_stop.py` | 由 `scripts/test-installed-provider.sh` 在已安装包的 Rocky 8 Enforcing 主机上通过 `observe`／`exercise` 子命令调用（需 `python3-dbus`、`dbus-monitor`、`stdbuf`）。核对停止 `isgd.service` 时通过系统 D-Bus 向 PID 1 发出 `StopUnit` 停止受管合成提供者（`isg-plugin-labpsu.service`）及 `JobRemoved`（`done`）证据。 |
+| `test_check_systemd_units.py` | 静态门禁变异测试（Python `unittest`），核验 `scripts/check-systemd-units.py` 对 `isg-compute@.service`、`isg-compute.socket` 与 `compute-video-group.conf` 的列表重置、路径遮蔽、设备白名单与环境变量检查。 |
+| `test_check_shader.py` | 静态门禁变异测试（Python `unittest`），核验 `scripts/check-shader.py` 对 `stress.comp` 与 `stress.spv` 的 SHA-256、SPIR-V 魔数／词对齐、零调试 opcode 与固定版本 `glslangValidator` 重编检查。 |
+| `test_check_udev_rules.py` | 静态门禁变异测试（Python `unittest`），核验 `scripts/check-udev-rules.py` 对 `packaging/udev/70-isg.rules` 覆盖 NVIDIA（`0x10de`）与 AMD（`0x1002`）`0x03*|0x12*` 匹配、无权限篡改及被动 HID 规则完整性。 |
+| `test_rehearse_release.py` | 离线合成夹具单元测试（Python `unittest`），覆盖 `scripts/rehearse-release.py` 与向后兼容封装 `scripts/rehearse-v04.py` 的 `--plan`、`--preflight` 正向／变异拒绝用例与 `native_pair()` 校验（含 `0.3.0 -> 0.4.0`、`0.3.0 -> 0.5.0` 与 `0.4.0 -> 0.5.0`）。 |
 
 systemd 两个入口均须以 root 在 systemd 为 PID 1 的已启动 Linux 上执行。私有总线夹具另需 `dbus-daemon`、系统解释器 `/usr/bin/python3` 的 dbus-python 和 PyGObject；Rocky 8 对应 `dbus-daemon`、`python3-dbus` 和 `python3-gobject-base`。信号源与连接地址均限于临时私有总线。夹具会移除临时单元和运行目录。在 SELinux 主机上，私有夹具使用系统的通用服务域；正式包入口在标准路径核对已安装 `isgd_t`、`isg_sim_t` 的 Enforcing 运行。
 
@@ -32,6 +36,16 @@ bash tests/run-gui-e2e.sh /path/to/release
 ```sh
 sudo env ISG_BINDIR=/path/to/bin bash tests/run-systemd-e2e.sh
 bash tests/run-golden.sh
+```
+
+静态回归门禁、参数化演练与审计拒绝用例均为离线 Python 3.6+ 套件，无需构建发布件或启动虚拟机即可运行（同样接入 CI 的 `rust` 作业）：
+
+```sh
+python3 -B tests/test_check_systemd_units.py
+python3 -B tests/test_check_shader.py
+python3 -B tests/test_check_udev_rules.py
+python3 -B tests/test_rehearse_release.py
+python3 -B scripts/test-package-audit-rejections.py
 ```
 
 `scenarios.json` 随独立二进制套件携带[第 14 章](../docs/discovery/deep/14-virtual-hardware-simulator-spec.md)的三个场景，黄金入口还会核对其与章节原文的完整一致性。进程套件经 `watch` 校验 `sim-mixed-status` 的每一行，经 `isg-sim scanner` 校验 `sim-scanner-four-anchors` 的所有输出字段。systemd 套件校验 `sim-stop-post` 的两个阶段、四个写入／重放计数和两次独立观察。[第 13 章](../docs/discovery/deep/13-golden-test-vectors.md)

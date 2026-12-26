@@ -59,6 +59,7 @@ jobs:
           python3 -B tests/test_check_udev_rules.py
           udevadm verify packaging/udev/70-isg.rules
           python3 -B scripts/test-package-audit-rejections.py
+          python3 -B tests/test_rehearse_release.py
       - name: Test daemon, protocol, simulator and CLI
         run: cargo "+$RUST_VERSION" test --locked --offline --workspace --exclude isg-gui
       - name: Verify software Vulkan readback bit-error detection
@@ -119,7 +120,7 @@ jobs:
         run: cargo "+$RUST_VERSION" clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
 
   upgrade-baseline:
-    name: Verify published v0.3.0 packages and historical clients
+    name: Verify published v0.3.0/v0.4.0 packages and historical clients
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -161,6 +162,8 @@ jobs:
             isg_0.2.0-1_ubuntu24.04_amd64.deb
           fetch v0.3.0 90c79c03d5a743181828b6ae36e4e97e34bf2ac6b40a7dc5972a962035d057c0 \
             {isg,isg-gui}-0.3.0-1.el8.x86_64.rpm {isg,isg-gui}_0.3.0-1_ubuntu{22,24,26}.04_amd64.deb
+          fetch v0.4.0 6d84ea3a4d296f01bf4dd14ed1dbb8601594dfae74f2dce75ae9d93e963cb3e9 \
+            {isg,isg-gui}-0.4.0-1.el8.x86_64.rpm {isg,isg-gui}_0.4.0-1_ubuntu{22,24,26}.04_amd64.deb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
         with:
           name: published-upgrade-packages
@@ -351,14 +354,18 @@ jobs:
           done
           sudo -n install -o root -g root -m 0644 "$bundle/release/BUILD-INFO" "$bundle/release/SHA256SUMS" "$trusted/"
           bash scripts/check-elf.sh "$trusted"
-          for v in 0.1.0 0.2.0 0.3.0; do
+          for v in 0.1.0 0.2.0 0.3.0 0.4.0; do
             dpkg-deb -x "$baseline/v$v/isg_${v}-1_ubuntu24.04_amd64.deb" "$baseline/cli-$v"
             sudo -n install -D -o root -g root -m 0755 "$baseline/cli-$v/usr/bin/isgctl" "$trusted/cli-$v/isgctl"
           done
+          printf '%s  %s\n' \
+            20ed51d5aad7a0800981a6fd75bb86d09ced5d90e8bd8192015cc9fd457a1742 \
+            "$trusted/cli-0.4.0/isgctl" | sha256sum --strict --check
           sudo -n env ISG_BINDIR="$trusted" \
             ISGCTL_V01="$trusted/cli-0.1.0/isgctl" ISGCTL_V02="$trusted/cli-0.2.0/isgctl" \
             python3 -B tests/v03_e2e.py
-          sudo -n env ISG_BINDIR="$trusted" ISG_V03_CTL="$trusted/cli-0.3.0/isgctl" \
+          sudo -n env ISG_BINDIR="$trusted" \
+            ISG_V03_CTL="$trusted/cli-0.3.0/isgctl" ISG_V04_CTL="$trusted/cli-0.4.0/isgctl" \
             python3 -B tests/v04_e2e.py
 
   distro:
@@ -390,7 +397,7 @@ jobs:
           path: ${{ runner.temp }}/scope-test
       - name: Extract the common release files
         run: tar -C "$RUNNER_TEMP/isg-download" -xzf "$RUNNER_TEMP/isg-download/isg-release.tar.gz"
-      - name: Upgrade both v0.3.0 DEBs, exercise systemd, downgrade and purge
+      - name: Upgrade both v0.4.0 DEBs, exercise systemd, downgrade and purge
         if: matrix.kind == 'deb'
         env:
           EXPECTED_VERSION: ${{ matrix.version }}
@@ -406,6 +413,25 @@ jobs:
           bash packaging/deb/build.sh "$bindir" "$out"
           sudo env ISG_INSTALLED_SCOPE_TEST_BIN="$scope_bin" bash scripts/test-package.sh deb "$bindir" \
             "$out/isg_${PKG_VERSION}-1_amd64.deb" "$out/isg-gui_${PKG_VERSION}-1_amd64.deb" \
+            --upgrade-from "$RUNNER_TEMP/baseline/v0.4.0/isg_0.4.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" \
+            --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.4.0/isg-gui_0.4.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" --systemd
+      - name: Exercise legacy v0.3.0 DEB upgrade and < 0.4.0 downgrade trigger
+        if: matrix.kind == 'deb' && matrix.version == '24.04'
+        env:
+          EXPECTED_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          # Reset state directories and system identities intentionally retained after
+          # the v0.4.0 purge so the disposable host starts clean for v0.3.0 -> candidate -> v0.3.0.
+          sudo rm -rf /var/lib/isg /var/lib/isg-sim
+          if getent passwd isg-compute >/dev/null; then sudo userdel isg-compute; fi
+          if getent group isg-compute >/dev/null; then sudo groupdel isg-compute; fi
+          if getent group isg-admin >/dev/null; then sudo groupdel isg-admin; fi
+          bindir="$RUNNER_TEMP/isg-download/release"
+          out="$RUNNER_TEMP/isg-deb"
+          scope_bin="$RUNNER_TEMP/scope-test/isgd-scope-test"
+          sudo env ISG_INSTALLED_SCOPE_TEST_BIN="$scope_bin" bash scripts/test-package.sh deb "$bindir" \
+            "$out/isg_${PKG_VERSION}-1_amd64.deb" "$out/isg-gui_${PKG_VERSION}-1_amd64.deb" \
             --upgrade-from "$RUNNER_TEMP/baseline/v0.3.0/isg_0.3.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" \
             --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.3.0/isg-gui_0.3.0-1_ubuntu${EXPECTED_VERSION}_amd64.deb" --systemd
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
@@ -415,7 +441,7 @@ jobs:
           path: ${{ runner.temp }}/isg-deb/*.deb
           if-no-files-found: error
           overwrite: true
-      - name: Upgrade and downgrade v0.3.0 core and desktop RPMs in the vendor image
+      - name: Upgrade and downgrade v0.4.0 core and desktop RPMs in the vendor image
         if: matrix.kind == 'rocky' || matrix.kind == 'ubi'
         env:
           IMAGE: ${{ matrix.image }}
@@ -435,8 +461,8 @@ jobs:
               getconf GNU_LIBC_VERSION
               packages=(/bundle/release "/bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm"
                 "/bundle/rpm/isg-gui-$PKG_VERSION-1.el8.x86_64.rpm"
-                --upgrade-from /baseline/v0.3.0/isg-0.3.0-1.el8.x86_64.rpm
-                --upgrade-from-gui /baseline/v0.3.0/isg-gui-0.3.0-1.el8.x86_64.rpm)
+                --upgrade-from /baseline/v0.4.0/isg-0.4.0-1.el8.x86_64.rpm
+                --upgrade-from-gui /baseline/v0.4.0/isg-gui-0.4.0-1.el8.x86_64.rpm)
               if [[ $KIND = rocky ]]; then
                 [[ $ID = rocky ]]
                 dnf -y install binutils diffutils findutils python3 shadow-utils util-linux
@@ -454,6 +480,26 @@ jobs:
                 [[ $KIND = ubi && $ID = rhel ]]
                 bash scripts/test-ubi.sh "${packages[@]}"
               fi
+            '
+      - name: Exercise legacy v0.3.0 RPM upgrade and < 0.4.0 downgrade trigger in Rocky 8
+        if: matrix.kind == 'rocky' && matrix.version == '8'
+        env:
+          IMAGE: ${{ matrix.image }}
+          EXPECTED_VERSION: ${{ matrix.version }}
+        run: |
+          docker run --rm --platform linux/amd64 -w /src \
+            --volume /var/lib/selinux \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/isg-download:/bundle:ro" \
+            -v "$RUNNER_TEMP/baseline:/baseline:ro" \
+            -e EXPECTED_VERSION -e PKG_VERSION "$IMAGE" bash -euo pipefail -c '
+              . /etc/os-release
+              [[ $ID = rocky && ${VERSION_ID%%.*} = "$EXPECTED_VERSION" ]]
+              dnf -y install binutils diffutils findutils python3 shadow-utils util-linux
+              bash scripts/test-package.sh rpm /bundle/release \
+                "/bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm" \
+                "/bundle/rpm/isg-gui-$PKG_VERSION-1.el8.x86_64.rpm" \
+                --upgrade-from /baseline/v0.3.0/isg-0.3.0-1.el8.x86_64.rpm \
+                --upgrade-from-gui /baseline/v0.3.0/isg-gui-0.3.0-1.el8.x86_64.rpm
             '
       - name: Install, exercise and remove on a disposable enforcing host
         if: matrix.kind == 'rhel'
@@ -477,8 +523,8 @@ jobs:
           sudo env ISG_SELINUX_GUI_DISPLAY="$display" ISG_INSTALLED_SCOPE_TEST_BIN="$scope_bin" \
             bash scripts/test-package.sh rpm "$bundle/release" \
             "$bundle/rpm/isg-$PKG_VERSION-1.el8.x86_64.rpm" "$bundle/rpm/isg-gui-$PKG_VERSION-1.el8.x86_64.rpm" \
-            --upgrade-from "$RUNNER_TEMP/baseline/v0.3.0/isg-0.3.0-1.el8.x86_64.rpm" \
-            --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.3.0/isg-gui-0.3.0-1.el8.x86_64.rpm" --enforcing
+            --upgrade-from "$RUNNER_TEMP/baseline/v0.4.0/isg-0.4.0-1.el8.x86_64.rpm" \
+            --upgrade-from-gui "$RUNNER_TEMP/baseline/v0.4.0/isg-gui-0.4.0-1.el8.x86_64.rpm" --enforcing
 
   assets:
     name: Verify release assets and checksums

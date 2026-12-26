@@ -8,8 +8,8 @@ mkdir -p "$out/tmp"
 export TMPDIR="$out/tmp"
 bash scripts/verify-reproducible.sh "$out/release"
 bash packaging/rpm/build.sh "$out/release" "$out/packages"
-core="$out/packages/isg-0.4.0-1.el8.x86_64.rpm"
-gui="$out/packages/isg-gui-0.4.0-1.el8.x86_64.rpm"
+core="$out/packages/isg-0.5.0-1.el8.x86_64.rpm"
+gui="$out/packages/isg-gui-0.5.0-1.el8.x86_64.rpm"
 rpm -K --nosignature "$core" "$gui"
 ```
 
@@ -29,7 +29,7 @@ isgctl status
 
 初装后由管理员选择何时启动。发行版应已加载目标驱动，启动时 `/proc/devices` 中的 `nvidia-frontend` 用于建立该服务的设备白名单。先由驱动和 udev 建立正确标记的设备，再启动或重新启动服务。普通登录用户可通过 `/run/isg/isgd.sock` 查询。需要控制权的账号加入 `isg-admin` 后重新登录，使新进程取得补充组。包升级按原有活动状态重新启动服务。卸载保留该组和 `/var/lib/isg`、`/var/lib/isg-sim` 中的状态。
 
-从 0.3 升级无头安装时执行 `dnf upgrade "$core"`。已经安装桌面的主机执行 `dnf upgrade "$core" "$gui"`，图形包精确依赖相同架构、版本和发行号的核心包。核心包提供 `isgd`、`isgctl`、`isg-sim`、受限提供者入口、私有计算 worker、四份 systemd unit、模拟示例、udev 规则及 SELinux 模块。两包各自将第三方许可说明安装在 `/usr/share/licenses/<包名>/`，省略可选文档时仍会安装许可。
+从 0.3 或 0.4 升级无头安装时执行 `dnf upgrade "$core"`。已经安装桌面的主机执行 `dnf upgrade "$core" "$gui"`，图形包精确依赖相同架构、版本和发行号的核心包。核心包提供 `isgd`、`isgctl`、`isg-sim`、受限提供者入口、私有计算 worker、四份 systemd unit、默认不启用的可选 `/usr/share/isg/compute-video-group.conf` 模板、模拟示例、udev 规则及 SELinux 模块（`module isg 1.3;`）。两包各自将第三方许可说明安装在 `/usr/share/licenses/<包名>/`，省略可选文档时仍会安装许可。
 
 `isgd.service` 连带启动 `isg-compute.socket`。监听目录 `/run/isg-compute` 为 root 所有、模式 0700，套接字 `worker.sock` 为 root:root、模式 0600。每次连接由 `isg-compute@.service` 启动一个 `/usr/libexec/isg/isg-compute-worker`。物理计算由 worker 在运行时加载系统 Vulkan loader 和对应设备的 ICD。核心包的强依赖和弱依赖均不引入图形栈。可用的设备与运行时决定能否提交实际负载。
 
@@ -44,11 +44,13 @@ rpm -q --requires isg-gui
 
 保留上述显式安装的核心包时执行 `dnf remove isg-gui`。桌面包的安装与卸载均不会触发控制服务的重启。卸载整套程序可执行 `dnf remove isg-gui isg`。
 
-硬件控制服务保留驱动管理调用所需的 `CAP_SYS_ADMIN`，以及在期限内终止已核验 worker 所需的 `CAP_KILL`。计算 worker 使用空的 capability 集合，设备 cgroup 和私有设备视图只开放允许的 DRM render 节点。策略沿用发行版为 NVIDIA 字符设备分配的 `xserver_misc_device_t`，并按 NVIDIA 的 `'F'` ioctl 类型授权。udev 规则只为 NVIDIA PCI 显示控制器增加库存属性 `ISG_GPU_CANDIDATE=1`。不同驱动、GPU 和外部传感器的实机控制与恢复需按硬件验收记录签收。[NVIDIA 内核权限检查](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-linux.h) · [NVIDIA ioctl 类型](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-ioctl-numbers.h) · [EL8 设备访问限制](https://redhat-plumbers.github.io/systemd-rhel8/systemd.resource-control.html) · [硬件验收](../../docs/HARDWARE-ACCEPTANCE.md)
+硬件控制服务保留驱动管理调用所需的 `CAP_SYS_ADMIN`，以及在期限内终止已核验 worker 所需的 `CAP_KILL`。计算 worker 使用空的 capability 集合，设备 cgroup 和私有设备视图只开放允许的 DRM render 节点。策略沿用发行版为 NVIDIA 字符设备分配的 `xserver_misc_device_t`，并按 NVIDIA 的 `'F'` ioctl 类型授权。udev 规则为 NVIDIA（`0x10de`）与 AMD（`0x1002`）的显示及处理加速器 PCI 设备（`0x03*|0x12*`）增加库存属性 `ISG_GPU_CANDIDATE=1`，不修改设备权限。不同驱动、GPU 和外部传感器的实机控制与恢复需按硬件验收记录签收。[NVIDIA 内核权限检查](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-linux.h) · [NVIDIA ioctl 类型](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/common/inc/nv-ioctl-numbers.h) · [EL8 设备访问限制](https://redhat-plumbers.github.io/systemd-rhel8/systemd.resource-control.html) · [硬件验收](../../docs/HARDWARE-ACCEPTANCE.md)
 
-### 从 0.4 降级至 0.3
+### 从 0.5 / 0.4 降级至 0.3（及 0.5 回退至 0.4）
 
-正常回退时，0.4 的 `%triggerprein` 先关闭私有套接字、停止计算实例并核对 systemd 状态。随后 0.3 的 `%post` 安装旧策略，替换事务按原有活动状态重启管理服务。停止或查询失败时，触发器最多尝试三次。Rocky 8 的 RPM 4.14.3 会记录已安装包的前置触发器错误，并继续运行旧包的 `%post`。在运行中的主机上，可以用下面的管理员命令把成功停机设为调用 `dnf` 的前提。示例沿用上文的 `out`，其中 `v0.3.0` 目录存放已核验的旧包。
+降级至 0.3 时，0.5 / 0.4 的 `%triggerprein -- isg < 0.4.0` 先关闭私有套接字、停止计算实例并核对 systemd 状态。随后 0.3 的 `%post` 安装旧策略，替换事务按原有活动状态重启管理服务。停止或查询失败时，触发器最多尝试三次。Rocky 8 的 RPM 4.14.3 会记录已安装包的前置触发器错误，并继续运行旧包的 `%post`。在运行中的主机上，可以用下面的管理员命令把成功停机设为调用 `dnf` 的前提。示例沿用上文的 `out`，其中 `v0.3.0` 目录存放已核验的旧包。
+
+若从 `0.5.0` 回退至 `0.4.0`，由于目标版本不满足 `< 0.4.0`，`%triggerprein` 不会触发，计算套接字与模板单元保持存活；`0.4.0` 的 `%post` 恢复 SELinux `isg 1.2` 策略，包事务仅移除 `/usr/share/isg/compute-video-group.conf` 并按原有活动状态 `try-restart` 控制服务。如管理员此前手动启用过 `/etc/systemd/system/isg-compute@.service.d/video-group.conf`，不再需要时请手动移除该 drop-in 并执行 `systemctl daemon-reload`。
 
 ```sh
 (
@@ -100,7 +102,7 @@ restorecon -Rv /var/lib/isg /var/lib/isg-sim
 
 在已安装 `selinux-policy-targeted` 的测试 chroot 中，`semodule -n -s targeted -X 200 -i "$out/policy/isg.pp"` 只更新 chroot 的策略存储。Enforcing 验收在完整系统中检查运行中的 `isgd_t` 和 `isg_sim_t`。普通桌面客户端沿用登录域，连接时需要搜索 `/run/isg`、写入 `isgd_socket_t` 的套接字节点和连接 `isgd_t` 的 Unix 流套接字。服务端用此次连接的内核凭据区分监控与管理身份。`isg_connect(domain)` 接口可供独立受限客户端域接入同一 RPC。
 
-在可丢弃的 SELinux Enforcing 整机上，把已核验的 0.3 RPM 放在下面指定的位置，使用管理员账户运行 0.3 → 0.4 → 0.3 和移除验收。
+在可丢弃的 SELinux Enforcing 整机上，把已核验的 0.3（或 0.4）RPM 放在下面指定的位置，使用管理员账户运行 0.3（或 0.4）→ 0.5 → 0.3（或 0.4）和移除验收（将 `--upgrade-from`／`--upgrade-from-gui` 换为 `$out/v0.4.0/isg-0.4.0-1.el8.x86_64.rpm` 与同版 GUI 包即可演练 `0.4 → 0.5 → 0.4`）。
 
 ```sh
 bash scripts/test-package.sh rpm "$out/release" "$core" "$gui" \

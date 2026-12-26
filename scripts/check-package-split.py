@@ -61,7 +61,7 @@ def payload_members(kind, filename):
     return members
 
 
-def verify_compute_files(kind, core_file, gui_file):
+def verify_compute_files(kind, core_file, gui_file, require_video_dropin=False):
     core_files, gui_files = (payload_members(kind, package) for package in (core_file, gui_file))
     worker = "/usr/libexec/isg/isg-compute-worker"
     if not core_files.get(worker) or worker in gui_files:
@@ -71,6 +71,10 @@ def verify_compute_files(kind, core_file, gui_file):
         installed = paths.intersection(core_files)
         if len(installed) != 1 or not all(core_files[p] for p in installed) or paths.intersection(gui_files):
             raise ValueError("the headless package must own exactly one vendor unit named " + unit)
+    if require_video_dropin:
+        dropin = "/usr/share/isg/compute-video-group.conf"
+        if not core_files.get(dropin) or dropin in gui_files:
+            raise ValueError("the headless package must own the regular video-group drop-in at " + dropin)
 
 
 def verify(kind, core_file, gui_file):
@@ -104,8 +108,9 @@ def verify(kind, core_file, gui_file):
     release = re.match(r"^(?:[0-9]+:)?([0-9]+)\.([0-9]+)\.", version)
     if not release:
         raise ValueError("unrecognized upstream package version: " + version)
-    if tuple(map(int, release.groups())) >= (0, 4):
-        verify_compute_files(kind, core_file, gui_file)
+    release_tuple = tuple(map(int, release.groups()))
+    if release_tuple >= (0, 4):
+        verify_compute_files(kind, core_file, gui_file, require_video_dropin=release_tuple >= (0, 5))
     print("isg {} dependency metadata: {}".format(version, ", ".join(dependencies)))
     print("isg-gui dependency metadata: " + requires.replace("\n", ", "))
 

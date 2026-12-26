@@ -1,8 +1,8 @@
 # 版本变更
 
-## Unreleased (2026-12-26 JST)
+## 0.5.0 (Unreleased / Pre-release Prep — 2026-12-26 JST)
 
-本分支在 `v0.4.0`（`d1ff6b9`）基线上落地发布后第一阶段（核心运行时、协议与安全对齐）与第二阶段（无条件 SELinux、打包卫生、多厂商 CLI 与 CI 盲区闭环）整改，并同步更新操作与架构文档；所有依赖实卡遥测基线的第三阶段项均保持显式门控未启用。
+`v0.5.0` 当前处于**预发布筹备阶段（尚未打标签、尚未创建 GitHub Release）**，最新已发布正式版本仍为 `v0.4.0`（`d1ff6b9`）。本分支在 `v0.4.0` 基线上落地发布后第一阶段（核心运行时、协议与安全对齐）、第二阶段（无条件 SELinux、打包卫生、多厂商 CLI 与 CI 盲区闭环）、发布后测试加固以及 `v0.5.0` 版本与打包演练参数化筹备，并同步更新操作与架构文档；所有依赖实卡遥测基线的第三阶段项均保持显式门控未启用。完整变更范围、升级回退矩阵与打标签前五项阻塞门禁见[0.5 预发布说明](docs/V05-PRERELEASE-NOTES.md)。
 
 ### 运行时、协议与安全对齐（Stage 1）
 
@@ -21,6 +21,13 @@
 - **RPM `%pre`、DEB `postinst` 与 udev 对齐**：对齐 `packaging/rpm/isg.spec` `%pre`（保持 `Requires(pre): shadow-utils, glibc-common, coreutils` 兼容 EL8/9/10）与 `packaging/deb/postinst` 的本地 `files` 来源、重复 UID/GID、非登录 shell、密码锁定双检（兼容 EL8/9 `LK` 与 EL10/Debian `L`）及 `{isg-compute, render}` 补充组校验，新增 Rocky 容器负向脚本 `scripts/test-rpm-pre-hygiene.sh`；更新 `packaging/udev/70-isg.rules` 同时标记 NVIDIA（`0x10de`）与 AMD（`0x1002`）的 `0x03*|0x12*` PCI 设备且不改权限。
 - **多厂商 `isgctl accept --hardware` 与 NVIDIA 阶梯试用**：`isgctl accept` 通过 `gpu.inventory` 按厂商分发（多卡与混插强制 `--device`，零 GPU 0 回落，保留 v0.3 `-32601` 兼容与 `accept --sim` 默认输出格式），新增 AMD 7 步 `amd_v04` 流程、`--readonly` 5 步 `v04_readonly` 模式与 `--stress-work <N>`；NVIDIA 6 步路径升级为有界纯向下候选梯队（功率 `[1000, 5000, 10000] mW`、图形偏移 `[15, 30] MHz`）、接受 `"verified: ..."` `power.write` 状态、贯通候选 `transaction_id` 并以 `DeviceCaps::matches_readback` 核对独立快照。[实机验收手册](docs/HARDWARE-ACCEPTANCE.md)
 - **CI 盲区闭环与静态回归门禁**：新增三项静态回归门禁与变异测试套件——将 `scripts/check-systemd-units.py` 与 `scripts/check-udev-rules.py` 同时接入 RPM `%check`、DEB 构建脚本与 CI，并在 CI 中运行 `scripts/check-shader.py --require-compiler`、`tests/test_check_*.py` 变异测试套件与 `udevadm verify`；扩充 `scripts/test-installed-compute.py`（`mountinfo`、`ns/{mnt,net}`、`dev/dri/card0`/`dev/video0`/`dev/fb0` 隐匿核验、`RefUnit` 保持与直接 `StartUnit` fail-closed）；在 CI 接入非 root `software_readback_bit_error`、EL8 测试二进制驱动的 `packaged_scope_confirms_clean_exit_without_dispatching_gpu_work`（CI 专用产物，不进入发布资产）、`isg-sim` root 权限测试（由静默空跑改为显式 `#[ignore]` + root 断言并在 CI 以 `sudo` 执行）及 Rocky `test-rpm-pre-hygiene.sh`。
+
+### v0.5.0 预发布筹备、参数化演练与测试加固
+
+- **第二阶段后续测试加固（`47989fe`、`9de3da9`、`2b0857b`）**：修正 `isg-gui` 交互测试中 `gpu_pending` 队列断言，避免误推进既有轮询状态；`scripts/test-installed-compute.py` 改为通过 `mountinfo` 的 `major:minor` 设备号核验独立私有 `/run` 超级块，并放行 systemd 252／255 注入的只读 `/systemd/propagate/<unit>` 传播挂载。
+- **工作区与打包版本推进至 `0.5.0`**：将 `Cargo.toml`、`Cargo.lock` 全部 16 个内部 `isg*` workspace crate 与 `packaging/rpm/isg.spec` 回退宏推进至 `0.5.0`（零外部 crate 变更，`SOURCE_DATE_EPOCH=1796601600`、AppStream 元数据 `io.github.skywalkeramd.isg.metainfo.xml` 及 `licenses/` 声明均保持不变，且保留 RPM `%triggerprein -- isg < 0.4.0` 与 DEB `prerm` `lt '0.4.0~'` 触发边界）；`scripts/check-package-split.py` 新增 `>= (0, 5)` 校验，确保 `/usr/share/isg/compute-video-group.conf` 为核心包 `isg` 内的普通文件且不存在于 `isg-gui`。
+- **包审计、生命周期与四机离线演练脚本参数化**：`scripts/test-package-audit.py` 新增 `--candidate-version`（默认读取 `Cargo.toml`）与 `--baseline-version` 参数，修复 `policy_state` 硬编码并将候选版本持久化至运行时状态文件，同步扩充 `scripts/test-package-audit-rejections.py` 跨版本与变异用例；新增参数化离线演练入口 `scripts/rehearse-release.py`（默认候选 `0.5.0`、基线 `0.4.0`，支持 `--baseline-version 0.3.0`、自定义 `--baseline-sha256`／`--old-ctl-sha256` 与 `--installed-scope-test-bin`），同时保留 `scripts/rehearse-v04.py` 作为固定 `0.4.0` 候选／`0.3.0` 基线的向后兼容封装，并新增离线单元测试套件 `tests/test_rehearse_release.py`；`scripts/test-package.sh` 新增 `0.4.0` 基线支持及 `0.5.0 -> 0.4.0` 降级保留计算单元、清除 `compute-video-group.conf` 的核验分支；`tests/v04_e2e.py` 在保留 `ISG_V03_CTL` 的同时新增可选 `ISG_V04_CTL` 历史客户端兼容用例。
+- **CI 矩阵升级与预发布门禁**：`.github/workflows/linux.yml` 接入 `tests/test_rehearse_release.py` 与已发布 `v0.4.0` 基线包及客户端，全发行版主矩阵覆盖 `v0.4.0 -> 0.5.0 -> v0.4.0`，并在 Rocky 8 与 Ubuntu 24.04 保留 `v0.3.0 -> 0.5.0 -> v0.3.0` 的 `< 0.4.0` 降级触发回归；新增[0.5 预发布说明](docs/V05-PRERELEASE-NOTES.md)，明确正式打 `v0.5.0` 标签前的五项发布阻塞条件。
 
 ### 仍受实卡基线遥测门控、未在本分支启用的后续阶段项（Stage 3）
 

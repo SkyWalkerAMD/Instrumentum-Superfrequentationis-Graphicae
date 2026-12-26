@@ -7,7 +7,7 @@ import socket
 import struct
 import sys
 
-from support import A, B, command, equal, rig, suite, until
+from support import A, B, card, command, equal, rig, suite, until
 
 AMD = "0000:7e:00.0"
 
@@ -286,6 +286,74 @@ def previous_client():
             raise AssertionError("old status/new daemon returned no state")
 
 
+def previous_v04_client():
+    image = Path(os.environ["ISG_V04_CTL"])
+    expected = "20ed51d5aad7a0800981a6fd75bb86d09ced5d90e8bd8192015cc9fd457a1742"
+    equal(hashlib.sha256(image.read_bytes()).hexdigest(), expected, "official v0.4.0 client")
+    equal(command([image, "--version"]).split()[-1], "0.4.0", "previous v0.4.0 client version")
+    with rig() as s:
+        prefix = [image, "--socket", s.socket, "--json"]
+        before = s.observe()
+        who = json.loads(command(prefix + ["whoami"]))
+        equal(who["sim_mode"], True, "v0.4.0 whoami/new daemon")
+        caps = json.loads(command(prefix + ["probe-caps"]))
+        equal(caps["mode"], "sim", "v0.4.0 probe-caps/new daemon")
+        result = json.loads(command(prefix + ["status", "--device", A]))
+        if not result:
+            raise AssertionError("v0.4.0 status/new daemon returned no state")
+        obs = json.loads(command(prefix + ["--sim", "telemetry", "gpu"]))
+        equal(obs["simulated"], True, "v0.4.0 telemetry gpu mode")
+        bound = {item["binding"]["bdf"]: item for item in obs["devices"]}
+        equal(len(bound), len(obs["devices"]), "v0.4.0 unique GPU addresses")
+        equal(bound[A]["binding"]["vendor"], "nvidia", "v0.4.0 NVIDIA observation")
+        equal(bound[AMD]["binding"]["vendor"], "amd", "v0.4.0 AMD observation")
+        scoped = json.loads(command(prefix + ["--sim", "telemetry", "gpu", "--device", AMD]))
+        equal(scoped["simulated"], True, "v0.4.0 scoped telemetry mode")
+        equal([item["binding"] for item in scoped["devices"]], [bound[AMD]["binding"]],
+              "v0.4.0 scoped BDF filter")
+        if not scoped["devices"][0]["readings"]:
+            raise AssertionError("v0.4.0 scoped observation returned no readings")
+        job = json.loads(command(prefix + [
+            "--sim", "stress", "start", "--device", A, "--workload", "vram",
+            "--expected-min-work", "4097", "--timeout-ms", "30000", "--seed", "17",
+        ]))
+        equal(job["binding"]["bdf"], A, "v0.4.0 stress start binding")
+
+        def finished():
+            record = json.loads(command(prefix + [
+                "--sim", "stress", "status", "--device", A, "--run-id", str(job["run_id"]),
+            ]))
+            equal(record["binding"], job["binding"], "v0.4.0 stress status binding")
+            equal(record["run_id"], job["run_id"], "v0.4.0 stress status identity")
+            return record if record["termination_reason"] is not None else None
+
+        done = until(finished, "v0.4.0 stress completion", timeout=45, live=s.daemon)
+        equal(done["simulated"], True, "v0.4.0 stress synthetic mode")
+        equal(done["termination_reason"], "completed", "v0.4.0 stress completed reason")
+        equal(done["data_errors"], 0, "v0.4.0 stress zero errors")
+        equal(done["passed"], True, "v0.4.0 stress passed verdict")
+        equal(s.observe()["writes"], before["writes"],
+              "v0.4.0 read-only telemetry and stress made zero writes")
+
+        report = json.loads(command(prefix + [
+            "accept", "--sim", "--reversible-trial-secs", "15",
+        ], timeout=90))
+        equal(report["version"], 1, "v0.4.0 accept report version")
+        equal(report["mode"], "sim", "v0.4.0 accept report mode")
+        equal("profile" in report, False, "v0.4.0 accept omits profile field")
+        equal(report["reversible_trial_secs"], 15, "v0.4.0 accept trial seconds")
+        equal(report["passed"], True, "v0.4.0 accept passed")
+        equal([step["step"] for step in report["steps"]],
+              ["connection", "probe_caps", "baseline", "trial_write_readback",
+               "watchdog_rollback", "external_fan_ownership"],
+              "v0.4.0 accept six-step layout")
+        equal([step["outcome"] for step in report["steps"]], ["passed"] * 6,
+              "v0.4.0 accept all steps passed")
+        after = s.observe()
+        equal(card(after)["power_limit_mw"], card(before)["power_limit_mw"],
+              "v0.4.0 accept restored simulated power limit")
+
+
 if __name__ == "__main__":
     cases = [("gpu-bound-observations", inventory), ("completed-workloads", completed_workloads),
              ("partial-cancel-zero-errors", early_cancel),
@@ -294,4 +362,6 @@ if __name__ == "__main__":
              ("bound-tuning-contracts", tuning)]
     if "ISG_V03_CTL" in os.environ:
         cases.append(("released-v03-client", previous_client))
+    if "ISG_V04_CTL" in os.environ:
+        cases.append(("released-v04-client", previous_v04_client))
     sys.exit(suite("v04-e2e", cases))

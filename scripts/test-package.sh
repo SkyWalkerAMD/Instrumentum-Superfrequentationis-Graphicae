@@ -17,7 +17,10 @@ shift 4
 mode=
 previous=
 previous_gui=
+candidate_version=
 baseline_version=
+baseline_compute_uid=
+baseline_compute_gid=
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --upgrade-from)
@@ -343,6 +346,15 @@ verify_active_sim() {
 ln -s /usr/sbin/isgd /usr/bin/isgctl /usr/bin/isg-sim "$work/"
 old_packages=()
 new_packages=("$core")
+if [[ $kind = deb ]]; then
+    [[ $(dpkg-deb -f "$core" Package) = isg ]] || fail "expected the candidate isg core DEB"
+    candidate_version=$(dpkg-deb -f "$core" Version)
+    candidate_version=${candidate_version%-*}
+else
+    [[ $(rpm -qp --qf '%{NAME}' "$core") = isg ]] || fail "expected the candidate isg core RPM"
+    candidate_version=$(rpm -qp --qf '%{VERSION}' "$core")
+fi
+[[ -n $candidate_version ]] || fail "could not determine candidate package version"
 if [[ -n $previous ]]; then
     if [[ $kind = deb ]]; then
         [[ $(dpkg-deb -f "$previous" Package) = isg ]] || fail "expected the previous isg core DEB"
@@ -352,7 +364,8 @@ if [[ -n $previous ]]; then
         [[ $(rpm -qp --qf '%{NAME}' "$previous") = isg ]] || fail "expected the previous isg core RPM"
         baseline_version=$(rpm -qp --qf '%{VERSION}' "$previous")
     fi
-    [[ $baseline_version = 0.3.0 || $baseline_version = 0.2.0 ]] || fail "unsupported baseline $baseline_version"
+    [[ $baseline_version = 0.4.0 || $baseline_version = 0.3.0 || $baseline_version = 0.2.0 ]] || fail "unsupported baseline $baseline_version"
+    [[ $baseline_version != "$candidate_version" ]] || fail "baseline version $baseline_version matches candidate version $candidate_version"
     old_packages+=("$previous")
     if [[ -n $previous_gui ]]; then
         python3 -B scripts/check-package-split.py "$kind" "$previous" "$previous_gui"
@@ -373,7 +386,16 @@ if [[ -n $previous ]]; then
     fi
     policy_transaction baseline-install install_pkg "${old_packages[@]}"
     verify_installed isg "$previous"
-    if [[ $baseline_version = 0.3.0 ]]; then sha256sum -- "$provider_helper" > "$work/previous-provider.sha256"; fi
+    if [[ $baseline_version = 0.3.0 || $baseline_version = 0.4.0 ]]; then
+        sha256sum -- "$provider_helper" > "$work/previous-provider.sha256"
+    fi
+    if [[ $baseline_version = 0.4.0 ]]; then
+        sha256sum -- "$worker" > "$work/previous-worker.sha256"
+        baseline_compute_uid=$(id -u isg-compute)
+        baseline_compute_gid=$(getent group isg-compute | cut -d: -f3)
+        [[ $baseline_compute_uid -gt 0 && $baseline_compute_gid -gt 0 && $(id -g isg-compute) = "$baseline_compute_gid" ]] ||
+            fail "invalid baseline compute service identity"
+    fi
     if [[ ${#old_packages[@]} = 2 ]]; then verify_installed isg-gui "$previous_gui"; fi
     if [[ ! -d /etc/isg ]]; then mkdir -m0755 -- /etc/isg; created_config_dir=1; fi
     config_state=$(mktemp -d /etc/isg/upgrade.XXXXXXXX)
@@ -386,7 +408,8 @@ if [[ -n $previous ]]; then
     profile_probe seed
     state_checksums > "$work/previous.sha256"
     if [[ -n $mode ]]; then
-        if systemctl is-active --quiet isgd.service || systemctl is-active --quiet isg-sim.service; then
+        if systemctl is-active --quiet isgd.service || systemctl is-active --quiet isg-sim.service ||
+                { [[ $baseline_version = 0.4.0 ]] && systemctl is-active --quiet isg-compute.socket; }; then
             fail "baseline package enabled a service at first installation"
         fi
         start_installed_sim
@@ -432,6 +455,10 @@ getent group isg-admin >/dev/null
 compute_uid=$(id -u isg-compute)
 compute_gid=$(getent group isg-compute | cut -d: -f3)
 [[ $compute_uid -gt 0 && $compute_gid -gt 0 && $(id -g isg-compute) = "$compute_gid" ]] || fail "invalid compute service identity"
+if [[ -n $baseline_compute_uid ]]; then
+    [[ $compute_uid = "$baseline_compute_uid" && $compute_gid = "$baseline_compute_gid" ]] ||
+        fail "compute UID/GID changed across upgrade"
+fi
 getent group render >/dev/null
 admin_gid=${admin_gid:-$(getent group isg-admin | cut -d: -f3)}
 for dir in /var/lib/isg /var/lib/isg-sim; do
@@ -627,7 +654,7 @@ PY
             last_edge=managed-end
             python3 -B scripts/test-package-audit.py --runtime-marker "$audit_tag" "$audit_dir" managed-begin
         fi
-        python3 -B scripts/test-package-audit.py --start-runtime "$audit_tag" "$audit_dir" "$core" "$bindir"
+        python3 -B scripts/test-package-audit.py --start-runtime --candidate-version "$candidate_version" "$audit_tag" "$audit_dir" "$core" "$bindir"
         bash scripts/test-installed-provider.sh --steady-audit "$audit_tag" "$audit_dir" || audit_ok=0
         if [[ $audit_ok = 1 ]]; then
             verify_active_sim
@@ -637,7 +664,7 @@ PY
                     --ignored --exact stress_physical04::tests::packaged_scope_confirms_clean_exit_without_dispatching_gpu_work --nocapture || audit_ok=0
             fi
         fi
-        python3 -B scripts/test-package-audit.py --end-runtime "$audit_tag" "$audit_dir" || audit_ok=0
+        python3 -B scripts/test-package-audit.py --end-runtime --candidate-version "$candidate_version" "$audit_tag" "$audit_dir" || audit_ok=0
         if [[ -n $audit_dbus ]]; then
             python3 -B scripts/test-package-audit.py --runtime-marker "$audit_tag" "$audit_dir" managed-end
         fi
@@ -751,19 +778,44 @@ if [[ -n $previous ]]; then
     fi
     policy_transaction baseline-downgrade downgrade_pkg "${old_packages[@]}"
     verify_installed isg "$previous"
-    if [[ $baseline_version = 0.3.0 ]]; then
-        sha256sum --quiet --check "$work/previous-provider.sha256"
-    else
-        [[ ! -e $provider_helper && ! -L $provider_helper ]] || fail "0.3 provider helper survived downgrade to 0.2"
-    fi
-    for file in "$worker" "$compute_socket" "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service" "$video_template" "$video_doc"; do
-        [[ ! -e $file && ! -L $file ]] || fail "0.4 compute payload survived downgrade: $file"
-    done
-    if [[ -n $mode ]]; then
-        check_compute_stopped
-        verify_active_sim
-        clear_dropin
-    fi
+    case "$baseline_version" in
+        0.2.0|0.3.0)
+            if [[ $baseline_version = 0.3.0 ]]; then
+                sha256sum --quiet --check "$work/previous-provider.sha256"
+            else
+                [[ ! -e $provider_helper && ! -L $provider_helper ]] || fail "0.3 provider helper survived downgrade to 0.2"
+            fi
+            for file in "$worker" "$compute_socket" "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service" "$video_template" "$video_doc"; do
+                [[ ! -e $file && ! -L $file ]] || fail "0.4 compute payload survived downgrade: $file"
+            done
+            if [[ -n $mode ]]; then
+                check_compute_stopped
+                verify_active_sim
+                clear_dropin
+            fi
+            ;;
+        0.4.0)
+            sha256sum --quiet --check "$work/previous-provider.sha256"
+            sha256sum --quiet --check "$work/previous-worker.sha256"
+            for file in "${unit%/*}/isg-compute.socket" "${unit%/*}/isg-compute@.service"; do
+                [[ -f $file && ! -L $file ]] || fail "0.4 compute unit missing after downgrade: $file"
+            done
+            for file in "$video_template" "$video_doc"; do
+                [[ ! -e $file && ! -L $file ]] || fail "0.5 compute video drop-in survived downgrade to 0.4: $file"
+            done
+            [[ $(id -u isg-compute) = "$compute_uid" && $(id -g isg-compute) = "$compute_gid" && $(getent group isg-compute | cut -d: -f3) = "$compute_gid" ]] ||
+                fail "compute UID/GID changed across downgrade"
+            if [[ -n $mode ]]; then
+                verify_active_sim
+                systemctl is-active --quiet isg-compute.socket || fail "0.4 compute listener did not remain active after downgrade"
+                [[ -S $compute_socket ]] || fail "0.4 compute socket missing after downgrade"
+                clear_dropin
+            fi
+            ;;
+        *)
+            fail "unsupported baseline $baseline_version"
+            ;;
+    esac
     if [[ ${#old_packages[@]} = 2 ]]; then
         verify_installed isg-gui "$previous_gui"
         remove_pkg isg-gui
@@ -796,7 +848,8 @@ if [[ $mode = --enforcing ]]; then
     auditctl -m "$audit_tag-end"
     capture_audit "$audit_tag-end" "$audit_dir/lifecycle.audit"
     lost_after=$(auditctl -s | awk '$1 == "lost" {print $2}')
-    audit_args=(--lost-start "$lost_before" --lost-end "$lost_after" --receipt "$audit_dir/lifecycle.json")
+    audit_args=(--lost-start "$lost_before" --lost-end "$lost_after" --receipt "$audit_dir/lifecycle.json" --candidate-version "$candidate_version")
+    if [[ -n $baseline_version ]]; then audit_args+=(--baseline-version "$baseline_version"); fi
     if [[ -n $audit_dbus ]]; then audit_args+=(--rocky8-dbus "$audit_dbus"); fi
     python3 -B scripts/test-package-audit.py "$audit_tag-begin" "$audit_tag-end" "${audit_args[@]}" < "$audit_dir/lifecycle.audit" || audit_ok=0
     [[ $audit_ok = 1 ]] || fail "runtime or full lifecycle audit failed; complete raw records in $audit_dir"

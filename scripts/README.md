@@ -95,7 +95,23 @@ sudo python3 -B scripts/rehearse-v04.py --run --target rocky10 --work-dir /var/t
 sudo python3 -B scripts/rehearse-v04.py --run --target ubuntu24.04 --work-dir /var/tmp
 ```
 
-每次执行将发布件复制到 root 创建的独立临时目录，重新校验并运行 `check-elf.sh`。`check-package-split.py` 检查 v0.4.0 安装包的依赖与文件归属，脚本逐个比对包内五个 ELF 与发布清单。从已验证的旧核心包只提取 `usr/bin/isgctl`，核对其摘要，再显式设置 `ISG_BINDIR` 和 `ISG_V03_CTL` 独立运行 `tests/v04_e2e.py`。之后调用 `ISG_PACKAGE_OFFLINE=1` 的 `scripts/test-package.sh`，Rocky 8/9/10 使用 `--enforcing`，Ubuntu 24.04 使用 `--systemd`（不在脚本内运行 `auditd` 门禁），完成 0.3.0 → 0.4.0 → 0.3.0 及服务卸载检查。日志分为 `v04-e2e.log` 和 `package-roundtrip.log`，Rocky 另存原始审计记录。[打包和安装态检查](../docs/V04-PACKAGING.md)
+每次执行将发布件复制到 root 创建的独立临时目录，重新校验并运行 `check-elf.sh`。`check-package-split.py` 检查 v0.4.0 安装包的依赖与文件归属，脚本逐个比对包内五个 ELF 与发布清单。从已验证的旧核心包只提取 `usr/bin/isgctl`，核对其摘要，再显式设置 `ISG_BINDIR` 和 `ISG_V03_CTL` 独立运行 `tests/v04_e2e.py`。之后调用 `ISG_PACKAGE_OFFLINE=1` 的 `scripts/test-package.sh`，Rocky 8/9/10 使用 `--enforcing`，Ubuntu 24.04 使用 `--systemd`（不在脚本内运行 `auditd` 门禁），完成 0.3.0 → 0.4.0 → 0.3.0 及服务卸载检查。如传入可选 `--installed-scope-test-bin <PATH>`，脚本会将其校验为 x86-64 ELF 后复制到受信任临时目录，并通过 `ISG_INSTALLED_SCOPE_TEST_BIN` 传递给 `test-package.sh` 执行已安装作用域集成测试。日志分为 `v04-e2e.log` 和 `package-roundtrip.log`，Rocky 另存原始审计记录。[打包和安装态检查](../docs/V04-PACKAGING.md)
+
+### v0.5 参数化四目标离线演练（`rehearse-release.py`）
+
+`scripts/rehearse-v04.py` 保持为固定 `--candidate-version 0.4.0` 与 `--baseline-version 0.3.0` 的向后兼容封装，用于原版 `v0.4.0`（`d1ff6b9`）复验。面向 `v0.5.0` 预发布候选包及后续版本时，使用参数化入口 `scripts/rehearse-release.py`：默认从 `Cargo.toml` 读取 `--candidate-version`（当前 `0.5.0`），默认 `--baseline-version` 为 `0.4.0`（内置 `0.4.0` 清单摘要 `6d84ea3a4d296f01bf4dd14ed1dbb8601594dfae74f2dce75ae9d93e963cb3e9` 与 `isgctl` 摘要 `20ed51d5aad7a0800981a6fd75bb86d09ced5d90e8bd8192015cc9fd457a1742`，运行 `tests/v04_e2e.py` 时传入 `ISG_V04_CTL`），同时支持 `--baseline-version 0.3.0`（注入 `ISG_V03_CTL`）及自定义 `--baseline-sha256`／`--old-ctl-sha256` 与 `--installed-scope-test-bin`。主目录参数为 `--release-dir` 与 `--work-dir`（兼容 `--bundle-dir`／`--out-dir` 别名），默认暂存路径为 `/staging/v<candidate>/{bundle,rpm,deb}` 与 `/staging/v<baseline>`。[参数化预演脚本](rehearse-release.py) · [0.5 预发布说明](../docs/V05-PRERELEASE-NOTES.md)
+
+```sh
+# 查看默认 v0.4.0 -> 0.5.0 -> v0.4.0 或 v0.3.0 -> 0.5.0 -> v0.3.0 计划
+python3 -B scripts/rehearse-release.py --plan
+python3 -B scripts/rehearse-release.py --plan --candidate-version 0.5.0 --baseline-version 0.3.0
+
+# 暂存机只读预检（可加 --target <目标> 与 --installed-scope-test-bin <ELF>）
+python3 -B scripts/rehearse-release.py --preflight \
+    --candidate-version 0.5.0 --baseline-version 0.4.0 \
+    --release-dir /staging/v0.5.0/bundle --rpm-dir /staging/v0.5.0/rpm \
+    --deb-dir /staging/v0.5.0/deb --baseline-dir /staging/v0.4.0
+```
 
 可另外以普通账户在装有 CPU Vulkan ICD 的原生 Linux 上验证实际提交和读回。设 `ISG_BINDIR` 为已校验的五个发布程序所在目录，按平台选择以下一条命令。Rocky 8.10 的两个 Mesa 变量只传给本次软件验证进程。结果记录为软件 Vulkan 验证。[计算工作进程](../docs/V04-COMPUTE-WORKER.md)
 
@@ -114,31 +130,31 @@ RH_SW_VULKAN=1 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
 
 ```sh
 # 完整 Ubuntu VM，PID 1 为 systemd，安装 dbus-daemon、python3-dbus、python3-gi、util-linux。
-sudo env ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh deb /tmp/isg-release /tmp/isg-deb/isg_0.4.0-1_amd64.deb /tmp/isg-deb/isg-gui_0.4.0-1_amd64.deb \
+sudo env ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh deb /tmp/isg-release /tmp/isg-deb/isg_0.5.0-1_amd64.deb /tmp/isg-deb/isg-gui_0.5.0-1_amd64.deb \
     --upgrade-from /tmp/previous/isg_0.3.0-1_ubuntu24.04_amd64.deb \
     --upgrade-from-gui /tmp/previous/isg-gui_0.3.0-1_ubuntu24.04_amd64.deb --systemd
 
 # 已装齐依赖的 Rocky 容器用户态。
-ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.4.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.4.0-1.el8.x86_64.rpm \
+ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.5.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.5.0-1.el8.x86_64.rpm \
     --upgrade-from /tmp/previous/isg-0.3.0-1.el8.x86_64.rpm \
     --upgrade-from-gui /tmp/previous/isg-gui-0.3.0-1.el8.x86_64.rpm
 
 # UBI 8 / 9 / 10，从本版的公开仓获取依赖，再离线安装并验收 RPM。
-bash scripts/test-ubi.sh /tmp/isg-release /tmp/isg-rpm/isg-0.4.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.4.0-1.el8.x86_64.rpm \
+bash scripts/test-ubi.sh /tmp/isg-release /tmp/isg-rpm/isg-0.5.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.5.0-1.el8.x86_64.rpm \
     --upgrade-from /tmp/previous/isg-0.3.0-1.el8.x86_64.rpm \
     --upgrade-from-gui /tmp/previous/isg-gui-0.3.0-1.el8.x86_64.rpm
 
 # 已注册、SELinux Enforcing 的完整 RHEL VM，PID 1 为 systemd。
-sudo env ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.4.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.4.0-1.el8.x86_64.rpm \
+sudo env ISG_PACKAGE_OFFLINE=1 bash scripts/test-package.sh rpm /tmp/isg-release /tmp/isg-rpm/isg-0.5.0-1.el8.x86_64.rpm /tmp/isg-rpm/isg-gui-0.5.0-1.el8.x86_64.rpm \
     --upgrade-from /tmp/previous/isg-0.3.0-1.el8.x86_64.rpm \
     --upgrade-from-gui /tmp/previous/isg-gui-0.3.0-1.el8.x86_64.rpm --enforcing
 ```
 
-升级输入取自已核验 `SHA256SUMS` 的 0.3.0 正式核心包与桌面包。测试用旧程序在模拟设备上保存配置并选择启动槽位，以原生包管理器同时升级已装的核心和 GUI，再核对持久状态、管理员配置的内容和权限、授权组 GID 以及新程序的读回结果。启用 systemd 验收时，升级期间保持模拟后端的 drop-in 和两个活动服务，核验新进程正在运行已安装的 ELF。脚本随后独立安装和移除 GUI，降级到原来的正式包对并重开配置，核对旧提供者入口的字节以及工作进程与私有套接字的清理，最后验证卸载、核心重新安装和再次卸载。EL Enforcing 还核对已加载策略对被动 HID、提供者套接字和输入文件的访问决定。
+升级输入取自已核验 `SHA256SUMS` 的 0.4.0 或 0.3.0（亦兼容历史 0.2.0）正式核心包与桌面包（将上例 `--upgrade-from`／`--upgrade-from-gui` 替换为对应 `0.4.0` 包即可执行 `v0.4.0 -> 0.5.0 -> v0.4.0`）。测试用旧程序在模拟设备上保存配置并选择启动槽位，以原生包管理器同时升级已装的核心和 GUI，再核对持久状态、管理员配置的内容和权限、授权组 GID 以及新程序的读回结果。启用 systemd 验收时，升级期间保持模拟后端的 drop-in 和两个活动服务，核验新进程正在运行已安装的 ELF。脚本随后独立安装和移除 GUI，降级到原来的正式包对并重开配置：降级回 0.3.0 时核对旧提供者入口字节以及工作进程、计算单元、`compute-video-group.conf` 与私有套接字的清理；降级回 0.4.0 时则核对原 0.4.0 提供者入口与计算工作进程恢复、`compute-video-group.conf` 已被移除且 `isg-compute.socket` 保持活动，最后验证卸载、核心重新安装和再次卸载。EL Enforcing 还核对已加载策略对被动 HID、提供者套接字和输入文件的访问决定。
 
 完整 systemd 主机通过私有套接字实际激活计算工作进程，核对内核对端凭据、沙箱属性和断开连接后的进程退出。随后启动手册中的回放提供者，检查包内受限入口的进程身份、握手、16 项已轮询的遥测源，以及合成数据的 `stale` 标记。每个整机测试独占本机的软件包数据库、测试账户和服务配置。[安装态计算检查](test-installed-compute.py) · [安装态提供者检查](test-installed-provider.sh)
 
-Enforcing 验收覆盖基线安装至最终卸载，要求内核审计启用、起止丢失计数均为零。默认要求原始 AVC 与 USER_AVC 均为零。Rocky 8 事务窗口仅接受发行版系统 D-Bus 进程发出的精确 policyload 通知。逐条记录将原文、UTC、序号与已成功的具名事务、内核策略加载和实际加载进程关联。另行记录 0.4.0 控制器重启，再从已在线的模拟设备和插件读取至少 15 秒。历史 0.2.0 基线在此步骤前还会撤销临时 NSS 兼容模块。独立稳态窗口要求原始 AVC、USER_AVC、策略重载和丢失计数均为零。脚本打印证据目录，可用 `ISG_PACKAGE_AUDIT_DIR` 指定其上级目录。目录包含按时间抓取的完整原始事件、边界标记和实时策略状态。[生命周期审计](test-package-audit.py)
+Enforcing 验收覆盖基线安装至最终卸载，要求内核审计启用、起止丢失计数均为零。默认要求原始 AVC 与 USER_AVC 均为零。Rocky 8 事务窗口仅接受发行版系统 D-Bus 进程发出的精确 policyload 通知。逐条记录将原文、UTC、序号与已成功的具名事务、内核策略加载和实际加载进程关联。另行记录当前候选版（如 0.5.0；兼容 0.4.0）控制器重启，再从已在线的模拟设备和插件读取至少 15 秒。历史 0.2.0 基线在此步骤前还会撤销临时 NSS 兼容模块。独立稳态窗口要求原始 AVC、USER_AVC、策略重载和丢失计数均为零。`test-package-audit.py` 支持 `--candidate-version`（默认读取 `Cargo.toml`）与 `--baseline-version`（支持 `0.2.0`、`0.3.0`、`0.4.0` 等），由 `test-package.sh` 按待测包版本自动传入。脚本打印证据目录，可用 `ISG_PACKAGE_AUDIT_DIR` 指定其上级目录。目录包含按时间抓取的完整原始事件、边界标记和实时策略状态。[生命周期审计](test-package-audit.py)
 
 Rocky 8 每次装卸还记录 SELinux 状态页和内核访问判定中的策略代次。冷启动状态页可以显示 0，此时第一次事务要求实测代次从 1 增至 2。完整原始区间内，每笔事务必须各有一条成功的内核加载、同一序号的成功写入系统调用，以及一条可归属的 D-Bus 通知。`lifecycle.json` 的 `missing_notice_seqnos` 列出缺少的通知，任何缺失都会使验收失败。[Linux 4.18 SELinux 状态页实现](https://github.com/torvalds/linux/blob/v4.18/security/selinux/ss/status.c#L47-L62)
 
@@ -150,4 +166,4 @@ GitHub Actions 默认使用三台 Ubuntu VM、三个 Rocky 镜像和三个公开
 
 Rocky 和 UBI 的容器运行参数包含 `--rm --volume /var/lib/selinux`。libsemanage 在匿名卷中提交策略目录的重命名操作，容器退出时 Docker 同时删除这个卷。
 
-完整 Ubuntu 和 RHEL 主机在启用 sim.conf 后检查两个活动服务的 `/proc/<pid>/status`，要求 `NoNewPrivs=1`、`Seccomp=2`、`CapBnd` 全零。测试向已安装服务发送 SIGKILL，验证 ExecStopPost 恢复和自动重启，再执行单独的 systemd 与私有 D-Bus 端到端测试。完整 RHEL 验收使用手动工作流输入 `full_rhel` 和带 `rhel-8`、`rhel-9`、`rhel-10` 标签的可丢弃注册 runner，额外检查 Enforcing 状态与两个进程的 SELinux 域（`v0.4.0` 保持自托管 `full_rhel` 关闭，改用离线四机矩阵复验 Rocky 8／9／10 Enforcing 与 Ubuntu 24.04，见[四机终稿复验手册](../docs/V04-FOUR-MACHINE-REVERIFICATION.md)）。GPU、驱动和电源硬件依照独立验收表记录。[硬件验收](../docs/HARDWARE-ACCEPTANCE.md)
+完整 Ubuntu 和 RHEL 主机在启用 sim.conf 后检查两个活动服务的 `/proc/<pid>/status`，要求 `NoNewPrivs=1`、`Seccomp=2`、`CapBnd` 全零。测试向已安装服务发送 SIGKILL，验证 ExecStopPost 恢复和自动重启，再执行单独的 systemd 与私有 D-Bus 端到端测试。`.github/workflows/linux.yml` 默认全发行版主矩阵测试 `v0.4.0 -> 0.5.0 -> v0.4.0`，并在 Rocky 8 与 Ubuntu 24.04 保留 `v0.3.0 -> 0.5.0 -> v0.3.0` 的 `< 0.4.0` 降级触发回归。完整 RHEL 验收使用手动工作流输入 `full_rhel` 和带 `rhel-8`、`rhel-9`、`rhel-10` 标签的可丢弃注册 runner，额外检查 Enforcing 状态与两个进程的 SELinux 域（`v0.4.0` 与 `v0.5.0` 预发布筹备均保持自托管 `full_rhel` 默认关闭，改用离线四机矩阵复验 Rocky 8／9／10 Enforcing 与 Ubuntu 24.04，见[四机终稿复验手册](../docs/V04-FOUR-MACHINE-REVERIFICATION.md)与[0.5 预发布说明](../docs/V05-PRERELEASE-NOTES.md)）。GPU、驱动和电源硬件依照独立验收表记录。[硬件验收](../docs/HARDWARE-ACCEPTANCE.md)

@@ -39,6 +39,36 @@ RPM_TRANSACTIONS = {
 }
 Event = collections.namedtuple("Event", "node kind timestamp serial body extra raw")
 RUNTIME_WINDOWS = ("managed", "restart", "steady", "held")
+RUNTIME_ACTIONS = ("--start-runtime", "--end-runtime", "--sample-runtime")
+VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)+(?:[+~.][a-zA-Z0-9.]+)?$")
+
+
+def validate_version(value):
+    if not isinstance(value, str) or not VERSION_RE.fullmatch(value) or ".." in value or value.endswith("."):
+        raise ValueError("invalid package version: {!r}".format(value))
+    return value
+
+
+def workspace_version(repo_root=None):
+    root = Path(__file__).resolve().parents[1] if repo_root is None else Path(repo_root)
+    manifest = root / "Cargo.toml"
+    in_workspace_package = False
+    found = []
+    for raw_line in manifest.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            header = re.fullmatch(r"\[\s*([^\[\]]+?)\s*\](?:\s*#.*)?", line)
+            in_workspace_package = bool(header and header.group(1) == "workspace.package")
+            continue
+        if in_workspace_package:
+            match = re.fullmatch(r'version\s*=\s*(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\')(?:\s*#.*)?', line)
+            if match:
+                found.append(match.group(1) if match.group(1) is not None else match.group(2))
+    if len(found) != 1:
+        raise ValueError("cannot determine unique [workspace.package].version from {}".format(manifest))
+    return validate_version(found[0])
 
 
 def command(*args):
@@ -163,17 +193,51 @@ def prove_load(load, syscalls):
     return proof[0]
 
 
-def transaction_version(operation, plan):
+def resolve_versions(plan, candidate_version=None, baseline_version=None):
+    if plan not in (FRESH, UPGRADE, UPGRADE_V02):
+        raise ValueError("unknown transaction plan: {!r}".format(plan))
+    candidate = validate_version(candidate_version) if candidate_version is not None else workspace_version()
+    if plan == FRESH:
+        if baseline_version is not None:
+            raise ValueError("baseline version is not valid for a fresh install lifecycle")
+        return candidate, None
+    if plan == UPGRADE_V02:
+        if baseline_version is not None:
+            baseline = validate_version(baseline_version)
+            if baseline != "0.2.0":
+                raise ValueError(
+                    "v0.2 compatibility lifecycle requires baseline version 0.2.0, got {!r}".format(baseline)
+                )
+        else:
+            baseline = "0.2.0"
+    else:
+        if baseline_version is not None:
+            baseline = validate_version(baseline_version)
+            if baseline == "0.2.0":
+                raise ValueError("baseline version 0.2.0 requires the v0.2 compatibility lifecycle")
+        else:
+            baseline = "0.3.0"
+    if baseline == candidate:
+        raise ValueError("baseline version {!r} must differ from candidate version {!r}".format(baseline, candidate))
+    return candidate, baseline
+
+
+def transaction_version(operation, plan, candidate_version=None, baseline_version=None):
+    candidate, baseline = resolve_versions(plan, candidate_version, baseline_version)
     if operation.startswith("baseline-"):
-        return "0.2.0" if plan == UPGRADE_V02 else "0.3.0"
-    return "0.4.0"
+        if baseline is None:
+            raise ValueError("baseline operation {!r} is not valid for a fresh lifecycle".format(operation))
+        return baseline
+    if operation.startswith("candidate-"):
+        return candidate
+    raise ValueError("unexpected RPM transaction operation: {!r}".format(operation))
 
 
-def rpm_transaction(operation, updates, actor, plan):
+def rpm_transaction(operation, updates, actor, plan, candidate_version=None, baseline_version=None):
     if operation not in RPM_TRANSACTIONS:
         return None
     action = RPM_TRANSACTIONS[operation]
-    version = transaction_version(operation, plan)
+    version = transaction_version(operation, plan, candidate_version=candidate_version, baseline_version=baseline_version)
     matching = []
     for update in updates:
         origin = fields(update.body)
@@ -188,7 +252,7 @@ def rpm_transaction(operation, updates, actor, plan):
     return matching[0]
 
 
-def rocky_notices(selected, tag, identity, errors, transactions):
+def rocky_notices(selected, tag, identity, errors, transactions, candidate_version=None, baseline_version=None):
     tx_marker = re.compile(re.escape(tag) + r"-tx-([a-z0-9-]+)-(begin|commit)-([0-9]+)(?:-avd-([0-9]+))?")
     boundaries, order = {}, []
     for e in selected:
@@ -210,6 +274,7 @@ def rocky_notices(selected, tag, identity, errors, transactions):
         raise ValueError("incomplete or unexpected package/policy transaction order: {!r}".format(order))
     if len({decision is None for _, _, decision in boundaries.values()}) != 1:
         raise ValueError("missing native access-decision generation at a transaction boundary")
+    resolved_candidate, resolved_baseline = resolve_versions(plan, candidate_version, baseline_version)
     loads = [e for e in selected if e.kind == "MAC_POLICY_LOAD"]
     calls = [e for e in selected if e.kind == "SYSCALL"]
     avcs = [e for e in selected if e.kind == "USER_AVC"]
@@ -234,7 +299,8 @@ def rocky_notices(selected, tag, identity, errors, transactions):
         if any(actor.get(k) != loader.get(k) or actor.get(k) != completed.get(k) for k in ("auid", "ses")):
             raise ValueError("kernel policy loader does not belong to the authorized session for " + op)
         rpm = rpm_transaction(op, [e for e in selected if e.kind == "SOFTWARE_UPDATE" and
-                                   first.serial < e.serial < last.serial], actor, plan)
+                                   first.serial < e.serial < last.serial], actor, plan,
+                              candidate_version=resolved_candidate, baseline_version=resolved_baseline)
         observation = dict(transaction=op, transaction_begin=first.serial, transaction_commit=last.serial,
                            status_page_before=pre_page, status_page_after=post_page, decision_before=pre_decision,
                            decision_after=post_decision, expected_notice_seqno=post, load_serial=load.serial,
@@ -272,7 +338,17 @@ def rocky_notices(selected, tag, identity, errors, transactions):
 
 
 def check(stream, start, end, identity=None, steady=False, lost_start=None, lost_end=None,
-          receipt=None, edges=None, stop_evidence=None):
+          receipt=None, edges=None, stop_evidence=None, candidate_version=None, baseline_version=None):
+    if candidate_version is not None:
+        candidate_version = validate_version(candidate_version)
+    if baseline_version is not None:
+        baseline_version = validate_version(baseline_version)
+        if steady:
+            raise ValueError("baseline version is not valid for fixed-policy runtime")
+        resolved_candidate = candidate_version if candidate_version is not None else workspace_version()
+        if baseline_version == resolved_candidate:
+            raise ValueError("baseline version {!r} must differ from candidate version {!r}".format(
+                baseline_version, resolved_candidate))
     # Keep each raw record intact. Python splitlines() would split auditd's 0x1d delimiter.
     records = list(events(stream))
     marks = [[e for e in records if marker(e) == name] for name in (start, end)]
@@ -301,7 +377,8 @@ def check(stream, start, end, identity=None, steady=False, lost_start=None, lost
         if steady or not start.endswith("-begin") or end != start[:-6] + "-end":
             raise ValueError("legacy D-Bus exception requires the complete package lifecycle")
         try:
-            notices = rocky_notices(selected, start[:-6], identity, errors, transactions)
+            notices = rocky_notices(selected, start[:-6], identity, errors, transactions,
+                                    candidate_version=candidate_version, baseline_version=baseline_version)
         except ValueError as err:
             errors.append(str(err))
     other = len(avcs) - len(notices)
@@ -415,9 +492,14 @@ def verify_runtime(tag, directory, interval):
           lost_end=edges[1]["lost"], receipt=directory / (interval + ".json"), edges=edges, stop_evidence=evidence)
 
 
-def policy_state(directory):
-    if command("getenforce") != "Enforcing" or command("rpm", "-q", "--qf", "%{VERSION}", "isg") != "0.4.0":
-        raise ValueError("steady runtime requires the installed Enforcing v0.4.0 package")
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def policy_state(directory, candidate_version=None):
+    expected_version = validate_version(candidate_version) if candidate_version is not None else workspace_version()
+    if command("getenforce") != "Enforcing" or command("rpm", "-q", "--qf", "%{VERSION}", "isg") != expected_version:
+        raise ValueError("steady runtime requires the installed Enforcing v{} package".format(expected_version))
     modules = [line.split() for line in command("semodule", "-s", "targeted", "-lfull").splitlines()]
     main = [row for row in modules if len(row) >= 2 and row[1] == "isg"]
     if (len(main) != 1 or main[0][0] != "200" or "disabled" in main[0] or
@@ -433,7 +515,7 @@ def policy_state(directory):
         raise ValueError("kernel auditing must be enabled with zero lost records")
     return dict(kernel_policy_sha256=digest("/sys/fs/selinux/policy"), rpm_module_sha256=package_sha,
                 policyload_sequence=policy_sequence(), lost=lost,
-                boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+                boot_id=boot_id())
 
 
 def main_pid(unit, executable):
@@ -476,25 +558,35 @@ def runtime_inputs(tag, directory, rpm, release):
     print(json.dumps(result, sort_keys=True))
 
 
-def runtime(action, tag, directory, pids):
+def runtime(action, tag, directory, pids, candidate_version=None):
     directory = Path(directory)
     snapshot = directory / "runtime-before-restart.json"
     if action == "--start-runtime":
+        expected_version = validate_version(candidate_version) if candidate_version is not None else workspace_version()
         runtime_marker(tag, directory, "restart-begin")
-        state = dict(policy=policy_state(directory), controller_pid=main_pid("isgd.service", "/usr/sbin/isgd"))
-        snapshot.write_text(json.dumps(state) + "\n")
+        state = dict(candidate_version=expected_version, policy=policy_state(directory, expected_version),
+                     controller_pid=main_pid("isgd.service", "/usr/sbin/isgd"))
+        snapshot.write_text(json.dumps(state, sort_keys=True) + "\n")
         if pids:
             runtime_inputs(tag, directory, *pids)
         return
+    requested_version = validate_version(candidate_version) if candidate_version is not None else None
     original = json.loads(snapshot.read_text())
+    expected_version = validate_version(original["candidate_version"])
     if action == "--end-runtime":
         try:
-            if policy_state(directory) != original["policy"]:
+            if requested_version is not None and requested_version != expected_version:
+                raise ValueError("runtime candidate version {!r} does not match recorded {!r}".format(
+                    requested_version, expected_version))
+            if policy_state(directory, expected_version) != original["policy"]:
                 raise ValueError("installed or kernel policy changed across the service restart")
         finally:
             runtime_marker(tag, directory, "restart-end")
         return
-    before_policy = policy_state(directory)
+    if requested_version is not None and requested_version != expected_version:
+        raise ValueError("runtime candidate version {!r} does not match recorded {!r}".format(
+            requested_version, expected_version))
+    before_policy = policy_state(directory, expected_version)
     if before_policy != original["policy"]:
         raise ValueError("installed or kernel policy changed across the service restart")
     controller, provider = map(int, pids)
@@ -510,7 +602,7 @@ def runtime(action, tag, directory, pids):
     time.sleep(15)
     after = sample_cli()
     elapsed = time.monotonic() - begin
-    after_policy = policy_state(directory)
+    after_policy = policy_state(directory, expected_version)
     final_pid = main_pid("isgd.service", "/usr/sbin/isgd")
     if (controller != final_pid or provider != main_pid(provider_unit, helper) or
             after_policy != before_policy or elapsed < 15):
@@ -522,6 +614,53 @@ def runtime(action, tag, directory, pids):
                   policy_before=before_policy, policy_after=after_policy)
     (directory / "runtime-sample.json").write_text(json.dumps(result, sort_keys=True) + "\n")
     print(json.dumps(result, sort_keys=True))
+
+
+def is_runtime_invocation(argv):
+    if not argv:
+        return False
+    if argv[0] in RUNTIME_ACTIONS:
+        return True
+    if argv[0] == "--candidate-version" and len(argv) >= 3 and argv[2] in RUNTIME_ACTIONS:
+        return True
+    if argv[0].startswith("--candidate-version=") and len(argv) >= 2 and argv[1] in RUNTIME_ACTIONS:
+        return True
+    return False
+
+
+def parse_runtime_cli(argv):
+    action = None
+    candidate_version = None
+    positional = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in RUNTIME_ACTIONS:
+            if action is not None:
+                raise ValueError("multiple runtime actions specified")
+            action = arg
+            i += 1
+        elif arg == "--candidate-version":
+            if candidate_version is not None:
+                raise ValueError("duplicate --candidate-version option")
+            if i + 1 >= len(argv):
+                raise ValueError("--candidate-version requires a value")
+            candidate_version = argv[i + 1]
+            i += 2
+        elif arg.startswith("--candidate-version="):
+            if candidate_version is not None:
+                raise ValueError("duplicate --candidate-version option")
+            candidate_version = arg.split("=", 1)[1]
+            i += 1
+        elif arg.startswith("-"):
+            raise ValueError("unknown runtime option " + arg)
+        else:
+            positional.append(arg)
+            i += 1
+    sizes = {"--sample-runtime": (4,), "--start-runtime": (2, 4), "--end-runtime": (2,)}
+    if action is None or len(positional) not in sizes[action]:
+        raise ValueError("invalid fixed-policy runtime arguments")
+    return action, positional[0], positional[1], positional[2:], candidate_version
 
 
 def main():
@@ -540,11 +679,9 @@ def main():
     if sys.argv[1:] == ["--snapshot-rocky8-dbus"]:
         print(json.dumps(dbus_identity(), sort_keys=True))
         return
-    if sys.argv[1:2] in (["--start-runtime"], ["--end-runtime"], ["--sample-runtime"]):
-        sizes = {"--sample-runtime": (6,), "--start-runtime": (4, 6), "--end-runtime": (4,)}
-        if len(sys.argv) not in sizes[sys.argv[1]]:
-            raise ValueError("invalid fixed-policy runtime arguments")
-        runtime(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:])
+    if is_runtime_invocation(sys.argv[1:]):
+        action, tag, directory, pids, candidate_version = parse_runtime_cli(sys.argv[1:])
+        runtime(action, tag, directory, pids, candidate_version=candidate_version)
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("start")
@@ -554,13 +691,16 @@ def main():
     parser.add_argument("--receipt")
     parser.add_argument("--lost-start", type=int, required=True)
     parser.add_argument("--lost-end", type=int, required=True)
+    parser.add_argument("--candidate-version")
+    parser.add_argument("--baseline-version")
     args = parser.parse_args()
     identity = None
     if args.rocky8_dbus:
         identity = dbus_identity()
         if identity != json.loads(Path(args.rocky8_dbus).read_text()):
             raise ValueError("native Rocky 8 D-Bus identity changed during the lifecycle")
-    check(sys.stdin, args.start, args.end, identity, args.steady, args.lost_start, args.lost_end, args.receipt)
+    check(sys.stdin, args.start, args.end, identity, args.steady, args.lost_start, args.lost_end, args.receipt,
+          candidate_version=args.candidate_version, baseline_version=args.baseline_version)
 
 
 if __name__ == "__main__":
